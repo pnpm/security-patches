@@ -52,6 +52,8 @@ export function normalizeRepoPatchPath(rulePath) {
 export function selectTargetRules(currentConfig, baseConfig, { all = false, changedFiles = new Set() } = {}) {
   const currentRules = currentConfig?.patchedDependencies?.rules ?? {};
   const baseRules = baseConfig?.patchedDependencies?.rules ?? {};
+  const baseExactByPkg = collectExactVersionsByPkg(baseConfig);
+  const currentExactByPkg = collectExactVersionsByPkg(currentConfig);
   const selected = [];
   for (const [patchKey, rule] of Object.entries(currentRules)) {
     if (all) {
@@ -62,7 +64,15 @@ export function selectTargetRules(currentConfig, baseConfig, { all = false, chan
     const repoRelPatchPath = normalizeRepoPatchPath(rule?.path);
     const ruleChanged = JSON.stringify(rule) !== JSON.stringify(prevRule);
     const patchFileChanged = repoRelPatchPath !== '' && changedFiles.has(repoRelPatchPath);
-    if (ruleChanged || patchFileChanged) {
+    const parsed = parsePatchKey(patchKey);
+    const currentExact = currentExactByPkg.get(parsed.name) ?? new Set();
+    const removedExact = [...(baseExactByPkg.get(parsed.name) ?? [])].filter(
+      (ver) => !currentExact.has(ver),
+    );
+    const expandedCoverage =
+      !parsed.isExact &&
+      removedExact.some((ver) => selectMatchingVersions([ver], parsed).length > 0);
+    if (ruleChanged || patchFileChanged || expandedCoverage) {
       selected.push([patchKey, rule]);
     }
   }
@@ -179,11 +189,17 @@ async function main() {
     const patchPath = path.resolve(patchesDir, rule.path);
     const packument = await fetchPackument(parsed.name, packumentCache);
     const allVersions = Object.keys(packument.versions ?? {});
-    const matched = selectMatchingVersions(allVersions, parsed, {
-      excludedExactVersions: exactVersionsByPkg.get(parsed.name) ?? new Set(),
-    });
-    if (matched.length === 0) {
+    const allMatched = selectMatchingVersions(allVersions, parsed);
+    if (allMatched.length === 0) {
       failures.push(`${patchKey}: no published npm versions match "${parsed.spec ?? '*'}"`);
+      continue;
+    }
+    const excluded = exactVersionsByPkg.get(parsed.name) ?? new Set();
+    const matched = parsed.isExact
+      ? allMatched
+      : allMatched.filter((ver) => !excluded.has(ver));
+    if (matched.length === 0) {
+      console.log(`SKIP ${patchKey} (all matching versions are covered by exact rules)`);
       continue;
     }
     const versionsToCheck = opts.maxVersions ? matched.slice(-opts.maxVersions) : matched;

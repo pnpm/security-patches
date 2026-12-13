@@ -52,3 +52,29 @@ test('selectTargetRules picks added/modified rules and non-canonical modified pa
     ['b@1.0.0', 'c@2.0.0'],
   );
 });
+
+test('selectTargetRules selects unchanged range rule when an exact override is removed', () => {
+  const baseConfig = {
+    patchedDependencies: {
+      rules: {
+        'a@>=1.0.0 <2.0.0': { path: './a/range.patch', fixes: ['GHSA-1111-2222-3333'] },
+        'a@1.0.1': { path: './a/1.0.1.patch', fixes: ['GHSA-1111-2222-3333'] },
+        'a@>=2.0.0 <3.0.0': { path: './a/v2.patch', fixes: ['GHSA-4444-5555-6666'] },
+      },
+    },
+  };
+  const currentConfig = {
+    patchedDependencies: {
+      rules: {
+        'a@>=1.0.0 <2.0.0': { path: './a/range.patch', fixes: ['GHSA-1111-2222-3333'] },
+        'a@>=2.0.0 <3.0.0': { path: './a/v2.patch', fixes: ['GHSA-4444-5555-6666'] },
+      },
+    },
+  };
+
+  const selected = selectTargetRules(currentConfig, baseConfig);
+  assert.deepEqual(
+    selected.map(([key]) => key),
+    ['a@>=1.0.0 <2.0.0'],
+  );
+});
