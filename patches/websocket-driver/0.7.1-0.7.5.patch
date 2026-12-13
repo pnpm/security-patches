@@ -1,0 +1,115 @@
+diff --git a/lib/websocket/driver/stream_reader.js b/lib/websocket/driver/stream_reader.js
+--- a/lib/websocket/driver/stream_reader.js
++++ b/lib/websocket/driver/stream_reader.js
+@@ -17,36 +17,36 @@
+ 
+ StreamReader.prototype.read = function(length) {
+   if (length > this._queueSize) return null;
+-  if (length === 0) return Buffer.alloc(0);
+-
+-  this._queueSize -= length;
++  var output = Buffer.alloc(length);
++  this._readInto(output);
++  return output;
++};
+ 
+-  var queue  = this._queue,
+-      remain = length,
+-      first  = queue[0],
+-      buffers, buffer;
+-
+-  if (first.length >= length) {
+-    if (first.length === length) {
+-      return queue.shift();
+-    } else {
+-      buffer = first.slice(0, length);
+-      queue[0] = first.slice(length);
+-      return buffer;
++StreamReader.prototype._readInto = function(output) {
++  var length  = output.length,
++      remain  = length,
++      dropped = 0,
++      buffer, n;
++
++  for (var i = 0; i < this._queue.length; i++) {
++    if (remain === 0) break;
++
++    buffer = this._queue[i];
++    n = Math.min(remain, buffer.length - this._offset);
++
++    buffer.copy(output, length - remain, this._offset, this._offset + n);
++
++    remain -= n;
++    this._offset += n;
++
++    if (this._offset === buffer.length) {
++      this._offset = 0;
++      dropped += 1;
+     }
+   }
+ 
+-  for (var i = 0, n = queue.length; i < n; i++) {
+-    if (remain < queue[i].length) break;
+-    remain -= queue[i].length;
+-  }
+-  buffers = queue.splice(0, i);
+-
+-  if (remain > 0 && queue.length > 0) {
+-    buffers.push(queue[0].slice(0, remain));
+-    queue[0] = queue[0].slice(remain);
+-  }
+-  return Buffer.concat(buffers, length);
++  this._queue.splice(0, dropped);
++  this._queueSize -= length;
+ };
+ 
+ StreamReader.prototype.eachByte = function(callback, context) {
+diff --git a/lib/websocket/driver/hybi.js b/lib/websocket/driver/hybi.js
+--- a/lib/websocket/driver/hybi.js
++++ b/lib/websocket/driver/hybi.js
+@@ -103,6 +103,8 @@ var instance = {
+   },
+ 
+   parse: function(chunk) {
++    if (!this._reader) return;
++
+     this._reader.put(chunk);
+     var buffer = true;
+     while (buffer) {
+@@ -296,15 +298,18 @@ var instance = {
+   },
+ 
+   _shutdown: function(code, reason, error) {
++    delete this._reader;
+     delete this._frame;
+     delete this._message;
+     this._stage = 5;
+ 
+-    var sendCloseFrame = (this.readyState === 1);
++    var sendCloseFrame = (this.readyState === 1 || this.readyState === 2);
+     this.readyState = 2;
+ 
+     this._extensions.close(function() {
+       if (sendCloseFrame) this.frame(reason, 'close', code);
++      if (this.readyState > 2) return;
++
+       this.readyState = 3;
+       if (error) this.emit('error', new Error(reason));
+       this.emit('close', new Base.CloseEvent(code, reason));
+@@ -312,7 +317,7 @@ var instance = {
+   },
+ 
+   _fail: function(type, message) {
+-    if (this.readyState > 1) return;
++    if (this.readyState > 2) return;
+     this._shutdown(this.ERRORS[type], message, true);
+   },
+ 
+@@ -447,6 +452,7 @@ var instance = {
+     message.read();
+ 
+     delete this._message;
++    if (this.readyState > 1) return;
+ 
+     this._extensions.processIncomingMessage(message, function(error, message) {
+       if (error) return this._fail('extension_error', error.message);
