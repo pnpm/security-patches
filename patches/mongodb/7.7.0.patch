@@ -65,3 +65,37 @@ diff --git a/src/utils.ts b/src/utils.ts
    const normalizedSrvHost = srvHost.endsWith('.') ? srvHost.slice(0, srvHost.length - 1) : srvHost;
  
    const allCharacterBeforeFirstDot = /^.*?\./;
+diff --git a/lib/cmap/connection.js b/lib/cmap/connection.js
+--- a/lib/cmap/connection.js
++++ b/lib/cmap/connection.js
+@@ -250,7 +250,11 @@ class Connection extends mongo_types_1.TypedEventEmitter {
+             if (options.timeoutContext?.csotEnabled() &&
+                 options.timeoutContext.minRoundTripTime != null &&
+                 options.timeoutContext.remainingTimeMS < options.timeoutContext.minRoundTripTime) {
+-                throw new error_1.MongoOperationTimeoutError('Server roundtrip time is greater than the time remaining');
++                // The command was already written, so the server's reply is still pending on this
++                // socket. Close the connection so that reply is never handed to a later operation.
++                const timeoutError = new error_1.MongoOperationTimeoutError('Server roundtrip time is greater than the time remaining');
++                this.onError(timeoutError);
++                throw timeoutError;
+             }
+             for await (const response of this.readMany(options)) {
+                 this.socket.setTimeout(0);
+diff --git a/src/cmap/connection.ts b/src/cmap/connection.ts
+--- a/src/cmap/connection.ts
++++ b/src/cmap/connection.ts
+@@ -482,9 +482,13 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
+         options.timeoutContext.minRoundTripTime != null &&
+         options.timeoutContext.remainingTimeMS < options.timeoutContext.minRoundTripTime
+       ) {
+-        throw new MongoOperationTimeoutError(
++        // The command was already written, so the server's reply is still pending on this
++        // socket. Close the connection so that reply is never handed to a later operation.
++        const timeoutError = new MongoOperationTimeoutError(
+           'Server roundtrip time is greater than the time remaining'
+         );
++        this.onError(timeoutError);
++        throw timeoutError;
+       }
+ 
+       for await (const response of this.readMany(options)) {
