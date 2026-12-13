@@ -32,24 +32,26 @@ and add the `include` block to `pnpm-workspace.yaml`.
 ## Repository Structure
 
 ```text
-├── config.yaml                 # Static pnpm config (patchedDependencies.unused + rules)
-├── patches/                    # Unified diff patch files
+├── patches/
+│   ├── config.yaml             # Static pnpm config (patchedDependencies.unused + rules)
+│   └── <pkg>/                  # Unified diff patch files grouped per package name
 ├── scripts/
-│   ├── validate.mjs            # Validates package.json, config.yaml, and patch files
+│   ├── validate.mjs            # Validates package.json, patches/config.yaml, and patch files
+│   ├── verify-patches.mjs      # Verifies changed patches apply cleanly to npm tarballs
 │   └── find-advisories.mjs     # Discovers recent npm advisories filtered by popularity
 └── test/                       # Automated validation and advisory-tracker tests
 ```
 
 ## Contributing a Patch
 
-1. Create a minimal unified diff in `patches/` (for example, `patches/<pkg>@<range>.patch`).
-2. Register it in `config.yaml` under `patchedDependencies.rules`:
+1. Create a minimal unified diff in `patches/<pkg>/` (for example, `patches/example/1.0.0-1.2.2.patch`, or `patches/@scope/pkg/1.0.0.patch`).
+2. Register it in `patches/config.yaml` under `patchedDependencies.rules`:
    ```yaml
    patchedDependencies:
      unused: ignore
      rules:
        "example@<1.2.3":
-         path: ./patches/example@<1.2.3.patch
+         path: ./example/1.0.0-1.2.2.patch
          fixes:
            - GHSA-xxxx-xxxx-xxxx
    ```

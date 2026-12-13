@@ -30,9 +30,10 @@ export function selectTargetRules(currentConfig, baseConfig, { all = false, chan
       continue;
     }
     const prevRule = baseRules[patchKey];
-    const normalizedPatchPath = typeof rule?.path === 'string' ? rule.path.replace(/^\.\//, '') : '';
+    const relFromPatches = typeof rule?.path === 'string' ? rule.path.replace(/^\.\//, '') : '';
+    const repoRelPatchPath = relFromPatches ? `patches/${relFromPatches}` : '';
     const ruleChanged = JSON.stringify(rule) !== JSON.stringify(prevRule);
-    const patchFileChanged = normalizedPatchPath !== '' && changedFiles.has(normalizedPatchPath);
+    const patchFileChanged = repoRelPatchPath !== '' && changedFiles.has(repoRelPatchPath);
     if (ruleChanged || patchFileChanged) {
       selected.push([patchKey, rule]);
     }
@@ -67,15 +68,19 @@ function gitChangedFiles(rootDir, baseRef) {
 }
 
 function readBaseConfig(rootDir, baseRef) {
-  try {
-    const raw = execFileSync('git', ['show', `${baseRef}:config.yaml`], {
-      cwd: rootDir,
-      encoding: 'utf8',
-    });
-    return YAML.parse(raw);
-  } catch {
-    return null;
+  for (const candidate of ['patches/config.yaml', 'config.yaml']) {
+    try {
+      const raw = execFileSync('git', ['show', `${baseRef}:${candidate}`], {
+        cwd: rootDir,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      return YAML.parse(raw);
+    } catch {
+      // try next candidate
+    }
   }
+  return null;
 }
 
 async function fetchPackument(pkgName, cache) {
@@ -119,8 +124,11 @@ async function verifyTarballApplies(tarballUrl, patchPath) {
 
 async function main() {
   const rootDir = process.cwd();
+  const patchesDir = path.join(rootDir, 'patches');
   const opts = parseArgs(process.argv.slice(2));
-  const currentConfig = YAML.parse(fs.readFileSync(path.join(rootDir, 'config.yaml'), 'utf8'));
+  const currentConfig = YAML.parse(
+    fs.readFileSync(path.join(patchesDir, 'config.yaml'), 'utf8'),
+  );
   const baseConfig = opts.base ? readBaseConfig(rootDir, opts.base) : null;
   const changedFiles = opts.base ? gitChangedFiles(rootDir, opts.base) : new Set();
 
@@ -139,7 +147,7 @@ async function main() {
 
   for (const [patchKey, rule] of targets) {
     const parsed = parsePatchKey(patchKey);
-    const patchPath = path.resolve(rootDir, rule.path);
+    const patchPath = path.resolve(patchesDir, rule.path);
     const packument = await fetchPackument(parsed.name, packumentCache);
     const allVersions = Object.keys(packument.versions ?? {});
     const matched = selectMatchingVersions(allVersions, parsed);

@@ -22,23 +22,23 @@ test('selectTargetRules picks added/modified rules and modified patch files', ()
   const baseConfig = {
     patchedDependencies: {
       rules: {
-        'a@1.0.0': { path: './patches/a@1.0.0.patch', fixes: ['GHSA-1111-2222-3333'] },
-        'b@1.0.0': { path: './patches/b@1.0.0.patch', fixes: ['GHSA-4444-5555-6666'] },
+        'a@1.0.0': { path: './a/1.0.0.patch', fixes: ['GHSA-1111-2222-3333'] },
+        'b@1.0.0': { path: './b/1.0.0.patch', fixes: ['GHSA-4444-5555-6666'] },
       },
     },
   };
   const currentConfig = {
     patchedDependencies: {
       rules: {
-        'a@1.0.0': { path: './patches/a@1.0.0.patch', fixes: ['GHSA-1111-2222-3333'] },
-        'b@1.0.0': { path: './patches/b@1.0.0.patch', fixes: ['GHSA-4444-5555-6666'] },
-        'c@2.0.0': { path: './patches/c@2.0.0.patch', fixes: ['GHSA-7777-8888-9999'] },
+        'a@1.0.0': { path: './a/1.0.0.patch', fixes: ['GHSA-1111-2222-3333'] },
+        'b@1.0.0': { path: './b/1.0.0.patch', fixes: ['GHSA-4444-5555-6666'] },
+        'c@2.0.0': { path: './c/2.0.0.patch', fixes: ['GHSA-7777-8888-9999'] },
       },
     },
   };
 
   const selected = selectTargetRules(currentConfig, baseConfig, {
-    changedFiles: new Set(['patches/b@1.0.0.patch']),
+    changedFiles: new Set(['patches/b/1.0.0.patch']),
   });
   assert.deepEqual(
     selected.map(([key]) => key),

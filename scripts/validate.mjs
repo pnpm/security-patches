@@ -20,7 +20,7 @@ function collectPatchFiles(dirPath, rootPatchesDir, out = []) {
     const fullPath = path.join(dirPath, entry.name);
     if (entry.isDirectory()) {
       collectPatchFiles(fullPath, rootPatchesDir, out);
-    } else if (entry.isFile() && entry.name !== '.gitkeep') {
+    } else if (entry.isFile() && entry.name !== '.gitkeep' && fullPath !== path.join(rootPatchesDir, 'config.yaml')) {
       out.push(path.relative(rootPatchesDir, fullPath));
     }
   }
@@ -37,12 +37,12 @@ function validatePackageJson(rootDir, errors) {
     return;
   }
 
-  if (pkg?.pnpm?.config !== './config.yaml') {
-    errors.push('package.json must set "pnpm.config" to "./config.yaml".');
+  if (pkg?.pnpm?.config !== './patches/config.yaml') {
+    errors.push('package.json must set "pnpm.config" to "./patches/config.yaml".');
   }
   const files = Array.isArray(pkg?.files) ? pkg.files : [];
-  if (!files.includes('config.yaml') || !files.some((entry) => entry === 'patches' || entry === 'patches/')) {
-    errors.push('package.json "files" must include both "config.yaml" and "patches".');
+  if (!files.some((entry) => entry === 'patches' || entry === 'patches/')) {
+    errors.push('package.json "files" must include "patches".');
   }
   if (pkg?.dependencies && Object.keys(pkg.dependencies).length > 0) {
     errors.push('package.json must not declare runtime "dependencies".');
@@ -67,9 +67,15 @@ function validateRule(patchKey, rule, rootDir, patchesDir, referencedPatches, er
   if (typeof rule.path !== 'string' || rule.path.length === 0) {
     errors.push(`Rule "${patchKey}" must specify a non-empty string "path".`);
   } else {
-    const resolved = path.resolve(rootDir, rule.path);
+    const parsed = parsePatchKey(patchKey);
+    const expectedPkgDir = path.join(patchesDir, ...parsed.name.split('/'));
+    const resolved = path.resolve(patchesDir, rule.path);
     if (!isInsideDir(patchesDir, resolved)) {
       errors.push(`Rule "${patchKey}" path "${rule.path}" must stay inside patches/.`);
+    } else if (!isInsideDir(expectedPkgDir, resolved)) {
+      errors.push(
+        `Rule "${patchKey}" path "${rule.path}" must live in patches/${parsed.name}/.`,
+      );
     } else if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
       errors.push(`Rule "${patchKey}" patch file does not exist: ${rule.path}`);
     } else {
@@ -146,12 +152,12 @@ export function validateRepo(rootDir = process.cwd()) {
   const errors = [];
   validatePackageJson(rootDir, errors);
 
-  const configPath = path.join(rootDir, 'config.yaml');
+  const configPath = path.join(rootDir, 'patches', 'config.yaml');
   let config;
   try {
     config = YAML.parse(fs.readFileSync(configPath, 'utf8'));
   } catch (err) {
-    errors.push(`Failed to parse config.yaml: ${err.message}`);
+    errors.push(`Failed to parse patches/config.yaml: ${err.message}`);
     return errors;
   }
 
