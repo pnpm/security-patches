@@ -1,8 +1,6 @@
-import fs from 'node:fs'
-import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import YAML from 'yaml'
+import { loadMergedConfig } from './build-config.mjs'
 
 export function collectCoveredGhsas (config) {
   const covered = new Set()
@@ -131,9 +129,7 @@ async function fetchWeeklyDownloads (pkgName, cache) {
 
 async function main () {
   const opts = parseArgs(process.argv.slice(2))
-  const config = YAML.parse(
-    fs.readFileSync(path.join(process.cwd(), 'patches', 'config.yaml'), 'utf8')
-  )
+  const config = loadMergedConfig(process.cwd())
   const sinceIso = new Date(Date.now() - opts.days * 86_400_000).toISOString()
   const advisories = await fetchAdvisories(opts.pages)
   const candidates = extractNpmCandidates(advisories, collectCoveredGhsas(config), { sinceIso })

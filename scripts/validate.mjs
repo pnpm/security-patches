@@ -5,8 +5,11 @@ import { pathToFileURL } from 'node:url'
 import semver from 'semver'
 import YAML from 'yaml'
 
+import { listPackageDirs } from './build-config.mjs'
+
 const GHSA_RE = /^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/i
 const ALLOWED_RULE_KEYS = new Set(['path', 'fixes', 'unused'])
+const ALLOWED_PKG_CONFIG_KEYS = new Set(['rules'])
 
 function isInsideDir (parentDir, targetPath) {
   const rel = path.relative(parentDir, targetPath)
@@ -17,12 +20,11 @@ function collectPatchFiles (dirPath, rootPatchesDir, out = []) {
   if (!fs.existsSync(dirPath)) {
     return out
   }
-  const configFile = path.join(rootPatchesDir, 'config.yaml')
   for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
     const fullPath = path.join(dirPath, entry.name)
     if (entry.isDirectory()) {
       collectPatchFiles(fullPath, rootPatchesDir, out)
-    } else if (entry.isFile() && entry.name !== '.gitkeep' && fullPath !== configFile) {
+    } else if (entry.isFile() && entry.name !== '.gitkeep' && entry.name !== 'config.yaml') {
       out.push(path.relative(rootPatchesDir, fullPath))
     }
   }
@@ -51,20 +53,15 @@ function validatePackageJson (rootDir, errors) {
   }
 }
 
-function validateRulePath (patchKey, rulePath, patchesDir, referencedPatches, errors) {
+function validateRulePath (patchKey, rulePath, context, errors) {
   if (typeof rulePath !== 'string' || rulePath.length === 0) {
     errors.push(`Rule "${patchKey}" must specify a non-empty string "path".`)
     return
   }
-  const parsed = parsePatchKey(patchKey)
-  const expectedPkgDir = path.join(patchesDir, ...parsed.name.split('/'))
-  const resolved = path.resolve(patchesDir, rulePath)
-  if (!isInsideDir(patchesDir, resolved)) {
-    errors.push(`Rule "${patchKey}" path "${rulePath}" must stay inside patches/.`)
-    return
-  }
-  if (!isInsideDir(expectedPkgDir, resolved)) {
-    errors.push(`Rule "${patchKey}" path "${rulePath}" must live in patches/${parsed.name}/.`)
+  const { patchesDir, pkgDir, pkgName, referencedPatches } = context
+  const resolved = path.resolve(pkgDir, rulePath)
+  if (!isInsideDir(pkgDir, resolved)) {
+    errors.push(`Rule "${patchKey}" path "${rulePath}" must live in patches/${pkgName}/.`)
     return
   }
   if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
@@ -95,10 +92,16 @@ function validateRuleFixes (patchKey, fixes, errors) {
   }
 }
 
-function validateRule (patchKey, rule, patchesDir, referencedPatches, errors) {
+function validateRule (patchKey, rule, context, errors) {
   if (!patchKey || typeof patchKey !== 'string') {
-    errors.push('patchedDependencies.rules keys must be non-empty strings.')
+    errors.push('rules keys must be non-empty strings.')
     return
+  }
+  const parsed = parsePatchKey(patchKey)
+  if (parsed.name !== context.pkgName) {
+    errors.push(
+      `Rule "${patchKey}" in patches/${context.pkgName}/config.yaml must target "${context.pkgName}".`
+    )
   }
   if (!rule || typeof rule !== 'object' || Array.isArray(rule)) {
     errors.push(`Rule "${patchKey}" must be an object with "path" and "fixes".`)
@@ -109,7 +112,7 @@ function validateRule (patchKey, rule, patchesDir, referencedPatches, errors) {
       errors.push(`Rule "${patchKey}" has unsupported field "${key}".`)
     }
   }
-  validateRulePath(patchKey, rule.path, patchesDir, referencedPatches, errors)
+  validateRulePath(patchKey, rule.path, context, errors)
   validateRuleFixes(patchKey, rule.fixes, errors)
 }
 
@@ -163,13 +166,42 @@ function validateNoOverlappingRanges (rangeRulesByPkg, errors) {
   }
 }
 
-function readConfigYaml (rootDir, errors) {
-  const configPath = path.join(rootDir, 'patches', 'config.yaml')
+function readPackageConfigYaml (pkgDir, pkgName, errors) {
+  const configPath = path.join(pkgDir, 'config.yaml')
+  if (!fs.existsSync(configPath)) {
+    errors.push(`Missing patches/${pkgName}/config.yaml.`)
+    return { ok: false, config: null }
+  }
   try {
     return { ok: true, config: YAML.parse(fs.readFileSync(configPath, 'utf8')) }
   } catch (err) {
-    errors.push(`Failed to parse patches/config.yaml: ${err.message}`)
+    errors.push(`Failed to parse patches/${pkgName}/config.yaml: ${err.message}`)
     return { ok: false, config: null }
+  }
+}
+
+function validatePackageConfig (pkgDir, pkgName, state, errors) {
+  const { ok, config } = readPackageConfigYaml(pkgDir, pkgName, errors)
+  if (!ok) {
+    return
+  }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    errors.push(`patches/${pkgName}/config.yaml must define a "rules" mapping.`)
+    return
+  }
+  for (const key of Object.keys(config)) {
+    if (!ALLOWED_PKG_CONFIG_KEYS.has(key)) {
+      errors.push(`patches/${pkgName}/config.yaml has unsupported field "${key}".`)
+    }
+  }
+  if (!config.rules || typeof config.rules !== 'object' || Array.isArray(config.rules)) {
+    errors.push(`patches/${pkgName}/config.yaml "rules" must be a mapping.`)
+    return
+  }
+  const context = { ...state, pkgDir, pkgName }
+  for (const [patchKey, rule] of Object.entries(config.rules)) {
+    validateRule(patchKey, rule, context, errors)
+    collectRangeRule(patchKey, state.rangeRulesByPkg, errors)
   }
 }
 
@@ -189,42 +221,33 @@ export function validateRepo (rootDir = process.cwd()) {
   const errors = []
   validatePackageJson(rootDir, errors)
 
-  const { ok, config } = readConfigYaml(rootDir, errors)
-  if (!ok) {
-    return errors
-  }
-  const patched = config?.patchedDependencies
-  if (!patched || typeof patched !== 'object' || Array.isArray(patched)) {
-    errors.push('config.yaml must define a "patchedDependencies" object.')
-    return errors
-  }
-  if (patched.unused !== 'ignore') {
-    errors.push('config.yaml "patchedDependencies.unused" must be "ignore".')
-  }
-  if (!patched.rules || typeof patched.rules !== 'object' || Array.isArray(patched.rules)) {
-    errors.push('config.yaml "patchedDependencies.rules" must be a mapping.')
+  const patchesDir = path.join(rootDir, 'patches')
+  const pkgDirs = listPackageDirs(patchesDir)
+  if (pkgDirs.length === 0) {
+    errors.push('patches/ must contain at least one package directory with config.yaml.')
     return errors
   }
 
-  const patchesDir = path.join(rootDir, 'patches')
-  const referencedPatches = new Set()
-  const rangeRulesByPkg = new Map()
-  for (const [patchKey, rule] of Object.entries(patched.rules)) {
-    validateRule(patchKey, rule, patchesDir, referencedPatches, errors)
-    collectRangeRule(patchKey, rangeRulesByPkg, errors)
+  const state = {
+    patchesDir,
+    referencedPatches: new Set(),
+    rangeRulesByPkg: new Map(),
   }
-  validateNoOverlappingRanges(rangeRulesByPkg, errors)
-  checkUnreferencedPatches(patchesDir, referencedPatches, errors)
+  for (const { pkgName, pkgDir } of pkgDirs) {
+    validatePackageConfig(pkgDir, pkgName, state, errors)
+  }
+  validateNoOverlappingRanges(state.rangeRulesByPkg, errors)
+  checkUnreferencedPatches(patchesDir, state.referencedPatches, errors)
   return errors
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const errors = validateRepo()
   if (errors.length > 0) {
-    for (const error of errors) {
-      console.error(`Error: ${error}`)
+    for (const err of errors) {
+      console.error(`ERROR: ${err}`)
     }
-    throw new Error(`Validation failed with ${errors.length} error(s).`)
+    throw new Error(`Validation failed (${errors.length} error(s)).`)
   }
   console.log('Validation passed.')
 }
