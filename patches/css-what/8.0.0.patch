@@ -10,10 +10,10 @@ index f598b5c..64a14f3 100644
  var CharCode;
  (function (CharCode) {
 diff --git a/dist/stringify.js b/dist/stringify.js
-index c7978a0..74a5e4e 100644
+index c7978a0..9189900 100644
 --- a/dist/stringify.js
 +++ b/dist/stringify.js
-@@ -18,6 +18,20 @@ const charsToEscapeInName = new Set([
+@@ -18,17 +18,55 @@ const charsToEscapeInName = new Set([
      " ",
      ".",
      "%",
@@ -34,6 +34,59 @@ index c7978a0..74a5e4e 100644
  ].map((c) => c.charCodeAt(0)));
  /**
   * Turns `selector` back into a string.
+  * @param selector Selector to stringify.
+  */
+ export function stringify(selector) {
+-    return selector
+-        .map((token) => token
+-        .map((token, index, array) => stringifyToken(token, index, array))
+-        .join(""))
+-        .join(", ");
++    let result = "";
++    // Nested selectors (eg. in `:is(…)`) are added to this stack.
++    const stack = [{ selector, group: 0, index: 0 }];
++    while (stack.length > 0) {
++        const frame = stack[stack.length - 1];
++        const tokens = frame.selector[frame.group];
++        if (frame.group === frame.selector.length) {
++            stack.pop();
++            if (stack.length > 0) {
++                result += ")";
++            }
++        }
++        else if (frame.index === tokens.length) {
++            frame.index = 0;
++            if (++frame.group < frame.selector.length) {
++                result += ", ";
++            }
++        }
++        else {
++            const token = tokens[frame.index];
++            result += stringifyToken(token, frame.index, tokens);
++            if (token.type === SelectorType.Pseudo &&
++                Array.isArray(token.data)) {
++                stack.push({ selector: token.data, group: 0, index: 0 });
++            }
++            frame.index++;
++        }
++    }
++    return result;
+ }
+ function stringifyToken(token, index, array) {
+     switch (token.type) {
+@@ -70,9 +108,9 @@ function stringifyToken(token, index, array) {
+         case SelectorType.Pseudo: {
+             return `:${escapeName(token.name, charsToEscapeInName)}${token.data === null
+                 ? ""
+-                : `(${typeof token.data === "string"
+-                    ? escapeName(token.data, charsToEscapeInPseudoValue)
+-                    : stringify(token.data)})`}`;
++                : typeof token.data === "string"
++                    ? `(${escapeName(token.data, charsToEscapeInPseudoValue)})`
++                    : "("}`;
+         }
+         case SelectorType.Attribute: {
+             if (token.name === "id" &&
 diff --git a/src/parse.ts b/src/parse.ts
 index 218ed2d..5cd7e5e 100644
 --- a/src/parse.ts
@@ -48,7 +101,7 @@ index 218ed2d..5cd7e5e 100644
  
  const enum CharCode {
 diff --git a/src/stringify.ts b/src/stringify.ts
-index 227a223..f65e5c4 100644
+index 227a223..c0e4602 100644
 --- a/src/stringify.ts
 +++ b/src/stringify.ts
 @@ -25,6 +25,20 @@ const charsToEscapeInName = new Set(
@@ -71,4 +124,70 @@ index 227a223..f65e5c4 100644
 +        "}",
      ].map((c) => c.charCodeAt(0)),
  );
+ 
+@@ -33,15 +47,35 @@ const charsToEscapeInName = new Set(
+  * @param selector Selector to stringify.
+  */
+ export function stringify(selector: Selector[][]): string {
+-    return selector
+-        .map((token) =>
+-            token
+-                .map((token, index, array) =>
+-                    stringifyToken(token, index, array),
+-                )
+-                .join(""),
+-        )
+-        .join(", ");
++    let result = "";
++    // Nested selectors (eg. in `:is(…)`) are added to this stack.
++    const stack = [{ selector, group: 0, index: 0 }];
++    while (stack.length > 0) {
++        const frame = stack[stack.length - 1];
++        const tokens = frame.selector[frame.group];
++        if (frame.group === frame.selector.length) {
++            stack.pop();
++            if (stack.length > 0) {
++                result += ")";
++            }
++        }
++        else if (frame.index === tokens.length) {
++            frame.index = 0;
++            if (++frame.group < frame.selector.length) {
++                result += ", ";
++            }
++        }
++        else {
++            const token = tokens[frame.index];
++            result += stringifyToken(token, frame.index, tokens);
++            if (token.type === SelectorType.Pseudo &&
++                Array.isArray(token.data)) {
++                stack.push({ selector: token.data, group: 0, index: 0 });
++            }
++            frame.index++;
++        }
++    }
++    return result;
+ }
+ 
+ function stringifyToken(
+@@ -94,14 +128,12 @@ function stringifyToken(
+             return `:${escapeName(token.name, charsToEscapeInName)}${
+                 token.data === null
+                     ? ""
+-                    : `(${
+-                          typeof token.data === "string"
+-                              ? escapeName(
+-                                    token.data,
+-                                    charsToEscapeInPseudoValue,
+-                                )
+-                              : stringify(token.data)
+-                      })`
++                    : typeof token.data === "string"
++                      ? `(${escapeName(
++                            token.data,
++                            charsToEscapeInPseudoValue,
++                        )})`
++                      : "("
+             }`;
+         }
  

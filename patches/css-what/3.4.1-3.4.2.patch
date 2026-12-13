@@ -12,15 +12,17 @@ index abe4471..868c978 100644
  // Modified version of https://github.com/jquery/sizzle/blob/master/src/sizzle.js#L87
  var reAttr = /^\s*((?:\\.|[\w\u00b0-\uFFFF-])+)\s*(?:(\S?)=\s*(?:(['"])((?:[^\\]|\\[^])*?)\3|(#?(?:\\.|[\w\u00b0-\uFFFF-])*)|)|)\s*(i)?\]/;
 diff --git a/lib/stringify.js b/lib/stringify.js
-index b496ff1..8dad457 100644
+index b496ff1..3cffc96 100644
 --- a/lib/stringify.js
 +++ b/lib/stringify.js
-@@ -24,6 +24,29 @@ var charsToEscape = new Set(__spreadArrays(Object.keys(actionTypes)
+@@ -24,14 +24,62 @@ var charsToEscape = new Set(__spreadArrays(Object.keys(actionTypes)
      "]",
      " ",
      "\\",
 +    "'",
-+]));
+ ]));
+-function stringify(token) {
+-    return token.map(stringifySubselector).join(", ");
 +// Names are emitted unquoted, so every CSS delimiter has to stay escaped.
 +var charsToEscapeInName = new Set(Array.from(charsToEscape).concat([
 +    "\"",
@@ -42,10 +44,46 @@ index b496ff1..8dad457 100644
 +    "`",
 +    "{",
 +    "}",
- ]));
- function stringify(token) {
-     return token.map(stringifySubselector).join(", ");
-@@ -48,36 +71,37 @@ function stringifyToken(token) {
++]));
++function stringify(selector) {
++    var result = "";
++    // Nested selectors (eg. in `:is(…)`) are added to this stack.
++    var stack = [{ selector: selector, group: 0, index: 0 }];
++    while (stack.length > 0) {
++        var frame = stack[stack.length - 1];
++        var tokens = frame.selector[frame.group];
++        if (frame.group === frame.selector.length) {
++            stack.pop();
++            if (stack.length > 0) {
++                result += ")";
++            }
++        }
++        else if (frame.index === tokens.length) {
++            frame.index = 0;
++            if (++frame.group < frame.selector.length) {
++                result += ", ";
++            }
++        }
++        else {
++            var token = tokens[frame.index];
++            result += stringifyToken(token);
++            if (token.type === "pseudo" &&
++                Array.isArray(token.data)) {
++                stack.push({ selector: token.data, group: 0, index: 0 });
++            }
++            frame.index++;
++        }
++    }
++    return result;
+ }
+ exports.default = stringify;
+-function stringifySubselector(token) {
+-    return token.map(stringifyToken).join("");
+-}
+ function stringifyToken(token) {
+     switch (token.type) {
+         // Simple types
+@@ -48,36 +96,37 @@ function stringifyToken(token) {
          case "universal":
              return "*";
          case "tag":
@@ -63,7 +101,7 @@ index b496ff1..8dad457 100644
 +                return ":" + escapeName(token.name, charsToEscapeInName) + "(" + token.data + ")";
              }
 -            return ":" + escapeName(token.name) + "(" + stringify(token.data) + ")";
-+            return ":" + escapeName(token.name, charsToEscapeInName) + "(" + stringify(token.data) + ")";
++            return ":" + escapeName(token.name, charsToEscapeInName) + "(";
          case "attribute":
              if (token.action === "exists") {
 -                return "[" + escapeName(token.name) + "]";
