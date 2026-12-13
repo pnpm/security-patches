@@ -1,0 +1,47 @@
+diff --git a/lib/unpack.js b/lib/unpack.js
+index 03172e2..ecd1711 100644
+--- a/lib/unpack.js
++++ b/lib/unpack.js
+@@ -49,6 +49,8 @@ const getFlag = require('./get-write-flag.js')
+ const platform = process.env.TESTING_TAR_FAKE_PLATFORM || process.platform
+ const isWindows = platform === 'win32'
+ const DEFAULT_MAX_DEPTH = 1024
++// Longer than any path that a supported platform can create.
++const MAX_PATH_LENGTH = 32768
+ 
+ // Unlinks on Windows are not atomic.
+ //
+@@ -274,6 +276,33 @@ class Unpack extends Parser {
+       return false
+     }
+ 
++    // The path reservation system does work for each parent
++    // directory of the path and of the linkpath.
++    const { linkpath } = entry
++    if (linkpath &&
++      isFinite(this.maxDepth) &&
++      normPath(linkpath).split('/').length > this.maxDepth) {
++      this.warn('TAR_ENTRY_ERROR', 'linkpath excessively deep', {
++        entry,
++        path: p,
++        linkpath,
++        maxDepth: this.maxDepth,
++      })
++      return false
++    }
++    for (const field of ['path', 'linkpath']) {
++      const { length } = entry[field] || ''
++      if (length > MAX_PATH_LENGTH) {
++        this.warn('TAR_ENTRY_ERROR', `${field} excessively long`, {
++          entry,
++          path: p,
++          length,
++          maxLength: MAX_PATH_LENGTH,
++        })
++        return false
++      }
++    }
++
+     if (!this.preservePaths) {
+       if (parts.includes('..') || isWindows && /^[a-z]:\.\.$/i.test(parts[0])) {
+         this.warn('TAR_ENTRY_ERROR', `path contains '..'`, {
