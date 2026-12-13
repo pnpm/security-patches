@@ -109,9 +109,23 @@ test('rejects overlapping semver ranges for the same package', () => {
     'patches/protobufjs/b.patch': SAMPLE_DIFF,
   });
 
-  const errors = validateRepo(dir);
+  const errors = validateRepo(dir)
   assert.ok(
     errors.some((err) => err.includes('Overlapping semver ranges for "protobufjs"')),
     `Expected overlap error, got: ${errors.join('; ')}`
-  );
-});
+  )
+})
+
+test('rejects empty or falsy config.yaml values', () => {
+  for (const content of ['', 'null\n', 'false\n', '0\n']) {
+    const dir = makeTempRepo({
+      'package.json': VALID_PKG,
+      'patches/config.yaml': content,
+    })
+    const errors = validateRepo(dir)
+    assert.ok(
+      errors.some((err) => err.includes('patchedDependencies')),
+      `Expected patchedDependencies error for ${JSON.stringify(content)}, got: ${errors.join('; ')}`
+    )
+  }
+})

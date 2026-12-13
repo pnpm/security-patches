@@ -166,10 +166,10 @@ function validateNoOverlappingRanges (rangeRulesByPkg, errors) {
 function readConfigYaml (rootDir, errors) {
   const configPath = path.join(rootDir, 'patches', 'config.yaml')
   try {
-    return YAML.parse(fs.readFileSync(configPath, 'utf8'))
+    return { ok: true, config: YAML.parse(fs.readFileSync(configPath, 'utf8')) }
   } catch (err) {
     errors.push(`Failed to parse patches/config.yaml: ${err.message}`)
-    return null
+    return { ok: false, config: null }
   }
 }
 
@@ -189,11 +189,11 @@ export function validateRepo (rootDir = process.cwd()) {
   const errors = []
   validatePackageJson(rootDir, errors)
 
-  const config = readConfigYaml(rootDir, errors)
-  if (!config) {
+  const { ok, config } = readConfigYaml(rootDir, errors)
+  if (!ok) {
     return errors
   }
-  const patched = config.patchedDependencies
+  const patched = config?.patchedDependencies
   if (!patched || typeof patched !== 'object' || Array.isArray(patched)) {
     errors.push('config.yaml must define a "patchedDependencies" object.')
     return errors
