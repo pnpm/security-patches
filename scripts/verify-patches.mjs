@@ -175,6 +175,52 @@ async function fetchPackument(pkgName, cache) {
   return data;
 }
 
+/**
+ * Splits out file deletions that carry no content, e.g.
+ *
+ *   diff --git a/dist/bundle.js b/dist/bundle.js
+ *   deleted file mode 100644
+ *
+ * pnpm applies these by removing the file, but `git apply` rejects them, so they are
+ * checked separately. The input is a latin1 string so the remaining patch stays byte-exact.
+ */
+export function splitContentlessDeletions(patchText) {
+  const deletedPaths = [];
+  const kept = [];
+  const sections = patchText.split(/^(?=diff --git )/m);
+  for (const section of sections) {
+    const lines = section.split('\n').map((line) => line.replace(/\r$/, ''));
+    const isDeletion = lines.some((line) => line.startsWith('deleted file mode '));
+    const hasContent = lines.some(
+      (line) => line.startsWith('@@') || line.startsWith('GIT binary patch') || line.startsWith('Binary files '),
+    );
+    if (!section.startsWith('diff --git a/') || !isDeletion || hasContent) {
+      kept.push(section);
+      continue;
+    }
+    const names = lines[0].slice('diff --git a/'.length);
+    const filePath = names.slice(0, (names.length - ' b/'.length) / 2);
+    if (names !== `${filePath} b/${filePath}`) {
+      throw new Error(`Cannot parse deleted file path from "${lines[0]}"`);
+    }
+    deletedPaths.push(filePath);
+  }
+  return { deletedPaths, rest: kept.join('') };
+}
+
+function verifyDeletedFilesExist(unpackDir, deletedPaths) {
+  for (const filePath of deletedPaths) {
+    const resolved = path.resolve(unpackDir, filePath);
+    const rel = path.relative(unpackDir, resolved);
+    if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error(`Deleted file path escapes the package: ${filePath}`);
+    }
+    if (!fs.existsSync(resolved) || !fs.lstatSync(resolved).isFile()) {
+      throw new Error(`Patch deletes a file that is not in the package: ${filePath}`);
+    }
+  }
+}
+
 async function verifyTarballApplies(tarballUrl, patchPath) {
   const res = await fetch(tarballUrl);
   if (!res.ok) {
@@ -187,10 +233,16 @@ async function verifyTarballApplies(tarballUrl, patchPath) {
     fs.mkdirSync(unpackDir);
     fs.writeFileSync(tgzPath, Buffer.from(await res.arrayBuffer()));
     execFileSync('tar', ['-xzf', tgzPath, '-C', unpackDir, '--strip-components=1']);
-    execFileSync('git', ['apply', '--check', patchPath], {
-      cwd: unpackDir,
-      stdio: 'pipe',
-    });
+    const { deletedPaths, rest } = splitContentlessDeletions(fs.readFileSync(patchPath, 'latin1'));
+    verifyDeletedFilesExist(unpackDir, deletedPaths);
+    if (rest.includes('diff --git ') || rest.includes('--- ')) {
+      const restPath = path.join(tmpDir, 'rest.patch');
+      fs.writeFileSync(restPath, rest, 'latin1');
+      execFileSync('git', ['apply', '--check', restPath], {
+        cwd: unpackDir,
+        stdio: 'pipe',
+      });
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -8,6 +8,7 @@ import {
   collectExactVersionsByPkg,
   selectMatchingVersions,
   selectTargetRules,
+  splitContentlessDeletions,
 } from '../scripts/verify-patches.mjs';
 
 test('selectMatchingVersions filters exact, v-prefixed, and range specifiers excluding exact overrides', () => {
@@ -111,4 +112,44 @@ test('selectTargetRules detects edits to symlink target and intermediate symlink
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('splitContentlessDeletions separates content-less deletions and keeps the rest byte-exact', () => {
+  const edit = [
+    'diff --git a/src/a.js b/src/a.js',
+    'index 1111111..2222222 100644',
+    '--- a/src/a.js',
+    '+++ b/src/a.js',
+    '@@ -1 +1 @@',
+    '-old();\r',
+    '+safe();\r',
+    '',
+  ].join('\n');
+  const deletionWithContent = [
+    'diff --git a/old.js b/old.js',
+    'deleted file mode 100644',
+    '--- a/old.js',
+    '+++ /dev/null',
+    '@@ -1 +0,0 @@',
+    '-gone();',
+    '',
+  ].join('\n');
+  const contentless = [
+    'diff --git a/dist/with space.min.js b/dist/with space.min.js',
+    'deleted file mode 100644',
+    'diff --git a/dist/b.js b/dist/b.js',
+    'deleted file mode 100644',
+    'index 1111111..0000000',
+    '',
+  ].join('\n');
+
+  assert.deepEqual(splitContentlessDeletions(edit + contentless + deletionWithContent), {
+    deletedPaths: ['dist/with space.min.js', 'dist/b.js'],
+    rest: edit + deletionWithContent,
+  });
+  assert.deepEqual(splitContentlessDeletions(contentless), {
+    deletedPaths: ['dist/with space.min.js', 'dist/b.js'],
+    rest: '',
+  });
+  assert.deepEqual(splitContentlessDeletions(edit), { deletedPaths: [], rest: edit });
 });
