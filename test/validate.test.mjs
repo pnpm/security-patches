@@ -80,3 +80,31 @@ test('rejects patch paths outside patches/ and invalid GHSA IDs', () => {
   assert.ok(errors.some((err) => err.includes('invalid GHSA ID')));
   assert.ok(errors.some((err) => err.includes('Unreferenced patch file')));
 });
+
+test('rejects overlapping semver ranges for the same package', () => {
+  const dir = makeTempRepo({
+    'package.json': VALID_PKG,
+    'config.yaml': [
+      'patchedDependencies:',
+      '  unused: ignore',
+      '  rules:',
+      '    "protobufjs@>=8.4.1 <=8.7.2":',
+      '      path: ./patches/protobufjs@a.patch',
+      '      fixes:',
+      '        - GHSA-vr58-973w-rrxh',
+      '    "protobufjs@>=8.6.5 <=8.6.6":',
+      '      path: ./patches/protobufjs@b.patch',
+      '      fixes:',
+      '        - GHSA-85hq-9rm8-3w8q',
+      '',
+    ].join('\n'),
+    'patches/protobufjs@a.patch': SAMPLE_DIFF,
+    'patches/protobufjs@b.patch': SAMPLE_DIFF,
+  });
+
+  const errors = validateRepo(dir);
+  assert.ok(
+    errors.some((err) => err.includes('Overlapping semver ranges for "protobufjs"')),
+    `Expected overlap error, got: ${errors.join('; ')}`,
+  );
+});

@@ -1,0 +1,181 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import semver from 'semver';
+import YAML from 'yaml';
+import { parsePatchKey } from './validate.mjs';
+
+export function selectMatchingVersions(versions, parsedKey) {
+  const matched = versions.filter((ver) => {
+    if (parsedKey.isExact) {
+      return ver === parsedKey.spec;
+    }
+    if (parsedKey.spec === null) {
+      return semver.valid(ver) !== null && semver.prerelease(ver) === null;
+    }
+    return semver.satisfies(ver, parsedKey.range, { includePrerelease: false });
+  });
+  return matched.sort(semver.compare);
+}
+
+export function selectTargetRules(currentConfig, baseConfig, { all = false, changedFiles = new Set() } = {}) {
+  const currentRules = currentConfig?.patchedDependencies?.rules ?? {};
+  const baseRules = baseConfig?.patchedDependencies?.rules ?? {};
+  const selected = [];
+  for (const [patchKey, rule] of Object.entries(currentRules)) {
+    if (all) {
+      selected.push([patchKey, rule]);
+      continue;
+    }
+    const prevRule = baseRules[patchKey];
+    const normalizedPatchPath = typeof rule?.path === 'string' ? rule.path.replace(/^\.\//, '') : '';
+    const ruleChanged = JSON.stringify(rule) !== JSON.stringify(prevRule);
+    const patchFileChanged = normalizedPatchPath !== '' && changedFiles.has(normalizedPatchPath);
+    if (ruleChanged || patchFileChanged) {
+      selected.push([patchKey, rule]);
+    }
+  }
+  return selected;
+}
+
+function parseArgs(argv) {
+  const opts = { all: false, base: null, maxVersions: 50 };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    const next = argv[i + 1];
+    if (arg === '--all') {
+      opts.all = true;
+    } else if (arg === '--base' && next) {
+      opts.base = next;
+      i += 1;
+    } else if (arg === '--max-versions' && next) {
+      opts.maxVersions = Number(next);
+      i += 1;
+    }
+  }
+  return opts;
+}
+
+function gitChangedFiles(rootDir, baseRef) {
+  const out = execFileSync('git', ['diff', '--name-only', `${baseRef}...HEAD`], {
+    cwd: rootDir,
+    encoding: 'utf8',
+  });
+  return new Set(out.split(/\r?\n/).filter(Boolean));
+}
+
+function readBaseConfig(rootDir, baseRef) {
+  try {
+    const raw = execFileSync('git', ['show', `${baseRef}:config.yaml`], {
+      cwd: rootDir,
+      encoding: 'utf8',
+    });
+    return YAML.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchPackument(pkgName, cache) {
+  if (cache.has(pkgName)) {
+    return cache.get(pkgName);
+  }
+  const encoded = pkgName.startsWith('@')
+    ? `@${encodeURIComponent(pkgName.slice(1))}`
+    : encodeURIComponent(pkgName);
+  const res = await fetch(`https://registry.npmjs.org/${encoded}`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} fetching packument for ${pkgName}`);
+  }
+  const data = await res.json();
+  cache.set(pkgName, data);
+  return data;
+}
+
+async function verifyTarballApplies(tarballUrl, patchPath) {
+  const res = await fetch(tarballUrl);
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} downloading ${tarballUrl}`);
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-patch-check-'));
+  try {
+    const tgzPath = path.join(tmpDir, 'pkg.tgz');
+    const unpackDir = path.join(tmpDir, 'pkg');
+    fs.mkdirSync(unpackDir);
+    fs.writeFileSync(tgzPath, Buffer.from(await res.arrayBuffer()));
+    execFileSync('tar', ['-xzf', tgzPath, '-C', unpackDir, '--strip-components=1']);
+    execFileSync('git', ['apply', '--check', patchPath], {
+      cwd: unpackDir,
+      stdio: 'pipe',
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const rootDir = process.cwd();
+  const opts = parseArgs(process.argv.slice(2));
+  const currentConfig = YAML.parse(fs.readFileSync(path.join(rootDir, 'config.yaml'), 'utf8'));
+  const baseConfig = opts.base ? readBaseConfig(rootDir, opts.base) : null;
+  const changedFiles = opts.base ? gitChangedFiles(rootDir, opts.base) : new Set();
+
+  const targets = selectTargetRules(currentConfig, baseConfig, {
+    all: opts.all || !opts.base,
+    changedFiles,
+  });
+
+  if (targets.length === 0) {
+    console.log('No changed patch rules to verify.');
+    return;
+  }
+
+  const packumentCache = new Map();
+  const failures = [];
+
+  for (const [patchKey, rule] of targets) {
+    const parsed = parsePatchKey(patchKey);
+    const patchPath = path.resolve(rootDir, rule.path);
+    const packument = await fetchPackument(parsed.name, packumentCache);
+    const allVersions = Object.keys(packument.versions ?? {});
+    const matched = selectMatchingVersions(allVersions, parsed);
+    if (matched.length === 0) {
+      failures.push(`${patchKey}: no published npm versions match "${parsed.spec ?? '*'}"`);
+      continue;
+    }
+    const versionsToCheck = matched.slice(-opts.maxVersions);
+    for (const version of versionsToCheck) {
+      const tarballUrl = packument.versions?.[version]?.dist?.tarball;
+      if (!tarballUrl) {
+        failures.push(`${patchKey} (${version}): missing tarball URL`);
+        continue;
+      }
+      try {
+        await verifyTarballApplies(tarballUrl, patchPath);
+        console.log(`PASS ${patchKey} -> ${parsed.name}@${version}`);
+      } catch (err) {
+        const stderr = err.stderr ? String(err.stderr).trim() : err.message;
+        failures.push(`${patchKey} (${parsed.name}@${version}): ${stderr}`);
+      }
+    }
+  }
+
+  if (failures.length > 0) {
+    for (const failure of failures) {
+      console.error(`FAIL ${failure}`);
+    }
+    process.exit(1);
+  }
+  console.log(`Verified ${targets.length} patch rule(s) cleanly.`);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
