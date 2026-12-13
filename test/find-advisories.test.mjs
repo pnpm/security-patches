@@ -12,7 +12,7 @@ test('collectCoveredGhsas normalizes case from config.yaml rules', () => {
       unused: 'ignore',
       rules: {
         'foo@1.0.0': {
-          path: './patches/foo@1.0.0.patch',
+          path: './foo/1.0.0.patch',
           fixes: ['ghsa-1111-2222-3333'],
         },
       },

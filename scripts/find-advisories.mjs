@@ -126,7 +126,9 @@ async function fetchWeeklyDownloads(pkgName, cache) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const config = YAML.parse(fs.readFileSync(path.join(process.cwd(), 'config.yaml'), 'utf8'));
+  const config = YAML.parse(
+    fs.readFileSync(path.join(process.cwd(), 'patches', 'config.yaml'), 'utf8'),
+  );
   const covered = collectCoveredGhsas(config);
   const sinceIso = new Date(Date.now() - opts.days * 86_400_000).toISOString();
 
