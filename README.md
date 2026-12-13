@@ -61,6 +61,13 @@ and add the `include` block to `pnpm-workspace.yaml`.
    pnpm test
    ```
 
+A rule's `fixes` makes `pnpm audit` stop reporting the advisory, so the patch must cover every copy of the vulnerable code in the package, including prebuilt bundles. If a bundle cannot be patched practically (for example minified code), delete it in the patch instead. pnpm removes a file listed as a deletion without its content:
+
+```diff
+diff --git a/dist/bundle.min.js b/dist/bundle.min.js
+deleted file mode 100644
+```
+
 ## Tracking New Advisories
 
 Run the advisory discovery script to list recent reviewed npm advisories from the GitHub Advisory Database that are not yet covered in `config.yaml` and meet a weekly download threshold:
