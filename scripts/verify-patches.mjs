@@ -58,7 +58,7 @@ export function resolvePatchRepoPaths(rulePath, rootDir = null) {
   if (rootDir) {
     try {
       const realRoot = fs.realpathSync(rootDir);
-      let current = path.resolve(rootDir, lexical);
+      let current = path.resolve(realRoot, lexical);
       for (let hop = 0; hop < 40; hop += 1) {
         const rel = path.relative(realRoot, current).replaceAll(path.sep, '/');
         if (rel && !rel.startsWith('..')) {
