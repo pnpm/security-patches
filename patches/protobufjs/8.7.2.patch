@@ -262,6 +262,71 @@ index b795a80..c2ba3a1 100644
  
          // unwrap value type if mapped
          if (object && object["@type"]) {
+diff --git a/ext/protojson.js b/ext/protojson.js
+index 8dea7d9..d60a022 100644
+--- a/ext/protojson.js
++++ b/ext/protojson.js
+@@ -91,6 +91,15 @@ function invalid(name, value, what) {
+     return Error(name + ": " + what + ": " + JSON.stringify(value));
+ }
+ 
++function normalizeIntegerString(str, name, what) {
++    str = str.replace(/^\+/, "").replace(/^(-?)0+(?=\d)/, "$1");
++    if (str === "-0")
++        str = "0";
++    if (str.length > 20) // max uint64 and min int64
++        throw Error(name + ": out of range for " + what);
++    return str;
++}
++
+ function parseIntegerString(value, type, name) {
+     var str;
+     if (typeof value === "number") {
+@@ -113,6 +122,7 @@ function parseIntegerString(value, type, name) {
+         throw invalid(name, value, "expected integer (number or string)");
+ 
+     var range = INT_RANGE[type];
++    str = normalizeIntegerString(str, name, type);
+     if (LONG_TYPE[type]) {
+         if (hasBigInt) {
+             var big = BigInt(str);
+@@ -128,17 +138,17 @@ function parseMapIntegerKey(key, type, name) {
+     var unsigned = type === "uint32" || type === "fixed32" || type === "uint64" || type === "fixed64";
+     if (!(unsigned ? /^[0-9]+$/ : /^-?[0-9]+$/).test(key))
+         throw invalid(name, key, "invalid " + type + " map key");
++    var range = INT_RANGE[type];
++    key = normalizeIntegerString(key, name, type + " map key");
+     if (hasBigInt) {
+-        var big = BigInt(key),
+-            range = INT_RANGE[type];
++        var big = BigInt(key);
+         if (big < BigInt(range[0]) || big > BigInt(range[1]))
+             throw invalid(name, key, "out of range for " + type + " map key");
+         return big.toString();
+     }
+     parseIntegerString(key, type, name);
+     if (LONG_TYPE[type]) {
+-        var normalized = key.replace(/^-?0+(?=\d)/, key.charAt(0) === "-" ? "-" : "");
+-        return normalized === "-0" ? "0" : normalized;
++        return key;
+     }
+     return String(Number(key));
+ }
+diff --git a/ext/textformat.js b/ext/textformat.js
+index 2af64bd..923d3cb 100644
+--- a/ext/textformat.js
++++ b/ext/textformat.js
+@@ -842,6 +842,10 @@ function parseInteger(token, sign, unsigned, bits) {
+     } else if (!/^(?:0|[1-9][0-9]*)$/.test(raw))
+         throw Error("integer value expected");
+ 
++    digits = digits.replace(/^0+(?=.)/, "");
++    if (digits.length > Math.ceil(bits / 3)) // 3 bits per octal digit
++        throw Error((unsigned ? "unsigned " : "") + "integer value out of range");
++
+     if (typeof util.global.BigInt === "function")
+         return parseIntegerBigInt(digits, radix, sign, unsigned, bits);
+ 
 diff --git a/dist/light/protobuf.js b/dist/light/protobuf.js
 deleted file mode 100644
 diff --git a/dist/light/protobuf.js.map b/dist/light/protobuf.js.map
