@@ -1,0 +1,106 @@
+diff --git a/lib/server.js b/lib/server.js
+--- a/lib/server.js
++++ b/lib/server.js
+@@ -27,6 +27,7 @@
+         pingInterval: 25000,
+         upgradeTimeout: 10000,
+         maxHttpBufferSize: 1e6,
++        maxBufferedChunks: 10000,
+         transports: Object.keys(transports),
+         allowUpgrades: true,
+         httpCompression: {
+@@ -255,6 +256,7 @@
+       var transport = new transports[transportName](req);
+       if ("polling" === transportName) {
+         transport.maxHttpBufferSize = this.opts.maxHttpBufferSize;
++        transport.maxBufferedChunks = this.opts.maxBufferedChunks;
+         transport.httpCompression = this.opts.httpCompression;
+       } else if ("websocket" === transportName) {
+         transport.perMessageDeflate = this.opts.perMessageDeflate;
+diff --git a/lib/transports/polling.js b/lib/transports/polling.js
+--- a/lib/transports/polling.js
++++ b/lib/transports/polling.js
+@@ -19,6 +19,7 @@
+ 
+     this.closeTimeout = 30 * 1000;
+     this.maxHttpBufferSize = null;
++    this.maxBufferedChunks = 10000;
+     this.httpCompression = null;
+   }
+ 
+@@ -117,14 +118,16 @@
+     this.dataReq = req;
+     this.dataRes = res;
+ 
+-    let chunks = isBinary ? Buffer.concat([]) : "";
++    let buffers = [];
++    let contentLength = 0;
++    let isAborted = false;
+     const self = this;
+ 
+     function cleanup() {
+       req.removeListener("data", onData);
+       req.removeListener("end", onEnd);
+       req.removeListener("close", onClose);
+-      self.dataReq = self.dataRes = chunks = null;
++      self.dataReq = self.dataRes = buffers = null;
+     }
+ 
+     function onClose() {
+@@ -132,24 +135,36 @@
+       self.onError("data request connection closed prematurely");
+     }
+ 
+-    function onData(data) {
+-      let contentLength;
+-      if (isBinary) {
+-        chunks = Buffer.concat([chunks, data]);
+-        contentLength = chunks.length;
+-      } else {
+-        chunks += data;
+-        contentLength = Buffer.byteLength(chunks);
+-      }
++    function onData(chunk) {
++      contentLength += chunk.length;
+ 
+       if (contentLength > self.maxHttpBufferSize) {
+-        chunks = isBinary ? Buffer.concat([]) : "";
+-        req.connection.destroy();
++        isAborted = true;
++        res.writeHead(413).end();
++        self.onError("payload too large");
++        cleanup();
++        req.destroy();
++        return;
++      }
++
++      buffers.push(chunk);
++
++      if (buffers.length > self.maxBufferedChunks) {
++        isAborted = true;
++        res.writeHead(413).end();
++        self.onError("too many chunks");
++        cleanup();
++        req.destroy();
+       }
+     }
+ 
+     function onEnd() {
+-      self.onData(chunks);
++      if (isAborted) {
++        return;
++      }
++
++      const finalBuffer = Buffer.concat(buffers, contentLength);
++      self.onData(isBinary ? finalBuffer : finalBuffer.toString());
+ 
+       const headers = {
+         // text/html is required instead of text/plain to avoid an
+@@ -164,7 +179,6 @@
+     }
+ 
+     req.on("close", onClose);
+-    if (!isBinary) req.setEncoding("utf8");
+     req.on("data", onData);
+     req.on("end", onEnd);
+   }

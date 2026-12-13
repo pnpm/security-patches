@@ -1,0 +1,120 @@
+diff --git a/build/server.d.ts b/build/server.d.ts
+--- a/build/server.d.ts
++++ b/build/server.d.ts
+@@ -55,6 +55,11 @@
+      */
+     maxHttpBufferSize?: number;
+     /**
++     * The maximum number of chunks that can be buffered while reading an HTTP request body.
++     * @default 10_000
++     */
++    maxBufferedChunks?: number;
++    /**
+      * A function that receives a given handshake or upgrade request as its first parameter,
+      * and can decide whether to continue or not. The second argument is a function that needs
+      * to be called with the decided information: fn(err, success), where success is a boolean
+diff --git a/build/server.js b/build/server.js
+--- a/build/server.js
++++ b/build/server.js
+@@ -56,6 +56,7 @@
+             },
+             cors: false,
+             allowEIO3: false,
++            maxBufferedChunks: 10000,
+         }, opts);
+         if (opts.cookie) {
+             this.opts.cookie = Object.assign({
+@@ -281,6 +282,7 @@
+             var transport = this.createTransport(transportName, req);
+             if ("polling" === transportName) {
+                 transport.maxHttpBufferSize = this.opts.maxHttpBufferSize;
++                transport.maxBufferedChunks = this.opts.maxBufferedChunks;
+                 transport.httpCompression = this.opts.httpCompression;
+             }
+             else if ("websocket" === transportName) {
+diff --git a/build/transports/polling.d.ts b/build/transports/polling.d.ts
+--- a/build/transports/polling.d.ts
++++ b/build/transports/polling.d.ts
+@@ -2,6 +2,7 @@
+ import type { Packet, RawData } from "engine.io-parser";
+ export declare class Polling extends Transport {
+     maxHttpBufferSize: number;
++    maxBufferedChunks: number;
+     httpCompression: any;
+     private req;
+     private res;
+diff --git a/build/transports/polling.js b/build/transports/polling.js
+--- a/build/transports/polling.js
++++ b/build/transports/polling.js
+@@ -19,6 +19,7 @@
+      */
+     constructor(req) {
+         super(req);
++        this.maxBufferedChunks = 10000;
+         this.closeTimeout = 30 * 1000;
+     }
+     /**
+@@ -103,9 +104,8 @@
+         this.dataReq = req;
+         this.dataRes = res;
+         const buffers = [];
+-        let stringChunks = "";
+         let contentLength = 0;
+-        let exceededMaxHttpBufferSize = false;
++        let isAborted = false;
+         const cleanup = () => {
+             req.removeListener("data", onData);
+             req.removeListener("end", onEnd);
+@@ -117,28 +117,31 @@
+             this.onError("data request connection closed prematurely");
+         };
+         const onData = (chunk) => {
+-            contentLength += isBinary ? chunk.length : Buffer.byteLength(chunk);
++            contentLength += chunk.length;
+             if (contentLength > this.maxHttpBufferSize) {
+-                exceededMaxHttpBufferSize = true;
++                isAborted = true;
+                 res.writeHead(413).end();
++                this.onError("payload too large");
+                 cleanup();
++                req.destroy();
+                 return;
+             }
+-            if (isBinary) {
+-                buffers.push(chunk);
+-            }
+-            else {
+-                stringChunks += chunk;
++            buffers.push(chunk);
++            if (buffers.length > this.maxBufferedChunks) {
++                isAborted = true;
++                res.writeHead(413).end();
++                this.onError("too many chunks");
++                cleanup();
++                req.destroy();
++                return;
+             }
+         };
+         const onEnd = () => {
+-            if (exceededMaxHttpBufferSize) {
++            if (isAborted) {
+                 return;
+             }
+-            const chunks = isBinary
+-                ? Buffer.concat(buffers, contentLength)
+-                : stringChunks;
+-            this.onData(chunks);
++            const finalBuffer = Buffer.concat(buffers, contentLength);
++            this.onData(isBinary ? finalBuffer : finalBuffer.toString());
+             const headers = {
+                 // text/html is required instead of text/plain to avoid an
+                 // unwanted download dialog on certain user-agents (GH-43)
+@@ -150,8 +153,6 @@
+             cleanup();
+         };
+         req.on("close", onClose);
+-        if (!isBinary)
+-            req.setEncoding("utf8");
+         req.on("data", onData);
+         req.on("end", onEnd);
+     }
