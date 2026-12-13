@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { parsePatchKey } from '../scripts/validate.mjs';
 import {
@@ -77,4 +80,32 @@ test('selectTargetRules selects unchanged range rule when an exact override is r
     selected.map(([key]) => key),
     ['a@>=1.0.0 <2.0.0'],
   );
+});
+
+test('selectTargetRules detects edits to symlink target patch files', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-verify-symlink-'));
+  try {
+    const pkgDir = path.join(tmpDir, 'patches', 'foo');
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, 'actual.patch'), 'diff');
+    fs.symlinkSync('actual.patch', path.join(pkgDir, 'link.patch'));
+
+    const config = {
+      patchedDependencies: {
+        rules: {
+          'foo@1.0.0': { path: './foo/link.patch', fixes: ['GHSA-1111-2222-3333'] },
+        },
+      },
+    };
+    const selected = selectTargetRules(config, config, {
+      changedFiles: new Set(['patches/foo/actual.patch']),
+      rootDir: tmpDir,
+    });
+    assert.deepEqual(
+      selected.map(([key]) => key),
+      ['foo@1.0.0'],
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

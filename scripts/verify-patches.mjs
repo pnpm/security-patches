@@ -49,7 +49,32 @@ export function normalizeRepoPatchPath(rulePath) {
   return path.posix.normalize(`patches/${rulePath.replaceAll('\\', '/')}`);
 }
 
-export function selectTargetRules(currentConfig, baseConfig, { all = false, changedFiles = new Set() } = {}) {
+export function resolvePatchRepoPaths(rulePath, rootDir = null) {
+  const lexical = normalizeRepoPatchPath(rulePath);
+  if (!lexical) {
+    return [];
+  }
+  const paths = [lexical];
+  if (rootDir) {
+    try {
+      const realRoot = fs.realpathSync(rootDir);
+      const realTarget = fs.realpathSync(path.resolve(rootDir, lexical));
+      const rel = path.relative(realRoot, realTarget).replaceAll(path.sep, '/');
+      if (rel && !rel.startsWith('..') && rel !== lexical) {
+        paths.push(rel);
+      }
+    } catch {
+      // ignore missing files in unit tests or deleted targets
+    }
+  }
+  return paths;
+}
+
+export function selectTargetRules(
+  currentConfig,
+  baseConfig,
+  { all = false, changedFiles = new Set(), rootDir = null } = {},
+) {
   const currentRules = currentConfig?.patchedDependencies?.rules ?? {};
   const baseRules = baseConfig?.patchedDependencies?.rules ?? {};
   const baseExactByPkg = collectExactVersionsByPkg(baseConfig);
@@ -61,9 +86,9 @@ export function selectTargetRules(currentConfig, baseConfig, { all = false, chan
       continue;
     }
     const prevRule = baseRules[patchKey];
-    const repoRelPatchPath = normalizeRepoPatchPath(rule?.path);
+    const patchPaths = resolvePatchRepoPaths(rule?.path, rootDir);
     const ruleChanged = JSON.stringify(rule) !== JSON.stringify(prevRule);
-    const patchFileChanged = repoRelPatchPath !== '' && changedFiles.has(repoRelPatchPath);
+    const patchFileChanged = patchPaths.some((p) => changedFiles.has(p));
     const parsed = parsePatchKey(patchKey);
     const currentExact = currentExactByPkg.get(parsed.name) ?? new Set();
     const removedExact = [...(baseExactByPkg.get(parsed.name) ?? [])].filter(
@@ -98,11 +123,11 @@ function parseArgs(argv) {
 }
 
 function gitChangedFiles(rootDir, baseRef) {
-  const out = execFileSync('git', ['diff', '--name-only', `${baseRef}...HEAD`], {
+  const out = execFileSync('git', ['diff', '--name-only', '-z', `${baseRef}...HEAD`], {
     cwd: rootDir,
     encoding: 'utf8',
   });
-  return new Set(out.split(/\r?\n/).filter(Boolean));
+  return new Set(out.split('\0').filter(Boolean));
 }
 
 function readBaseConfig(rootDir, baseRef) {
@@ -173,6 +198,7 @@ async function main() {
   const targets = selectTargetRules(currentConfig, baseConfig, {
     all: opts.all || !opts.base,
     changedFiles,
+    rootDir,
   });
 
   if (targets.length === 0) {
