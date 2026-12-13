@@ -4,11 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+
 import { validateRepo } from '../scripts/validate.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-function makeTempRepo(files) {
+function makeTempRepo (files) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-sec-patches-'));
   for (const [relPath, content] of Object.entries(files)) {
     const fullPath = path.join(dir, relPath);
@@ -111,6 +112,6 @@ test('rejects overlapping semver ranges for the same package', () => {
   const errors = validateRepo(dir);
   assert.ok(
     errors.some((err) => err.includes('Overlapping semver ranges for "protobufjs"')),
-    `Expected overlap error, got: ${errors.join('; ')}`,
+    `Expected overlap error, got: ${errors.join('; ')}`
   );
 });

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+
 import { parsePatchKey } from '../scripts/validate.mjs';
 import {
   collectExactVersionsByPkg,
@@ -17,11 +18,11 @@ test('selectMatchingVersions filters exact, v-prefixed, and range specifiers exc
     selectMatchingVersions(versions, parsePatchKey('protobufjs@>=8.0.0 <=8.4.2'), {
       excludedExactVersions: new Set(['8.0.1']),
     }),
-    ['8.0.0', '8.4.2'],
+    ['8.0.0', '8.4.2']
   );
   assert.deepEqual(
     selectMatchingVersions(versions, parsePatchKey('protobufjs@v8.0.1')),
-    ['8.0.1'],
+    ['8.0.1']
   );
   const exactMap = collectExactVersionsByPkg({
     patchedDependencies: { rules: { 'protobufjs@v8.0.1': {} } },
@@ -53,7 +54,7 @@ test('selectTargetRules picks added/modified rules and non-canonical modified pa
   });
   assert.deepEqual(
     selected.map(([key]) => key),
-    ['b@1.0.0', 'c@2.0.0'],
+    ['b@1.0.0', 'c@2.0.0']
   );
 });
 
@@ -79,7 +80,7 @@ test('selectTargetRules selects unchanged range rule when an exact override is r
   const selected = selectTargetRules(currentConfig, baseConfig);
   assert.deepEqual(
     selected.map(([key]) => key),
-    ['a@>=1.0.0 <2.0.0'],
+    ['a@>=1.0.0 <2.0.0']
   );
 });
 
@@ -106,7 +107,7 @@ test('selectTargetRules detects edits to symlink target and intermediate symlink
       });
       assert.deepEqual(
         selected.map(([key]) => key),
-        ['foo@1.0.0'],
+        ['foo@1.0.0']
       );
     }
   } finally {
