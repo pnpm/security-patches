@@ -7,10 +7,17 @@ import semver from 'semver';
 import YAML from 'yaml';
 import { parsePatchKey } from './validate.mjs';
 
-export function selectMatchingVersions(versions, parsedKey) {
+export function selectMatchingVersions(
+  versions,
+  parsedKey,
+  { excludedExactVersions = new Set() } = {},
+) {
   const matched = versions.filter((ver) => {
     if (parsedKey.isExact) {
       return ver === parsedKey.spec;
+    }
+    if (excludedExactVersions.has(ver)) {
+      return false;
     }
     if (parsedKey.spec === null) {
       return semver.valid(ver) !== null && semver.prerelease(ver) === null;
@@ -18,6 +25,28 @@ export function selectMatchingVersions(versions, parsedKey) {
     return semver.satisfies(ver, parsedKey.range, { includePrerelease: false });
   });
   return matched.sort(semver.compare);
+}
+
+export function collectExactVersionsByPkg(config) {
+  const exactByPkg = new Map();
+  const rules = config?.patchedDependencies?.rules ?? {};
+  for (const patchKey of Object.keys(rules)) {
+    const parsed = parsePatchKey(patchKey);
+    if (!parsed.isExact) {
+      continue;
+    }
+    const set = exactByPkg.get(parsed.name) ?? new Set();
+    set.add(parsed.spec);
+    exactByPkg.set(parsed.name, set);
+  }
+  return exactByPkg;
+}
+
+export function normalizeRepoPatchPath(rulePath) {
+  if (typeof rulePath !== 'string' || rulePath.length === 0) {
+    return '';
+  }
+  return path.posix.normalize(`patches/${rulePath.replaceAll('\\', '/')}`);
 }
 
 export function selectTargetRules(currentConfig, baseConfig, { all = false, changedFiles = new Set() } = {}) {
@@ -30,8 +59,7 @@ export function selectTargetRules(currentConfig, baseConfig, { all = false, chan
       continue;
     }
     const prevRule = baseRules[patchKey];
-    const relFromPatches = typeof rule?.path === 'string' ? rule.path.replace(/^\.\//, '') : '';
-    const repoRelPatchPath = relFromPatches ? `patches/${relFromPatches}` : '';
+    const repoRelPatchPath = normalizeRepoPatchPath(rule?.path);
     const ruleChanged = JSON.stringify(rule) !== JSON.stringify(prevRule);
     const patchFileChanged = repoRelPatchPath !== '' && changedFiles.has(repoRelPatchPath);
     if (ruleChanged || patchFileChanged) {
@@ -42,7 +70,7 @@ export function selectTargetRules(currentConfig, baseConfig, { all = false, chan
 }
 
 function parseArgs(argv) {
-  const opts = { all: false, base: null, maxVersions: 50 };
+  const opts = { all: false, base: null, maxVersions: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const next = argv[i + 1];
@@ -143,6 +171,7 @@ async function main() {
   }
 
   const packumentCache = new Map();
+  const exactVersionsByPkg = collectExactVersionsByPkg(currentConfig);
   const failures = [];
 
   for (const [patchKey, rule] of targets) {
@@ -150,12 +179,17 @@ async function main() {
     const patchPath = path.resolve(patchesDir, rule.path);
     const packument = await fetchPackument(parsed.name, packumentCache);
     const allVersions = Object.keys(packument.versions ?? {});
-    const matched = selectMatchingVersions(allVersions, parsed);
+    const matched = selectMatchingVersions(allVersions, parsed, {
+      excludedExactVersions: exactVersionsByPkg.get(parsed.name) ?? new Set(),
+    });
     if (matched.length === 0) {
       failures.push(`${patchKey}: no published npm versions match "${parsed.spec ?? '*'}"`);
       continue;
     }
-    const versionsToCheck = matched.slice(-opts.maxVersions);
+    const versionsToCheck = opts.maxVersions ? matched.slice(-opts.maxVersions) : matched;
+    if (opts.maxVersions && matched.length > opts.maxVersions) {
+      console.log(`Sampling ${versionsToCheck.length}/${matched.length} versions for ${patchKey}`);
+    }
     for (const version of versionsToCheck) {
       const tarballUrl = packument.versions?.[version]?.dist?.tarball;
       if (!tarballUrl) {

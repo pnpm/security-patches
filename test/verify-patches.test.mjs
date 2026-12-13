@@ -2,28 +2,35 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parsePatchKey } from '../scripts/validate.mjs';
 import {
+  collectExactVersionsByPkg,
   selectMatchingVersions,
   selectTargetRules,
 } from '../scripts/verify-patches.mjs';
 
-test('selectMatchingVersions filters exact and range specifiers', () => {
+test('selectMatchingVersions filters exact, v-prefixed, and range specifiers excluding exact overrides', () => {
   const versions = ['8.0.0', '8.0.1', '8.1.0-alpha.1', '8.4.2', '8.8.0'];
   assert.deepEqual(
-    selectMatchingVersions(versions, parsePatchKey('protobufjs@>=8.0.0 <=8.4.2')),
-    ['8.0.0', '8.0.1', '8.4.2'],
+    selectMatchingVersions(versions, parsePatchKey('protobufjs@>=8.0.0 <=8.4.2'), {
+      excludedExactVersions: new Set(['8.0.1']),
+    }),
+    ['8.0.0', '8.4.2'],
   );
   assert.deepEqual(
-    selectMatchingVersions(versions, parsePatchKey('protobufjs@8.0.1')),
+    selectMatchingVersions(versions, parsePatchKey('protobufjs@v8.0.1')),
     ['8.0.1'],
   );
+  const exactMap = collectExactVersionsByPkg({
+    patchedDependencies: { rules: { 'protobufjs@v8.0.1': {} } },
+  });
+  assert.deepEqual([...exactMap.get('protobufjs')], ['8.0.1']);
 });
 
-test('selectTargetRules picks added/modified rules and modified patch files', () => {
+test('selectTargetRules picks added/modified rules and non-canonical modified patch paths', () => {
   const baseConfig = {
     patchedDependencies: {
       rules: {
         'a@1.0.0': { path: './a/1.0.0.patch', fixes: ['GHSA-1111-2222-3333'] },
-        'b@1.0.0': { path: './b/1.0.0.patch', fixes: ['GHSA-4444-5555-6666'] },
+        'b@1.0.0': { path: './b/../b/1.0.0.patch', fixes: ['GHSA-4444-5555-6666'] },
       },
     },
   };
@@ -31,7 +38,7 @@ test('selectTargetRules picks added/modified rules and modified patch files', ()
     patchedDependencies: {
       rules: {
         'a@1.0.0': { path: './a/1.0.0.patch', fixes: ['GHSA-1111-2222-3333'] },
-        'b@1.0.0': { path: './b/1.0.0.patch', fixes: ['GHSA-4444-5555-6666'] },
+        'b@1.0.0': { path: './b/../b/1.0.0.patch', fixes: ['GHSA-4444-5555-6666'] },
         'c@2.0.0': { path: './c/2.0.0.patch', fixes: ['GHSA-7777-8888-9999'] },
       },
     },

@@ -110,8 +110,9 @@ export function parsePatchKey(patchKey) {
   }
   const name = patchKey.slice(0, at);
   const spec = patchKey.slice(at + 1);
-  if (semver.valid(spec)) {
-    return { name, spec, isExact: true, range: spec };
+  const exact = semver.valid(spec);
+  if (exact) {
+    return { name, spec: exact, isExact: true, range: exact };
   }
   const range = semver.validRange(spec);
   return { name, spec, isExact: false, range };
