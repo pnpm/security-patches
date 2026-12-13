@@ -1,0 +1,145 @@
+diff --git a/src/decoder.js b/src/decoder.js
+index a5f3e06..fe41ff0 100644
+--- a/src/decoder.js
++++ b/src/decoder.js
+@@ -32,7 +32,17 @@ function decoder(mtype) {
+     ("if(q===undefined)q=0")
+     ("if(q>Reader.recursionLimit)")
+         ("throw Error(\"max depth exceeded\")")
+-    ("var c=l===undefined?r.len:r.pos+l,m=g||new this.ctor" + (hasMapField ? ",k,v" : hasImplicitPresenceField ? ",v" : ""))
++    ("var c,m" + (hasMapField ? ",k,v" : hasImplicitPresenceField ? ",v" : ""))
++    ("if(l===undefined)")
++        ("c=r.len")
++    ("else{")
++        ("c=r.pos+l")
++        ("if(c>r.len)")
++            ("throw RangeError(\"index out of range\")")
++        ("l=r.len")
++        ("r.len=c")
++    ("}")
++    ("m=g||new this.ctor")
+     ("while(r.pos<c){")
+         ("var s=r.pos")
+         ("var t=r.tag()")
+@@ -56,7 +66,10 @@ function decoder(mtype) {
+                     ("break")
+                 ("if(%s===util.emptyObject)", ref)
+                     ("%s={}", ref)
+-                ("var c2=r.uint32()+r.pos");
++                ("var c2=r.uint32()+r.pos")
++                ("if(c2>r.len)")
++                    ("throw RangeError(\"index out of range\")")
++                ("r.len=c2");
+ 
+             if (types.defaults[field.keyType] !== undefined) gen
+                 ("k=%j", types.defaults[field.keyType]);
+@@ -92,6 +105,10 @@ function decoder(mtype) {
+                     ("}")
+                     ("r.skipType(u,q,t2)")
+                 ("}");
++            gen
++                ("if(r.pos!==c2)")
++                    ("throw RangeError(\"index out of range\")")
++                ("r.len=c");
+ 
+             var val = types.basic[type] === undefined ? "v||new types[" + i + "].ctor" : "v";
+             if (types.long[field.keyType] !== undefined) gen
+@@ -115,8 +132,14 @@ function decoder(mtype) {
+                     ("if(!(%s&&%s.length))", ref, ref)
+                         ("%s=[]", ref)
+                     ("var c2=r.uint32()+r.pos")
++                    ("if(c2>r.len)")
++                        ("throw RangeError(\"index out of range\")")
++                    ("r.len=c2")
+                     ("while(r.pos<c2)")
+                         ("%s.push(r.%s())", ref, type)
++                    ("if(r.pos!==c2)")
++                        ("throw RangeError(\"index out of range\")")
++                    ("r.len=c")
+                     ("continue")
+                 ("}");
+ 
+@@ -183,6 +206,11 @@ function decoder(mtype) {
+         ("util.makeProp(m,\"$unknowns\",false);")
+         ("(m.$unknowns||(m.$unknowns=[])).push(r.raw(s,r.pos))")
+     ("}")
++    ("if(l!==undefined){")
++        ("if(r.pos!==c)")
++            ("throw RangeError(\"index out of range\")")
++        ("r.len=l")
++    ("}")
+     ("if(z!==undefined)")
+         ("throw Error(\"missing end group\")");
+ 
+diff --git a/src/reader.js b/src/reader.js
+index 1c50e4d..8478a2f 100644
+--- a/src/reader.js
++++ b/src/reader.js
+@@ -93,12 +93,32 @@ Reader.prototype.raw = function read_raw(start, end) {
+     return this._slice.call(this.buf, start, end);
+ };
+ 
++function readVarint32NearEnd(reader) {
++    // Safely read up to four bytes of a varint32 near the reader limit
++    var value = 0;
++    for (var i = 0; i < 4; ++i) {
++        if (reader.pos >= reader.len)
++            throw indexOutOfRange(reader);
++        var b = reader.buf[reader.pos++];
++        value = (value | (b & 127) << i * 7) >>> 0;
++        if (b < 128)
++            return value;
++    }
++    throw indexOutOfRange(reader);
++}
++
+ /**
+  * Reads a varint as an unsigned 32 bit value.
+  * @function
+  * @returns {number} Value read
+  */
+ Reader.prototype.uint32 = function read_uint32() {
++    if (this.len - this.pos < 5) {
++        if (this.pos >= this.len)
++            throw indexOutOfRange(this);
++        if (this.buf[this.pos] >= 128)
++            return readVarint32NearEnd(this);
++    }
+     var buf = this.buf,
+         pos = this.pos,
+         value = (buf[pos] & 127) >>> 0;
+@@ -149,6 +169,12 @@ Reader.prototype.uint32 = function read_uint32() {
+  * @returns {number} Tag read
+  */
+ Reader.prototype.tag = function read_tag() {
++    if (this.len - this.pos < 5) {
++        if (this.pos >= this.len)
++            throw indexOutOfRange(this);
++        if (this.buf[this.pos] >= 128)
++            return readVarint32NearEnd(this);
++    }
+     var buf = this.buf,
+         pos = this.pos,
+         value = (buf[pos] & 127) >>> 0;
+@@ -218,18 +244,16 @@ function readLongVarint() {
+             return bits;
+         i = 0;
+     } else {
+-        for (; i < 3; ++i) {
++        for (; i < 4; ++i) {
+             /* istanbul ignore if */
+             if (this.pos >= this.len)
+                 throw indexOutOfRange(this);
+-            // 1st..3th
++            // 1st..4th
+             bits.lo = (bits.lo | (this.buf[this.pos] & 127) << i * 7) >>> 0;
+             if (this.buf[this.pos++] < 128)
+                 return bits;
+         }
+-        // 4th
+-        bits.lo = (bits.lo | (this.buf[this.pos++] & 127) << i * 7) >>> 0;
+-        return bits;
++        throw indexOutOfRange(this);
+     }
+     if (this.len - this.pos > 4) { // fast route (hi)
+         for (; i < 5; ++i) {

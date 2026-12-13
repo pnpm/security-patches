@@ -1,0 +1,133 @@
+diff --git a/src/decoder.js b/src/decoder.js
+index 07a671b..ac31711 100644
+--- a/src/decoder.js
++++ b/src/decoder.js
+@@ -19,7 +19,17 @@ function decoder(mtype) {
+     var gen = util.codegen(["r", "l", "e"], mtype.name + "$decode")
+     ("if(!(r instanceof Reader))")
+         ("r=Reader.create(r)")
+-    ("var c=l===undefined?r.len:r.pos+l,m=new this.ctor" + (mtype.fieldsArray.filter(function(field) { return field.map; }).length ? ",k,value" : ""))
++    ("var c,m" + (mtype.fieldsArray.filter(function(field) { return field.map; }).length ? ",k,value" : ""))
++    ("if(l===undefined)")
++        ("c=r.len")
++    ("else{")
++        ("c=r.pos+l")
++        ("if(c>r.len)")
++            ("throw RangeError(\"index out of range\")")
++        ("l=r.len")
++        ("r.len=c")
++    ("}")
++    ("m=new this.ctor")
+     ("while(r.pos<c){")
+         ("var t=r.uint32()")
+         ("if(t===e)")
+@@ -37,7 +47,10 @@ function decoder(mtype) {
+         if (field.map) { gen
+                 ("if(%s===util.emptyObject)", ref)
+                     ("%s={}", ref)
+-                ("var c2 = r.uint32()+r.pos");
++                ("var c2 = r.uint32()+r.pos")
++                ("if(c2>r.len)")
++                    ("throw RangeError(\"index out of range\")")
++                ("r.len=c2");
+ 
+             if (types.defaults[field.keyType] !== undefined) gen
+                 ("k=%j", types.defaults[field.keyType]);
+@@ -68,6 +81,10 @@ function decoder(mtype) {
+                             ("break")
+                     ("}")
+                 ("}");
++            gen
++                ("if(r.pos!==c2)")
++                    ("throw RangeError(\"index out of range\")")
++                ("r.len=c");
+ 
+             if (types.long[field.keyType] !== undefined) gen
+                 ("%s[typeof k===\"object\"?util.longToHash(k):k]=value", ref);
+@@ -84,8 +101,14 @@ function decoder(mtype) {
+             if (types.packed[type] !== undefined) gen
+                 ("if((t&7)===2){")
+                     ("var c2=r.uint32()+r.pos")
++                    ("if(c2>r.len)")
++                        ("throw RangeError(\"index out of range\")")
++                    ("r.len=c2")
+                     ("while(r.pos<c2)")
+                         ("%s.push(r.%s())", ref, type)
++                    ("if(r.pos!==c2)")
++                        ("throw RangeError(\"index out of range\")")
++                    ("r.len=c")
+                 ("}else");
+ 
+             // Non-packed
+@@ -111,6 +134,11 @@ function decoder(mtype) {
+                 ("break")
+ 
+         ("}")
++    ("}")
++    ("if(l!==undefined){")
++        ("if(r.pos!==c)")
++            ("throw RangeError(\"index out of range\")")
++        ("r.len=l")
+     ("}");
+ 
+     // Field presence
+diff --git a/src/reader.js b/src/reader.js
+index b4fbf29..341a0c0 100644
+--- a/src/reader.js
++++ b/src/reader.js
+@@ -78,6 +78,20 @@ Reader.create = create();
+ 
+ Reader.prototype._slice = util.Array.prototype.subarray || /* istanbul ignore next */ util.Array.prototype.slice;
+ 
++function readVarint32NearEnd(reader) {
++    // Safely read up to four bytes of a varint32 near the reader limit
++    var value = 0;
++    for (var i = 0; i < 4; ++i) {
++        if (reader.pos >= reader.len)
++            throw indexOutOfRange(reader);
++        var b = reader.buf[reader.pos++];
++        value = (value | (b & 127) << i * 7) >>> 0;
++        if (b < 128)
++            return value;
++    }
++    throw indexOutOfRange(reader);
++}
++
+ /**
+  * Reads a varint as an unsigned 32 bit value.
+  * @function
+@@ -86,6 +100,12 @@ Reader.prototype._slice = util.Array.prototype.subarray || /* istanbul ignore ne
+ Reader.prototype.uint32 = (function read_uint32_setup() {
+     var value = 4294967295; // optimizer type-hint, tends to deopt otherwise (?!)
+     return function read_uint32() {
++        if (this.len - this.pos < 5) {
++            if (this.pos >= this.len)
++                throw indexOutOfRange(this);
++            if (this.buf[this.pos] >= 128)
++                return readVarint32NearEnd(this);
++        }
+         value = (         this.buf[this.pos] & 127       ) >>> 0; if (this.buf[this.pos++] < 128) return value;
+         value = (value | (this.buf[this.pos] & 127) <<  7) >>> 0; if (this.buf[this.pos++] < 128) return value;
+         value = (value | (this.buf[this.pos] & 127) << 14) >>> 0; if (this.buf[this.pos++] < 128) return value;
+@@ -138,18 +158,16 @@ function readLongVarint() {
+             return bits;
+         i = 0;
+     } else {
+-        for (; i < 3; ++i) {
++        for (; i < 4; ++i) {
+             /* istanbul ignore if */
+             if (this.pos >= this.len)
+                 throw indexOutOfRange(this);
+-            // 1st..3th
++            // 1st..4th
+             bits.lo = (bits.lo | (this.buf[this.pos] & 127) << i * 7) >>> 0;
+             if (this.buf[this.pos++] < 128)
+                 return bits;
+         }
+-        // 4th
+-        bits.lo = (bits.lo | (this.buf[this.pos++] & 127) << i * 7) >>> 0;
+-        return bits;
++        throw indexOutOfRange(this);
+     }
+     if (this.len - this.pos > 4) { // fast route (hi)
+         for (; i < 5; ++i) {
