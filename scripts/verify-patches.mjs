@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url'
 import semver from 'semver'
 import YAML from 'yaml'
 
+import { loadMergedConfig, mergePackageConfigs } from './build-config.mjs'
 import { parsePatchKey } from './validate.mjs'
 
 export function selectMatchingVersions (
@@ -156,15 +157,43 @@ function gitChangedFiles (rootDir, baseRef) {
   return new Set(out.split('\0').filter(Boolean))
 }
 
+function readGitFile (rootDir, baseRef, filePath) {
+  return execFileSync('git', ['show', `${baseRef}:${filePath}`], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  })
+}
+
+function readBasePackageConfigs (rootDir, baseRef) {
+  try {
+    const out = execFileSync('git', ['ls-tree', '-r', '--name-only', baseRef, 'patches'], {
+      cwd: rootDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    const entries = []
+    for (const filePath of out.split('\n').filter(Boolean)) {
+      if (!filePath.endsWith('/config.yaml') || filePath === 'patches/config.yaml') {
+        continue
+      }
+      const pkgName = filePath.slice('patches/'.length, -'/config.yaml'.length)
+      entries.push({ pkgName, config: YAML.parse(readGitFile(rootDir, baseRef, filePath)) })
+    }
+    return entries.length > 0 ? mergePackageConfigs(entries) : null
+  } catch {
+    return null
+  }
+}
+
 function readBaseConfig (rootDir, baseRef) {
+  const perPkg = readBasePackageConfigs(rootDir, baseRef)
+  if (perPkg) {
+    return perPkg
+  }
   for (const candidate of ['patches/config.yaml', 'config.yaml']) {
     try {
-      const raw = execFileSync('git', ['show', `${baseRef}:${candidate}`], {
-        cwd: rootDir,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      })
-      return YAML.parse(raw)
+      return YAML.parse(readGitFile(rootDir, baseRef, candidate))
     } catch {
       // try next candidate
     }
@@ -310,9 +339,7 @@ async function main () {
   const rootDir = process.cwd()
   const patchesDir = path.join(rootDir, 'patches')
   const opts = parseArgs(process.argv.slice(2))
-  const currentConfig = YAML.parse(
-    fs.readFileSync(path.join(patchesDir, 'config.yaml'), 'utf8')
-  )
+  const currentConfig = loadMergedConfig(rootDir)
   const targets = selectTargetRules(
     currentConfig,
     opts.base ? readBaseConfig(rootDir, opts.base) : null,
