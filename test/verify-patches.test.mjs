@@ -82,13 +82,14 @@ test('selectTargetRules selects unchanged range rule when an exact override is r
   );
 });
 
-test('selectTargetRules detects edits to symlink target patch files', () => {
+test('selectTargetRules detects edits to symlink target and intermediate symlink paths', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-verify-symlink-'));
   try {
     const pkgDir = path.join(tmpDir, 'patches', 'foo');
     fs.mkdirSync(pkgDir, { recursive: true });
     fs.writeFileSync(path.join(pkgDir, 'actual.patch'), 'diff');
-    fs.symlinkSync('actual.patch', path.join(pkgDir, 'link.patch'));
+    fs.symlinkSync('actual.patch', path.join(pkgDir, 'middle.patch'));
+    fs.symlinkSync('middle.patch', path.join(pkgDir, 'link.patch'));
 
     const config = {
       patchedDependencies: {
@@ -97,14 +98,16 @@ test('selectTargetRules detects edits to symlink target patch files', () => {
         },
       },
     };
-    const selected = selectTargetRules(config, config, {
-      changedFiles: new Set(['patches/foo/actual.patch']),
-      rootDir: tmpDir,
-    });
-    assert.deepEqual(
-      selected.map(([key]) => key),
-      ['foo@1.0.0'],
-    );
+    for (const changed of ['patches/foo/actual.patch', 'patches/foo/middle.patch']) {
+      const selected = selectTargetRules(config, config, {
+        changedFiles: new Set([changed]),
+        rootDir: tmpDir,
+      });
+      assert.deepEqual(
+        selected.map(([key]) => key),
+        ['foo@1.0.0'],
+      );
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

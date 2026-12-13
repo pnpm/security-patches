@@ -54,20 +54,31 @@ export function resolvePatchRepoPaths(rulePath, rootDir = null) {
   if (!lexical) {
     return [];
   }
-  const paths = [lexical];
+  const paths = new Set([lexical]);
   if (rootDir) {
     try {
       const realRoot = fs.realpathSync(rootDir);
+      let current = path.resolve(rootDir, lexical);
+      for (let hop = 0; hop < 40; hop += 1) {
+        const rel = path.relative(realRoot, current).replaceAll(path.sep, '/');
+        if (rel && !rel.startsWith('..')) {
+          paths.add(rel);
+        }
+        if (!fs.lstatSync(current).isSymbolicLink()) {
+          break;
+        }
+        current = path.resolve(path.dirname(current), fs.readlinkSync(current));
+      }
       const realTarget = fs.realpathSync(path.resolve(rootDir, lexical));
       const rel = path.relative(realRoot, realTarget).replaceAll(path.sep, '/');
-      if (rel && !rel.startsWith('..') && rel !== lexical) {
-        paths.push(rel);
+      if (rel && !rel.startsWith('..')) {
+        paths.add(rel);
       }
     } catch {
       // ignore missing files in unit tests or deleted targets
     }
   }
-  return paths;
+  return [...paths];
 }
 
 export function selectTargetRules(
