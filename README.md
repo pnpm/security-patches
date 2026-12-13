@@ -8,7 +8,7 @@ Add `@pnpm/security-patches` to `configDependencies` and include `patchedDepende
 
 ```yaml
 configDependencies:
-  "@pnpm/security-patches": 0.1.0+<sha512-integrity>
+  "@pnpm/security-patches": ^0.1.0
 
 include:
   "@pnpm/security-patches":
