@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+
 import {
   collectCoveredGhsas,
   extractNpmCandidates,
@@ -52,7 +53,7 @@ test('extractNpmCandidates filters covered GHSAs, non-npm ecosystems, and old ad
       },
     ],
     covered,
-    { sinceIso: '2026-12-01T00:00:00Z' },
+    { sinceIso: '2026-12-01T00:00:00Z' }
   );
 
   assert.deepEqual(candidates, [
@@ -72,6 +73,6 @@ test('extractNpmCandidates filters covered GHSAs, non-npm ecosystems, and old ad
 test('parseArgs parses numeric CLI flags', () => {
   assert.deepEqual(
     parseArgs(['--min-weekly-downloads', '50000', '--limit', '10', '--pages', '3', '--days', '7']),
-    { minWeeklyDownloads: 50_000, limit: 10, pages: 3, days: 7 },
+    { minWeeklyDownloads: 50_000, limit: 10, pages: 3, days: 7 }
   );
 });
