@@ -1,3 +1,19 @@
+diff --git a/lib/helpers/projection/isExclusive.js b/lib/helpers/projection/isExclusive.js
+index cbf1b78..f6b139c 100644
+--- a/lib/helpers/projection/isExclusive.js
++++ b/lib/helpers/projection/isExclusive.js
+@@ -22,7 +22,10 @@ module.exports = function isExclusive(projection) {
+       // Does this projection explicitly define inclusion/exclusion?
+       // Explicitly avoid `$meta` and `$slice`
+       if (keys[ki] !== '_id' && isDefiningProjection(projection[keys[ki]])) {
+-        exclude = !projection[keys[ki]];
++        // Nested sub-projections like `{ profile: { inner: { bio: 0 } } }` are exclusive based on their nested values
++        exclude = (projection[keys[ki]] != null && typeof projection[keys[ki]] === 'object') ?
++          isExclusive(projection[keys[ki]]) :
++          !projection[keys[ki]];
+         break;
+       }
+     }
 diff --git a/lib/helpers/query/sanitizeProjection.js b/lib/helpers/query/sanitizeProjection.js
 index dcb61fb..ff41e12 100644
 --- a/lib/helpers/query/sanitizeProjection.js
@@ -29,10 +45,38 @@ index dcb61fb..ff41e12 100644
      }
    }
 diff --git a/lib/query.js b/lib/query.js
-index 65817f6..a23ae21 100644
+index 65817f6..a43ee8c 100644
 --- a/lib/query.js
 +++ b/lib/query.js
-@@ -2009,7 +2009,13 @@ Query.prototype._find = wrapThunk(function(callback) {
+@@ -29,6 +29,7 @@ const mquery = require('mquery');
+ const parseProjection = require('./helpers/projection/parseProjection');
+ const removeUnusedArrayFilters = require('./helpers/update/removeUnusedArrayFilters');
+ const sanitizeProjection = require('./helpers/query/sanitizeProjection');
++const sanitizeProjectionHelper = sanitizeProjection;
+ const selectPopulatedFields = require('./helpers/query/selectPopulatedFields');
+ const setDefaultsOnInsert = require('./helpers/setDefaultsOnInsert');
+ const slice = require('sliced');
+@@ -970,12 +971,15 @@ Query.prototype.select = function select() {
+   arg = parseProjection(arg);
+ 
+   if (utils.isObject(arg)) {
++    // Strip expressions here too, because some operations like `findOneAndDelete()` don't call `_applyPaths()`
++    let sanitizedArg = arg;
++    if (sanitizeProjection) {
++      sanitizedArg = Object.assign({}, arg);
++      sanitizeProjectionHelper(sanitizedArg);
++    }
+     const keys = Object.keys(arg);
+     for (let i = 0; i < keys.length; ++i) {
+-      let value = arg[keys[i]];
+-      if (typeof value === 'string' && sanitizeProjection) {
+-        value = 1;
+-      }
++      const value = sanitizedArg[keys[i]];
+       fields[keys[i]] = value;
+       userProvidedFields[keys[i]] = value;
+     }
+@@ -2009,7 +2013,13 @@ Query.prototype._find = wrapThunk(function(callback) {
    callback = _wrapThunkCallback(this, callback);
  
    this._applyPaths();
@@ -47,7 +91,7 @@ index 65817f6..a23ae21 100644
  
    const fields = this._fieldsForExec();
    const mongooseOptions = this._mongooseOptions;
-@@ -2237,7 +2243,13 @@ Query.prototype._findOne = wrapThunk(function(callback) {
+@@ -2237,7 +2247,13 @@ Query.prototype._findOne = wrapThunk(function(callback) {
    }
  
    this._applyPaths();
@@ -62,7 +106,7 @@ index 65817f6..a23ae21 100644
  
    applyGlobalMaxTimeMS(this.options, this.model);
  
-@@ -5012,6 +5024,20 @@ Query.prototype._castFields = function _castFields(fields) {
+@@ -5012,6 +5028,20 @@ Query.prototype._castFields = function _castFields(fields) {
  
  Query.prototype._applyPaths = function applyPaths() {
    this._fields = this._fields || {};
@@ -83,7 +127,7 @@ index 65817f6..a23ae21 100644
    helpers.applyPaths(this._fields, this.model.schema);
  
    let _selectPopulatedPaths = true;
-@@ -5072,7 +5098,12 @@ Query.prototype._applyPaths = function applyPaths() {
+@@ -5072,7 +5102,12 @@ Query.prototype._applyPaths = function applyPaths() {
  
  Query.prototype.cursor = function cursor(opts) {
    this._applyPaths();
