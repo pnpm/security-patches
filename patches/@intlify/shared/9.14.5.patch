@@ -1,8 +1,8 @@
 diff --git a/dist/shared.cjs b/dist/shared.cjs
-index 483d83f..6ca7cb2 100644
+index 483d83f..e250ae5 100644
 --- a/dist/shared.cjs
 +++ b/dist/shared.cjs
-@@ -100,39 +100,273 @@ function escapeHtml(rawText) {
+@@ -100,39 +100,285 @@ function escapeHtml(rawText) {
  }
  function escapeAttributeValue(value) {
      return value
@@ -41,6 +41,8 @@ index 483d83f..6ca7cb2 100644
 +const tagStepPattern = /([\t\n\f\r /]*)(?:(>)|([^\t\n\f\r />][^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:(["'])([\s\S]*?)(\4|$)|([^\t\n\f\r >]*)))?)/y;
 +// - a comment, which ends with `-->` or `--!>`, or with `>` or `->` right after `<!--`
 +const commentPattern = /<!--(?:>|->|[\s\S]*?--!?>)/y;
++// - a comment that ends right after `<!--`
++const shortCommentPattern = /<!--(?:>|->)/y;
 +function decodeNumericCharacterReference(match, hex, decimal) {
 +    const digits = hex || decimal;
 +    if (!digits) {
@@ -213,6 +215,10 @@ index 483d83f..6ca7cb2 100644
 +    let result = '';
 +    let index = 0;
 +    let lessThan;
++    // Where a search for the end of a comment, or for the end tag of an element whose content is text, found
++    // nothing: a search from a later index finds nothing either, so it is not repeated
++    let unclosedCommentStart = html.length;
++    const unclosedTextContentEnd = {};
 +    while ((lessThan = html.indexOf('<', index)) !== -1) {
 +        result += html.slice(index, lessThan);
 +        index = lessThan + 1;
@@ -235,8 +241,12 @@ index 483d83f..6ca7cb2 100644
 +                result += escapeLessThan(tag);
 +            }
 +            else if (textContentElementPattern.test(tagName)) {
-+                const contentEnd = findTextContentEnd(html, end, tagName);
++                const name = tagName.toLowerCase();
++                const contentEnd = name in unclosedTextContentEnd
++                    ? -1
++                    : findTextContentEnd(html, end, tagName);
 +                if (contentEnd === -1) {
++                    unclosedTextContentEnd[name] = true;
 +                    // the start tag becomes text, and the content is read as HTML, as browsers do then
 +                    neutralized.unclosed = true;
 +                    result += escapeLessThan(tag);
@@ -251,14 +261,16 @@ index 483d83f..6ca7cb2 100644
 +            }
 +            continue;
 +        }
-+        commentPattern.lastIndex = lessThan;
-+        if (commentPattern.test(html)) {
-+            result += html.slice(lessThan, commentPattern.lastIndex);
-+            index = commentPattern.lastIndex;
++        const comment = lessThan > unclosedCommentStart ? shortCommentPattern : commentPattern;
++        comment.lastIndex = lessThan;
++        if (comment.test(html)) {
++            result += html.slice(lessThan, comment.lastIndex);
++            index = comment.lastIndex;
 +            continue;
 +        }
 +        if (html.startsWith('<!--', lessThan)) {
 +            neutralized.unclosed = true;
++            unclosedCommentStart = Math.min(unclosedCommentStart, lessThan);
 +        }
 +        // `<!DOCTYPE`, `<![CDATA[`, `<?`, `</` without a tag name, `<` at the end and any other `<` become text
 +        result += '&lt;';
@@ -300,10 +312,10 @@ index 483d83f..6ca7cb2 100644
  const hasOwnProperty = Object.prototype.hasOwnProperty;
  function hasOwn(obj, key) {
 diff --git a/dist/shared.esm-browser.js b/dist/shared.esm-browser.js
-index 38120d4..884ad54 100644
+index 38120d4..fec9666 100644
 --- a/dist/shared.esm-browser.js
 +++ b/dist/shared.esm-browser.js
-@@ -98,39 +98,273 @@ function escapeHtml(rawText) {
+@@ -98,39 +98,285 @@ function escapeHtml(rawText) {
  }
  function escapeAttributeValue(value) {
      return value
@@ -342,6 +354,8 @@ index 38120d4..884ad54 100644
 +const tagStepPattern = /([\t\n\f\r /]*)(?:(>)|([^\t\n\f\r />][^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:(["'])([\s\S]*?)(\4|$)|([^\t\n\f\r >]*)))?)/y;
 +// - a comment, which ends with `-->` or `--!>`, or with `>` or `->` right after `<!--`
 +const commentPattern = /<!--(?:>|->|[\s\S]*?--!?>)/y;
++// - a comment that ends right after `<!--`
++const shortCommentPattern = /<!--(?:>|->)/y;
 +function decodeNumericCharacterReference(match, hex, decimal) {
 +    const digits = hex || decimal;
 +    if (!digits) {
@@ -514,6 +528,10 @@ index 38120d4..884ad54 100644
 +    let result = '';
 +    let index = 0;
 +    let lessThan;
++    // Where a search for the end of a comment, or for the end tag of an element whose content is text, found
++    // nothing: a search from a later index finds nothing either, so it is not repeated
++    let unclosedCommentStart = html.length;
++    const unclosedTextContentEnd = {};
 +    while ((lessThan = html.indexOf('<', index)) !== -1) {
 +        result += html.slice(index, lessThan);
 +        index = lessThan + 1;
@@ -536,8 +554,12 @@ index 38120d4..884ad54 100644
 +                result += escapeLessThan(tag);
 +            }
 +            else if (textContentElementPattern.test(tagName)) {
-+                const contentEnd = findTextContentEnd(html, end, tagName);
++                const name = tagName.toLowerCase();
++                const contentEnd = name in unclosedTextContentEnd
++                    ? -1
++                    : findTextContentEnd(html, end, tagName);
 +                if (contentEnd === -1) {
++                    unclosedTextContentEnd[name] = true;
 +                    // the start tag becomes text, and the content is read as HTML, as browsers do then
 +                    neutralized.unclosed = true;
 +                    result += escapeLessThan(tag);
@@ -552,14 +574,16 @@ index 38120d4..884ad54 100644
 +            }
 +            continue;
 +        }
-+        commentPattern.lastIndex = lessThan;
-+        if (commentPattern.test(html)) {
-+            result += html.slice(lessThan, commentPattern.lastIndex);
-+            index = commentPattern.lastIndex;
++        const comment = lessThan > unclosedCommentStart ? shortCommentPattern : commentPattern;
++        comment.lastIndex = lessThan;
++        if (comment.test(html)) {
++            result += html.slice(lessThan, comment.lastIndex);
++            index = comment.lastIndex;
 +            continue;
 +        }
 +        if (html.startsWith('<!--', lessThan)) {
 +            neutralized.unclosed = true;
++            unclosedCommentStart = Math.min(unclosedCommentStart, lessThan);
 +        }
 +        // `<!DOCTYPE`, `<![CDATA[`, `<?`, `</` without a tag name, `<` at the end and any other `<` become text
 +        result += '&lt;';
@@ -603,10 +627,10 @@ index 38120d4..884ad54 100644
 diff --git a/dist/shared.esm-browser.prod.js b/dist/shared.esm-browser.prod.js
 deleted file mode 100644
 diff --git a/dist/shared.mjs b/dist/shared.mjs
-index ee90797..7d71093 100644
+index ee90797..9070814 100644
 --- a/dist/shared.mjs
 +++ b/dist/shared.mjs
-@@ -98,39 +98,273 @@ function escapeHtml(rawText) {
+@@ -98,39 +98,285 @@ function escapeHtml(rawText) {
  }
  function escapeAttributeValue(value) {
      return value
@@ -645,6 +669,8 @@ index ee90797..7d71093 100644
 +const tagStepPattern = /([\t\n\f\r /]*)(?:(>)|([^\t\n\f\r />][^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:(["'])([\s\S]*?)(\4|$)|([^\t\n\f\r >]*)))?)/y;
 +// - a comment, which ends with `-->` or `--!>`, or with `>` or `->` right after `<!--`
 +const commentPattern = /<!--(?:>|->|[\s\S]*?--!?>)/y;
++// - a comment that ends right after `<!--`
++const shortCommentPattern = /<!--(?:>|->)/y;
 +function decodeNumericCharacterReference(match, hex, decimal) {
 +    const digits = hex || decimal;
 +    if (!digits) {
@@ -817,6 +843,10 @@ index ee90797..7d71093 100644
 +    let result = '';
 +    let index = 0;
 +    let lessThan;
++    // Where a search for the end of a comment, or for the end tag of an element whose content is text, found
++    // nothing: a search from a later index finds nothing either, so it is not repeated
++    let unclosedCommentStart = html.length;
++    const unclosedTextContentEnd = {};
 +    while ((lessThan = html.indexOf('<', index)) !== -1) {
 +        result += html.slice(index, lessThan);
 +        index = lessThan + 1;
@@ -839,8 +869,12 @@ index ee90797..7d71093 100644
 +                result += escapeLessThan(tag);
 +            }
 +            else if (textContentElementPattern.test(tagName)) {
-+                const contentEnd = findTextContentEnd(html, end, tagName);
++                const name = tagName.toLowerCase();
++                const contentEnd = name in unclosedTextContentEnd
++                    ? -1
++                    : findTextContentEnd(html, end, tagName);
 +                if (contentEnd === -1) {
++                    unclosedTextContentEnd[name] = true;
 +                    // the start tag becomes text, and the content is read as HTML, as browsers do then
 +                    neutralized.unclosed = true;
 +                    result += escapeLessThan(tag);
@@ -855,14 +889,16 @@ index ee90797..7d71093 100644
 +            }
 +            continue;
 +        }
-+        commentPattern.lastIndex = lessThan;
-+        if (commentPattern.test(html)) {
-+            result += html.slice(lessThan, commentPattern.lastIndex);
-+            index = commentPattern.lastIndex;
++        const comment = lessThan > unclosedCommentStart ? shortCommentPattern : commentPattern;
++        comment.lastIndex = lessThan;
++        if (comment.test(html)) {
++            result += html.slice(lessThan, comment.lastIndex);
++            index = comment.lastIndex;
 +            continue;
 +        }
 +        if (html.startsWith('<!--', lessThan)) {
 +            neutralized.unclosed = true;
++            unclosedCommentStart = Math.min(unclosedCommentStart, lessThan);
 +        }
 +        // `<!DOCTYPE`, `<![CDATA[`, `<?`, `</` without a tag name, `<` at the end and any other `<` become text
 +        result += '&lt;';
@@ -904,10 +940,10 @@ index ee90797..7d71093 100644
  const hasOwnProperty = Object.prototype.hasOwnProperty;
  function hasOwn(obj, key) {
 diff --git a/dist/shared.prod.cjs b/dist/shared.prod.cjs
-index ce6d989..71598be 100644
+index ce6d989..152fbed 100644
 --- a/dist/shared.prod.cjs
 +++ b/dist/shared.prod.cjs
-@@ -82,35 +82,255 @@ function escapeHtml(rawText) {
+@@ -82,35 +82,267 @@ function escapeHtml(rawText) {
  }
  function escapeAttributeValue(value) {
      return value
@@ -946,6 +982,8 @@ index ce6d989..71598be 100644
 +const tagStepPattern = /([\t\n\f\r /]*)(?:(>)|([^\t\n\f\r />][^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:(["'])([\s\S]*?)(\4|$)|([^\t\n\f\r >]*)))?)/y;
 +// - a comment, which ends with `-->` or `--!>`, or with `>` or `->` right after `<!--`
 +const commentPattern = /<!--(?:>|->|[\s\S]*?--!?>)/y;
++// - a comment that ends right after `<!--`
++const shortCommentPattern = /<!--(?:>|->)/y;
 +function decodeNumericCharacterReference(match, hex, decimal) {
 +    const digits = hex || decimal;
 +    if (!digits) {
@@ -1119,6 +1157,10 @@ index ce6d989..71598be 100644
 +    let result = '';
 +    let index = 0;
 +    let lessThan;
++    // Where a search for the end of a comment, or for the end tag of an element whose content is text, found
++    // nothing: a search from a later index finds nothing either, so it is not repeated
++    let unclosedCommentStart = html.length;
++    const unclosedTextContentEnd = {};
 +    while ((lessThan = html.indexOf('<', index)) !== -1) {
 +        result += html.slice(index, lessThan);
 +        index = lessThan + 1;
@@ -1141,8 +1183,12 @@ index ce6d989..71598be 100644
 +                result += escapeLessThan(tag);
 +            }
 +            else if (textContentElementPattern.test(tagName)) {
-+                const contentEnd = findTextContentEnd(html, end, tagName);
++                const name = tagName.toLowerCase();
++                const contentEnd = name in unclosedTextContentEnd
++                    ? -1
++                    : findTextContentEnd(html, end, tagName);
 +                if (contentEnd === -1) {
++                    unclosedTextContentEnd[name] = true;
 +                    // the start tag becomes text, and the content is read as HTML, as browsers do then
 +                    neutralized.unclosed = true;
 +                    result += escapeLessThan(tag);
@@ -1157,14 +1203,16 @@ index ce6d989..71598be 100644
 +            }
 +            continue;
 +        }
-+        commentPattern.lastIndex = lessThan;
-+        if (commentPattern.test(html)) {
-+            result += html.slice(lessThan, commentPattern.lastIndex);
-+            index = commentPattern.lastIndex;
++        const comment = lessThan > unclosedCommentStart ? shortCommentPattern : commentPattern;
++        comment.lastIndex = lessThan;
++        if (comment.test(html)) {
++            result += html.slice(lessThan, comment.lastIndex);
++            index = comment.lastIndex;
 +            continue;
 +        }
 +        if (html.startsWith('<!--', lessThan)) {
 +            neutralized.unclosed = true;
++            unclosedCommentStart = Math.min(unclosedCommentStart, lessThan);
 +        }
 +        // `<!DOCTYPE`, `<![CDATA[`, `<?`, `</` without a tag name, `<` at the end and any other `<` become text
 +        result += '&lt;';
