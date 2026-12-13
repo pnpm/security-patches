@@ -1,8 +1,8 @@
 diff --git a/dist/shared.cjs b/dist/shared.cjs
-index 483d83f..e250ae5 100644
+index 483d83f..82f82f1 100644
 --- a/dist/shared.cjs
 +++ b/dist/shared.cjs
-@@ -100,39 +100,285 @@ function escapeHtml(rawText) {
+@@ -100,39 +100,296 @@ function escapeHtml(rawText) {
  }
  function escapeAttributeValue(value) {
      return value
@@ -41,6 +41,8 @@ index 483d83f..e250ae5 100644
 +const tagStepPattern = /([\t\n\f\r /]*)(?:(>)|([^\t\n\f\r />][^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:(["'])([\s\S]*?)(\4|$)|([^\t\n\f\r >]*)))?)/y;
 +// - a comment, which ends with `-->` or `--!>`, or with `>` or `->` right after `<!--`
 +const commentPattern = /<!--(?:>|->|[\s\S]*?--!?>)/y;
++// - what ends a tag name: whitespace, `/`, `>`, or the end of the string
++const tagNameEndPattern = /^[\t\n\f\r />]?$/;
 +// - a comment that ends right after `<!--`
 +const shortCommentPattern = /<!--(?:>|->)/y;
 +function decodeNumericCharacterReference(match, hex, decimal) {
@@ -177,13 +179,20 @@ index 483d83f..e250ae5 100644
 + * Find the end tag of an element whose content is text, as the HTML tokenizer does:
 + * the first `</` followed by the tag name, and by whitespace, `/` or `>`
 + *
-+ * @returns The index of the end tag, or -1 when it is not found or not closed in the string
++ * @returns The index of the end tag, -1 when it is not found, or -2 when it is not closed in the string
 + */
 +function findTextContentEnd(html, from, tagName) {
++    const name = tagName.toLowerCase();
 +    for (let index = html.indexOf('</', from); index !== -1; index = html.indexOf('</', index + 2)) {
++        // only an end tag with the tag name is read, so that the attributes of other end tags are not parsed
++        const nameEnd = index + 2 + name.length;
++        if (html.slice(index + 2, nameEnd).toLowerCase() !== name ||
++            !tagNameEndPattern.test(html.charAt(nameEnd))) {
++            continue;
++        }
 +        const endTag = readTag(html, index, {});
-+        if (endTag && endTag[1].toLowerCase() === tagName.toLowerCase()) {
-+            return endTag[2] === -1 ? -1 : index;
++        if (endTag) {
++            return endTag[2] === -1 ? -2 : index;
 +        }
 +    }
 +    return -1;
@@ -245,8 +254,10 @@ index 483d83f..e250ae5 100644
 +                const contentEnd = name in unclosedTextContentEnd
 +                    ? -1
 +                    : findTextContentEnd(html, end, tagName);
-+                if (contentEnd === -1) {
-+                    unclosedTextContentEnd[name] = true;
++                if (contentEnd < 0) {
++                    if (contentEnd === -1) {
++                        unclosedTextContentEnd[name] = true;
++                    }
 +                    // the start tag becomes text, and the content is read as HTML, as browsers do then
 +                    neutralized.unclosed = true;
 +                    result += escapeLessThan(tag);
@@ -312,10 +323,10 @@ index 483d83f..e250ae5 100644
  const hasOwnProperty = Object.prototype.hasOwnProperty;
  function hasOwn(obj, key) {
 diff --git a/dist/shared.esm-browser.js b/dist/shared.esm-browser.js
-index 38120d4..fec9666 100644
+index 38120d4..bb3215c 100644
 --- a/dist/shared.esm-browser.js
 +++ b/dist/shared.esm-browser.js
-@@ -98,39 +98,285 @@ function escapeHtml(rawText) {
+@@ -98,39 +98,296 @@ function escapeHtml(rawText) {
  }
  function escapeAttributeValue(value) {
      return value
@@ -354,6 +365,8 @@ index 38120d4..fec9666 100644
 +const tagStepPattern = /([\t\n\f\r /]*)(?:(>)|([^\t\n\f\r />][^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:(["'])([\s\S]*?)(\4|$)|([^\t\n\f\r >]*)))?)/y;
 +// - a comment, which ends with `-->` or `--!>`, or with `>` or `->` right after `<!--`
 +const commentPattern = /<!--(?:>|->|[\s\S]*?--!?>)/y;
++// - what ends a tag name: whitespace, `/`, `>`, or the end of the string
++const tagNameEndPattern = /^[\t\n\f\r />]?$/;
 +// - a comment that ends right after `<!--`
 +const shortCommentPattern = /<!--(?:>|->)/y;
 +function decodeNumericCharacterReference(match, hex, decimal) {
@@ -490,13 +503,20 @@ index 38120d4..fec9666 100644
 + * Find the end tag of an element whose content is text, as the HTML tokenizer does:
 + * the first `</` followed by the tag name, and by whitespace, `/` or `>`
 + *
-+ * @returns The index of the end tag, or -1 when it is not found or not closed in the string
++ * @returns The index of the end tag, -1 when it is not found, or -2 when it is not closed in the string
 + */
 +function findTextContentEnd(html, from, tagName) {
++    const name = tagName.toLowerCase();
 +    for (let index = html.indexOf('</', from); index !== -1; index = html.indexOf('</', index + 2)) {
++        // only an end tag with the tag name is read, so that the attributes of other end tags are not parsed
++        const nameEnd = index + 2 + name.length;
++        if (html.slice(index + 2, nameEnd).toLowerCase() !== name ||
++            !tagNameEndPattern.test(html.charAt(nameEnd))) {
++            continue;
++        }
 +        const endTag = readTag(html, index, {});
-+        if (endTag && endTag[1].toLowerCase() === tagName.toLowerCase()) {
-+            return endTag[2] === -1 ? -1 : index;
++        if (endTag) {
++            return endTag[2] === -1 ? -2 : index;
 +        }
 +    }
 +    return -1;
@@ -558,8 +578,10 @@ index 38120d4..fec9666 100644
 +                const contentEnd = name in unclosedTextContentEnd
 +                    ? -1
 +                    : findTextContentEnd(html, end, tagName);
-+                if (contentEnd === -1) {
-+                    unclosedTextContentEnd[name] = true;
++                if (contentEnd < 0) {
++                    if (contentEnd === -1) {
++                        unclosedTextContentEnd[name] = true;
++                    }
 +                    // the start tag becomes text, and the content is read as HTML, as browsers do then
 +                    neutralized.unclosed = true;
 +                    result += escapeLessThan(tag);
@@ -627,10 +649,10 @@ index 38120d4..fec9666 100644
 diff --git a/dist/shared.esm-browser.prod.js b/dist/shared.esm-browser.prod.js
 deleted file mode 100644
 diff --git a/dist/shared.mjs b/dist/shared.mjs
-index ee90797..9070814 100644
+index ee90797..1712265 100644
 --- a/dist/shared.mjs
 +++ b/dist/shared.mjs
-@@ -98,39 +98,285 @@ function escapeHtml(rawText) {
+@@ -98,39 +98,296 @@ function escapeHtml(rawText) {
  }
  function escapeAttributeValue(value) {
      return value
@@ -669,6 +691,8 @@ index ee90797..9070814 100644
 +const tagStepPattern = /([\t\n\f\r /]*)(?:(>)|([^\t\n\f\r />][^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:(["'])([\s\S]*?)(\4|$)|([^\t\n\f\r >]*)))?)/y;
 +// - a comment, which ends with `-->` or `--!>`, or with `>` or `->` right after `<!--`
 +const commentPattern = /<!--(?:>|->|[\s\S]*?--!?>)/y;
++// - what ends a tag name: whitespace, `/`, `>`, or the end of the string
++const tagNameEndPattern = /^[\t\n\f\r />]?$/;
 +// - a comment that ends right after `<!--`
 +const shortCommentPattern = /<!--(?:>|->)/y;
 +function decodeNumericCharacterReference(match, hex, decimal) {
@@ -805,13 +829,20 @@ index ee90797..9070814 100644
 + * Find the end tag of an element whose content is text, as the HTML tokenizer does:
 + * the first `</` followed by the tag name, and by whitespace, `/` or `>`
 + *
-+ * @returns The index of the end tag, or -1 when it is not found or not closed in the string
++ * @returns The index of the end tag, -1 when it is not found, or -2 when it is not closed in the string
 + */
 +function findTextContentEnd(html, from, tagName) {
++    const name = tagName.toLowerCase();
 +    for (let index = html.indexOf('</', from); index !== -1; index = html.indexOf('</', index + 2)) {
++        // only an end tag with the tag name is read, so that the attributes of other end tags are not parsed
++        const nameEnd = index + 2 + name.length;
++        if (html.slice(index + 2, nameEnd).toLowerCase() !== name ||
++            !tagNameEndPattern.test(html.charAt(nameEnd))) {
++            continue;
++        }
 +        const endTag = readTag(html, index, {});
-+        if (endTag && endTag[1].toLowerCase() === tagName.toLowerCase()) {
-+            return endTag[2] === -1 ? -1 : index;
++        if (endTag) {
++            return endTag[2] === -1 ? -2 : index;
 +        }
 +    }
 +    return -1;
@@ -873,8 +904,10 @@ index ee90797..9070814 100644
 +                const contentEnd = name in unclosedTextContentEnd
 +                    ? -1
 +                    : findTextContentEnd(html, end, tagName);
-+                if (contentEnd === -1) {
-+                    unclosedTextContentEnd[name] = true;
++                if (contentEnd < 0) {
++                    if (contentEnd === -1) {
++                        unclosedTextContentEnd[name] = true;
++                    }
 +                    // the start tag becomes text, and the content is read as HTML, as browsers do then
 +                    neutralized.unclosed = true;
 +                    result += escapeLessThan(tag);
@@ -940,10 +973,10 @@ index ee90797..9070814 100644
  const hasOwnProperty = Object.prototype.hasOwnProperty;
  function hasOwn(obj, key) {
 diff --git a/dist/shared.prod.cjs b/dist/shared.prod.cjs
-index ce6d989..152fbed 100644
+index ce6d989..d7f7d4d 100644
 --- a/dist/shared.prod.cjs
 +++ b/dist/shared.prod.cjs
-@@ -82,35 +82,267 @@ function escapeHtml(rawText) {
+@@ -82,35 +82,278 @@ function escapeHtml(rawText) {
  }
  function escapeAttributeValue(value) {
      return value
@@ -982,6 +1015,8 @@ index ce6d989..152fbed 100644
 +const tagStepPattern = /([\t\n\f\r /]*)(?:(>)|([^\t\n\f\r />][^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:(["'])([\s\S]*?)(\4|$)|([^\t\n\f\r >]*)))?)/y;
 +// - a comment, which ends with `-->` or `--!>`, or with `>` or `->` right after `<!--`
 +const commentPattern = /<!--(?:>|->|[\s\S]*?--!?>)/y;
++// - what ends a tag name: whitespace, `/`, `>`, or the end of the string
++const tagNameEndPattern = /^[\t\n\f\r />]?$/;
 +// - a comment that ends right after `<!--`
 +const shortCommentPattern = /<!--(?:>|->)/y;
 +function decodeNumericCharacterReference(match, hex, decimal) {
@@ -1118,13 +1153,20 @@ index ce6d989..152fbed 100644
 + * Find the end tag of an element whose content is text, as the HTML tokenizer does:
 + * the first `</` followed by the tag name, and by whitespace, `/` or `>`
 + *
-+ * @returns The index of the end tag, or -1 when it is not found or not closed in the string
++ * @returns The index of the end tag, -1 when it is not found, or -2 when it is not closed in the string
 + */
 +function findTextContentEnd(html, from, tagName) {
++    const name = tagName.toLowerCase();
 +    for (let index = html.indexOf('</', from); index !== -1; index = html.indexOf('</', index + 2)) {
++        // only an end tag with the tag name is read, so that the attributes of other end tags are not parsed
++        const nameEnd = index + 2 + name.length;
++        if (html.slice(index + 2, nameEnd).toLowerCase() !== name ||
++            !tagNameEndPattern.test(html.charAt(nameEnd))) {
++            continue;
++        }
 +        const endTag = readTag(html, index, {});
-+        if (endTag && endTag[1].toLowerCase() === tagName.toLowerCase()) {
-+            return endTag[2] === -1 ? -1 : index;
++        if (endTag) {
++            return endTag[2] === -1 ? -2 : index;
 +        }
 +    }
 +    return -1;
@@ -1187,8 +1229,10 @@ index ce6d989..152fbed 100644
 +                const contentEnd = name in unclosedTextContentEnd
 +                    ? -1
 +                    : findTextContentEnd(html, end, tagName);
-+                if (contentEnd === -1) {
-+                    unclosedTextContentEnd[name] = true;
++                if (contentEnd < 0) {
++                    if (contentEnd === -1) {
++                        unclosedTextContentEnd[name] = true;
++                    }
 +                    // the start tag becomes text, and the content is read as HTML, as browsers do then
 +                    neutralized.unclosed = true;
 +                    result += escapeLessThan(tag);
