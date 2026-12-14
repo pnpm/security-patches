@@ -1,0 +1,1275 @@
+diff --git a/dist/shared.cjs b/dist/shared.cjs
+index 483d83f..f901241 100644
+--- a/dist/shared.cjs
++++ b/dist/shared.cjs
+@@ -100,39 +100,295 @@ function escapeHtml(rawText) {
+ }
+ function escapeAttributeValue(value) {
+     return value
+-        .replace(/&(?![a-zA-Z0-9#]{2,6};)/g, '&amp;') // escape unescaped `&`
++        .replace(/&(?![a-z0-9#]{2,6};)/gi, '&amp;') // escape unescaped `&`
+         .replace(/"/g, '&quot;')
+         .replace(/'/g, '&apos;')
+         .replace(/</g, '&lt;')
+         .replace(/>/g, '&gt;');
+ }
++const javascriptSchemePattern = /^javascript:/i;
++// `xlink:href` is the older spelling of `href` on SVG elements, and an SVG `<a>` follows either of them
++const urlAttributePattern = /^(?:href|xlink:href|src|action|formaction)$/i;
++const numericCharacterReferencePattern = /&#(?:x([0-9a-f]+)|(\d+));?/gi;
++const namedWhitespaceCharacterReferencePattern = /&(?:Tab|NewLine);/g;
++const colonCharacterReferencePattern = /&colon;?/gi;
++// eslint-disable-next-line no-control-regex -- URL scheme normalization requires the full control range
++const controlOrWhitespacePattern = /[\u0000-\u0020\u007f-\u009f]/g;
++const eventHandlerPattern = /^on\w/i;
++// `srcdoc` holds a whole HTML document: its value is entity-decoded and then parsed again,
++// so neither escaping the value nor neutralizing `on*` inside it makes it inert
++const srcdocPattern = /^srcdoc$/i;
++// `<base>` changes how the page resolves every relative URL after it, and SVG `<animate>` and `<set>`
++// can set `href` of an SVG `<a>` through `values` or `to`, which the URL check does not look at.
++// `<script>` does not run when inserted with `innerHTML`, but it runs when the HTML is rendered
++// on the server (SSR) and the browser parses it as part of the page.
++// `<plaintext>` turns the rest of the page into text
++const dangerousElementPattern = /^(?:base|animate|set|script|plaintext)$/i;
++// The content of these elements is text up to their end tag when they are HTML elements, and markup when
++// they are SVG or MathML elements. Their content is turned into text, so that it reads the same in both
++const textContentElementPattern = /^(?:iframe|noembed|noframes|noscript|style|textarea|title|xmp)$/i;
++// The rules of the HTML tokenizer for tags, comments, and the end of a tag that is not closed (`$`):
++// - `<` or `</`, and the tag name
++const tagStartPattern = /<(\/?)([a-z][^\t\n\f\r />]*)/iy;
++// - whitespace and `/`, and then `>` or an attribute: its name, and its value in quotes or without quotes
++const tagStepPattern = /([\t\n\f\r /]*)(?:(>)|([^\t\n\f\r />][^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:(["'])([\s\S]*?)(\4|$)|([^\t\n\f\r >]*)))?)/y;
++// - a comment, which ends with `-->` or `--!>`, or with `>` or `->` right after `<!--`
++const commentPattern = /<!--(?:>|->|[\s\S]*?--!?>)/y;
++// - what ends a tag name: whitespace, `/`, `>`, or the end of the string
++const tagNameEndPattern = /^[\t\n\f\r />]?$/;
++// - a comment that ends right after `<!--`
++const shortCommentPattern = /<!--(?:>|->)/y;
++function decodeNumericCharacterReference(match, hex, decimal) {
++    const digits = hex || decimal;
++    if (!digits) {
++        return match;
++    }
++    const codePoint = Number.parseInt(digits, hex ? 16 : 10);
++    return codePoint <= 0x7f ? String.fromCharCode(codePoint) : match;
++}
++function hasJavascriptScheme(value) {
++    const normalized = value
++        .replace(numericCharacterReferencePattern, decodeNumericCharacterReference)
++        .replace(namedWhitespaceCharacterReferencePattern, '')
++        .replace(colonCharacterReferencePattern, ':')
++        .replace(controlOrWhitespacePattern, '');
++    return javascriptSchemePattern.test(normalized);
++}
++function sanitizeStyleValue(value) {
++    const urlPattern = /url\s*\(/gi;
++    let sanitized = '';
++    let cursor = 0;
++    let match;
++    while ((match = urlPattern.exec(value)) !== null) {
++        const urlStart = match.index;
++        const openParenIndex = urlPattern.lastIndex - 1;
++        let index = openParenIndex + 1;
++        let depth = 1;
++        let quote = null;
++        for (; index < value.length; index++) {
++            const char = value[index];
++            if (quote) {
++                if (char === quote) {
++                    quote = null;
++                }
++                continue;
++            }
++            if (char === '"' || char === "'") {
++                quote = char;
++            }
++            else if (char === '(') {
++                depth++;
++            }
++            else if (char === ')') {
++                depth--;
++                if (depth === 0) {
++                    break;
++                }
++            }
++        }
++        if (depth !== 0) {
++            break;
++        }
++        const rawUrlValue = value.slice(openParenIndex + 1, index).trim();
++        const unquotedUrlValue = (rawUrlValue.startsWith('"') && rawUrlValue.endsWith('"')) ||
++            (rawUrlValue.startsWith("'") && rawUrlValue.endsWith("'"))
++            ? rawUrlValue.slice(1, -1).trim()
++            : rawUrlValue;
++        sanitized += value.slice(cursor, urlStart);
++        sanitized += hasJavascriptScheme(unquotedUrlValue)
++            ? 'url(about:blank)'
++            : value.slice(urlStart, index + 1);
++        cursor = index + 1;
++        urlPattern.lastIndex = cursor;
++    }
++    return sanitized + value.slice(cursor);
++}
++function sanitizeAttributeValue(attrName, value) {
++    if (urlAttributePattern.test(attrName) && hasJavascriptScheme(value)) {
++        return 'about:blank';
++    }
++    const sanitizedValue = attrName.toLowerCase() === 'style' ? sanitizeStyleValue(value) : value;
++    return escapeAttributeValue(sanitizedValue);
++}
++function escapeLessThan(text) {
++    return text.replace(/</g, '&lt;');
++}
++function serializeAttribute(attrName, value, quote, neutralized) {
++    // Character references are not decoded in attribute names, so escaping a character renames the attribute
++    let name = attrName;
++    if (eventHandlerPattern.test(attrName)) {
++        neutralized.eventHandler = true;
++        name = `&#111;n${attrName.slice(2)}`;
++    }
++    else if (srcdocPattern.test(attrName)) {
++        neutralized.srcdoc = true;
++        name = `&#115;${attrName.slice(1)}`;
++    }
++    if (value === undefined) {
++        return name;
++    }
++    // An unquoted value stays unquoted: it has no whitespace or `>`, and escaping does not add them
++    const valueQuote = quote || '';
++    return `${name}=${valueQuote}${sanitizeAttributeValue(attrName, value)}${valueQuote}`;
++}
++/**
++ * Read a tag with the rules of the HTML tokenizer.
++ * A start tag is written again with its attributes sanitized, and an end tag is kept as it is
++ *
++ * @param html - The HTML
++ * @param start - The index of `<`
++ * @param neutralized - What has been neutralized
++ * @returns The tag, the tag name, and the index after the tag (-1 when the tag is not closed),
++ * or `undefined` when `<` does not start a tag
++ */
++function readTag(html, start, neutralized) {
++    tagStartPattern.lastIndex = start;
++    const tagStart = tagStartPattern.exec(html);
++    if (!tagStart) {
++        return;
++    }
++    const [, slash, tagName] = tagStart;
++    let tag = tagStart[0];
++    let step;
++    tagStepPattern.lastIndex = tagStartPattern.lastIndex;
++    while ((step = tagStepPattern.exec(html))) {
++        const [raw, separator, close, attrName, quote, quotedValue, closingQuote, unquotedValue] = step;
++        if (close) {
++            const end = tagStepPattern.lastIndex;
++            // browsers ignore the attributes of end tags
++            return [slash ? html.slice(start, end) : tag + raw, tagName, end];
++        }
++        if (quote && !closingQuote) {
++            break;
++        }
++        if (!slash) {
++            const value = quote ? quotedValue : unquotedValue;
++            tag += separator + serializeAttribute(attrName, value, quote, neutralized);
++        }
++    }
++    return [tag, tagName, -1];
++}
++/**
++ * Find the end tag of an element whose content is text, as the HTML tokenizer does:
++ * the first `</` followed by the tag name, and by whitespace, `/` or `>`
++ *
++ * @returns The index of the end tag and whether it is closed in the string, or `undefined` when it is not found
++ */
++function findTextContentEnd(html, from, tagName) {
++    const name = tagName.toLowerCase();
++    for (let index = html.indexOf('</', from); index !== -1; index = html.indexOf('</', index + 2)) {
++        // only an end tag with the tag name is read, so that the attributes of other end tags are not parsed
++        const nameEnd = index + 2 + name.length;
++        if (html.slice(index + 2, nameEnd).toLowerCase() !== name ||
++            !tagNameEndPattern.test(html.charAt(nameEnd))) {
++            continue;
++        }
++        const endTag = readTag(html, index, {});
++        if (endTag) {
++            return [index, endTag[2] !== -1];
++        }
++    }
++}
++/**
++ * Sanitize the translated HTML
++ *
++ * @remarks
++ * Tags are read with the rules of the HTML tokenizer, so that the sanitizer and browsers agree on
++ * where each tag and each attribute starts and ends, and every attribute of every start tag is checked.
++ * What is still open at the end of the string (a tag, a comment, or an element whose content is text,
++ * like `<textarea>`) becomes text: on the server (SSR), the rest of the page follows the translation,
++ * and it would be read as a part of what is open
++ *
++ * @param html - The translated HTML
++ * @returns The sanitized HTML
++ */
+ function sanitizeTranslatedHtml(html) {
+-    // Escape dangerous characters in attribute values
+-    // Process attributes with double quotes
+-    html = html.replace(/(\w+)\s*=\s*"([^"]*)"/g, (_, attrName, attrValue) => `${attrName}="${escapeAttributeValue(attrValue)}"`);
+-    // Process attributes with single quotes
+-    html = html.replace(/(\w+)\s*=\s*'([^']*)'/g, (_, attrName, attrValue) => `${attrName}='${escapeAttributeValue(attrValue)}'`);
+-    // Detect and neutralize event handler attributes
+-    const eventHandlerPattern = /\s*on\w+\s*=\s*["']?[^"'>]+["']?/gi;
+-    if (eventHandlerPattern.test(html)) {
+-        {
++    const neutralized = {};
++    let result = '';
++    let index = 0;
++    let lessThan;
++    // Where a search for the end of a comment found nothing: a search from a later index finds nothing either,
++    // so it is not repeated
++    let unclosedCommentStart = html.length;
++    // The end tag that a search found for an element whose content is text, by tag name: a search from an index
++    // that is not after it finds the same end tag, so it is not repeated
++    const textContentEnds = {};
++    while ((lessThan = html.indexOf('<', index)) !== -1) {
++        result += html.slice(index, lessThan);
++        index = lessThan + 1;
++        const read = readTag(html, lessThan, neutralized);
++        if (read) {
++            const [tag, tagName, end] = read;
++            if (end === -1) {
++                neutralized.unclosed = true;
++                result += escapeLessThan(html.slice(lessThan));
++                index = html.length;
++                break;
++            }
++            index = end;
++            if (tag[1] === '/') {
++                result += tag;
++            }
++            else if (dangerousElementPattern.test(tagName)) {
++                // the start tag becomes text
++                neutralized.element = true;
++                result += escapeLessThan(tag);
++            }
++            else if (textContentElementPattern.test(tagName)) {
++                const name = tagName.toLowerCase();
++                if (!textContentEnds[name] || end > textContentEnds[name][0]) {
++                    textContentEnds[name] = findTextContentEnd(html, end, tagName) || [html.length, false];
++                }
++                const [contentEnd, closed] = textContentEnds[name];
++                if (!closed) {
++                    // the start tag becomes text, and the content is read as HTML, as browsers do then
++                    neutralized.unclosed = true;
++                    result += escapeLessThan(tag);
++                }
++                else {
++                    result += tag + escapeLessThan(html.slice(end, contentEnd));
++                    index = contentEnd;
++                }
++            }
++            else {
++                result += tag;
++            }
++            continue;
++        }
++        const comment = lessThan > unclosedCommentStart ? shortCommentPattern : commentPattern;
++        comment.lastIndex = lessThan;
++        if (comment.test(html)) {
++            result += html.slice(lessThan, comment.lastIndex);
++            index = comment.lastIndex;
++            continue;
++        }
++        if (html.startsWith('<!--', lessThan)) {
++            neutralized.unclosed = true;
++            unclosedCommentStart = Math.min(unclosedCommentStart, lessThan);
++        }
++        // `<!DOCTYPE`, `<![CDATA[`, `<?`, `</` without a tag name, `<` at the end and any other `<` become text
++        result += '&lt;';
++    }
++    result += html.slice(index);
++    {
++        if (neutralized.eventHandler) {
+             warn('Potentially dangerous event handlers detected in translation. ' +
+                 'Consider removing onclick, onerror, etc. from your translation messages.');
+         }
+-        // Neutralize event handler attributes by escaping 'on'
+-        html = html.replace(/(\s+)(on)(\w+\s*=)/gi, '$1&#111;n$3');
++        if (neutralized.srcdoc) {
++            warn('Potentially dangerous srcdoc attribute detected in translation. ' +
++                'Consider removing srcdoc from your translation messages.');
++        }
++        if (neutralized.element) {
++            warn('Potentially dangerous element (<base>, <animate>, <set>, <script> or <plaintext>) ' +
++                'detected in translation. Consider removing it from your translation messages.');
++        }
++        if (neutralized.unclosed) {
++            warn('Unclosed tag, comment or element (such as <textarea>) detected in translation. ' +
++                'Consider closing it in your translation messages.');
++        }
+     }
+-    // Disable javascript: URLs in various contexts
+-    const javascriptUrlPattern = [
+-        // In href, src, action, formaction attributes
+-        /(\s+(?:href|src|action|formaction)\s*=\s*["']?)\s*javascript:/gi,
+-        // In style attributes within url()
+-        /(style\s*=\s*["'][^"']*url\s*\(\s*)javascript:/gi
+-    ];
+-    javascriptUrlPattern.forEach(pattern => {
+-        html = html.replace(pattern, '$1javascript&#58;');
+-    });
+-    return html;
++    return result;
+ }
+ const hasOwnProperty = Object.prototype.hasOwnProperty;
+ function hasOwn(obj, key) {
+diff --git a/dist/shared.esm-browser.js b/dist/shared.esm-browser.js
+index 38120d4..295a6d2 100644
+--- a/dist/shared.esm-browser.js
++++ b/dist/shared.esm-browser.js
+@@ -98,39 +98,295 @@ function escapeHtml(rawText) {
+ }
+ function escapeAttributeValue(value) {
+     return value
+-        .replace(/&(?![a-zA-Z0-9#]{2,6};)/g, '&amp;') // escape unescaped `&`
++        .replace(/&(?![a-z0-9#]{2,6};)/gi, '&amp;') // escape unescaped `&`
+         .replace(/"/g, '&quot;')
+         .replace(/'/g, '&apos;')
+         .replace(/</g, '&lt;')
+         .replace(/>/g, '&gt;');
+ }
++const javascriptSchemePattern = /^javascript:/i;
++// `xlink:href` is the older spelling of `href` on SVG elements, and an SVG `<a>` follows either of them
++const urlAttributePattern = /^(?:href|xlink:href|src|action|formaction)$/i;
++const numericCharacterReferencePattern = /&#(?:x([0-9a-f]+)|(\d+));?/gi;
++const namedWhitespaceCharacterReferencePattern = /&(?:Tab|NewLine);/g;
++const colonCharacterReferencePattern = /&colon;?/gi;
++// eslint-disable-next-line no-control-regex -- URL scheme normalization requires the full control range
++const controlOrWhitespacePattern = /[\u0000-\u0020\u007f-\u009f]/g;
++const eventHandlerPattern = /^on\w/i;
++// `srcdoc` holds a whole HTML document: its value is entity-decoded and then parsed again,
++// so neither escaping the value nor neutralizing `on*` inside it makes it inert
++const srcdocPattern = /^srcdoc$/i;
++// `<base>` changes how the page resolves every relative URL after it, and SVG `<animate>` and `<set>`
++// can set `href` of an SVG `<a>` through `values` or `to`, which the URL check does not look at.
++// `<script>` does not run when inserted with `innerHTML`, but it runs when the HTML is rendered
++// on the server (SSR) and the browser parses it as part of the page.
++// `<plaintext>` turns the rest of the page into text
++const dangerousElementPattern = /^(?:base|animate|set|script|plaintext)$/i;
++// The content of these elements is text up to their end tag when they are HTML elements, and markup when
++// they are SVG or MathML elements. Their content is turned into text, so that it reads the same in both
++const textContentElementPattern = /^(?:iframe|noembed|noframes|noscript|style|textarea|title|xmp)$/i;
++// The rules of the HTML tokenizer for tags, comments, and the end of a tag that is not closed (`$`):
++// - `<` or `</`, and the tag name
++const tagStartPattern = /<(\/?)([a-z][^\t\n\f\r />]*)/iy;
++// - whitespace and `/`, and then `>` or an attribute: its name, and its value in quotes or without quotes
++const tagStepPattern = /([\t\n\f\r /]*)(?:(>)|([^\t\n\f\r />][^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:(["'])([\s\S]*?)(\4|$)|([^\t\n\f\r >]*)))?)/y;
++// - a comment, which ends with `-->` or `--!>`, or with `>` or `->` right after `<!--`
++const commentPattern = /<!--(?:>|->|[\s\S]*?--!?>)/y;
++// - what ends a tag name: whitespace, `/`, `>`, or the end of the string
++const tagNameEndPattern = /^[\t\n\f\r />]?$/;
++// - a comment that ends right after `<!--`
++const shortCommentPattern = /<!--(?:>|->)/y;
++function decodeNumericCharacterReference(match, hex, decimal) {
++    const digits = hex || decimal;
++    if (!digits) {
++        return match;
++    }
++    const codePoint = Number.parseInt(digits, hex ? 16 : 10);
++    return codePoint <= 0x7f ? String.fromCharCode(codePoint) : match;
++}
++function hasJavascriptScheme(value) {
++    const normalized = value
++        .replace(numericCharacterReferencePattern, decodeNumericCharacterReference)
++        .replace(namedWhitespaceCharacterReferencePattern, '')
++        .replace(colonCharacterReferencePattern, ':')
++        .replace(controlOrWhitespacePattern, '');
++    return javascriptSchemePattern.test(normalized);
++}
++function sanitizeStyleValue(value) {
++    const urlPattern = /url\s*\(/gi;
++    let sanitized = '';
++    let cursor = 0;
++    let match;
++    while ((match = urlPattern.exec(value)) !== null) {
++        const urlStart = match.index;
++        const openParenIndex = urlPattern.lastIndex - 1;
++        let index = openParenIndex + 1;
++        let depth = 1;
++        let quote = null;
++        for (; index < value.length; index++) {
++            const char = value[index];
++            if (quote) {
++                if (char === quote) {
++                    quote = null;
++                }
++                continue;
++            }
++            if (char === '"' || char === "'") {
++                quote = char;
++            }
++            else if (char === '(') {
++                depth++;
++            }
++            else if (char === ')') {
++                depth--;
++                if (depth === 0) {
++                    break;
++                }
++            }
++        }
++        if (depth !== 0) {
++            break;
++        }
++        const rawUrlValue = value.slice(openParenIndex + 1, index).trim();
++        const unquotedUrlValue = (rawUrlValue.startsWith('"') && rawUrlValue.endsWith('"')) ||
++            (rawUrlValue.startsWith("'") && rawUrlValue.endsWith("'"))
++            ? rawUrlValue.slice(1, -1).trim()
++            : rawUrlValue;
++        sanitized += value.slice(cursor, urlStart);
++        sanitized += hasJavascriptScheme(unquotedUrlValue)
++            ? 'url(about:blank)'
++            : value.slice(urlStart, index + 1);
++        cursor = index + 1;
++        urlPattern.lastIndex = cursor;
++    }
++    return sanitized + value.slice(cursor);
++}
++function sanitizeAttributeValue(attrName, value) {
++    if (urlAttributePattern.test(attrName) && hasJavascriptScheme(value)) {
++        return 'about:blank';
++    }
++    const sanitizedValue = attrName.toLowerCase() === 'style' ? sanitizeStyleValue(value) : value;
++    return escapeAttributeValue(sanitizedValue);
++}
++function escapeLessThan(text) {
++    return text.replace(/</g, '&lt;');
++}
++function serializeAttribute(attrName, value, quote, neutralized) {
++    // Character references are not decoded in attribute names, so escaping a character renames the attribute
++    let name = attrName;
++    if (eventHandlerPattern.test(attrName)) {
++        neutralized.eventHandler = true;
++        name = `&#111;n${attrName.slice(2)}`;
++    }
++    else if (srcdocPattern.test(attrName)) {
++        neutralized.srcdoc = true;
++        name = `&#115;${attrName.slice(1)}`;
++    }
++    if (value === undefined) {
++        return name;
++    }
++    // An unquoted value stays unquoted: it has no whitespace or `>`, and escaping does not add them
++    const valueQuote = quote || '';
++    return `${name}=${valueQuote}${sanitizeAttributeValue(attrName, value)}${valueQuote}`;
++}
++/**
++ * Read a tag with the rules of the HTML tokenizer.
++ * A start tag is written again with its attributes sanitized, and an end tag is kept as it is
++ *
++ * @param html - The HTML
++ * @param start - The index of `<`
++ * @param neutralized - What has been neutralized
++ * @returns The tag, the tag name, and the index after the tag (-1 when the tag is not closed),
++ * or `undefined` when `<` does not start a tag
++ */
++function readTag(html, start, neutralized) {
++    tagStartPattern.lastIndex = start;
++    const tagStart = tagStartPattern.exec(html);
++    if (!tagStart) {
++        return;
++    }
++    const [, slash, tagName] = tagStart;
++    let tag = tagStart[0];
++    let step;
++    tagStepPattern.lastIndex = tagStartPattern.lastIndex;
++    while ((step = tagStepPattern.exec(html))) {
++        const [raw, separator, close, attrName, quote, quotedValue, closingQuote, unquotedValue] = step;
++        if (close) {
++            const end = tagStepPattern.lastIndex;
++            // browsers ignore the attributes of end tags
++            return [slash ? html.slice(start, end) : tag + raw, tagName, end];
++        }
++        if (quote && !closingQuote) {
++            break;
++        }
++        if (!slash) {
++            const value = quote ? quotedValue : unquotedValue;
++            tag += separator + serializeAttribute(attrName, value, quote, neutralized);
++        }
++    }
++    return [tag, tagName, -1];
++}
++/**
++ * Find the end tag of an element whose content is text, as the HTML tokenizer does:
++ * the first `</` followed by the tag name, and by whitespace, `/` or `>`
++ *
++ * @returns The index of the end tag and whether it is closed in the string, or `undefined` when it is not found
++ */
++function findTextContentEnd(html, from, tagName) {
++    const name = tagName.toLowerCase();
++    for (let index = html.indexOf('</', from); index !== -1; index = html.indexOf('</', index + 2)) {
++        // only an end tag with the tag name is read, so that the attributes of other end tags are not parsed
++        const nameEnd = index + 2 + name.length;
++        if (html.slice(index + 2, nameEnd).toLowerCase() !== name ||
++            !tagNameEndPattern.test(html.charAt(nameEnd))) {
++            continue;
++        }
++        const endTag = readTag(html, index, {});
++        if (endTag) {
++            return [index, endTag[2] !== -1];
++        }
++    }
++}
++/**
++ * Sanitize the translated HTML
++ *
++ * @remarks
++ * Tags are read with the rules of the HTML tokenizer, so that the sanitizer and browsers agree on
++ * where each tag and each attribute starts and ends, and every attribute of every start tag is checked.
++ * What is still open at the end of the string (a tag, a comment, or an element whose content is text,
++ * like `<textarea>`) becomes text: on the server (SSR), the rest of the page follows the translation,
++ * and it would be read as a part of what is open
++ *
++ * @param html - The translated HTML
++ * @returns The sanitized HTML
++ */
+ function sanitizeTranslatedHtml(html) {
+-    // Escape dangerous characters in attribute values
+-    // Process attributes with double quotes
+-    html = html.replace(/(\w+)\s*=\s*"([^"]*)"/g, (_, attrName, attrValue) => `${attrName}="${escapeAttributeValue(attrValue)}"`);
+-    // Process attributes with single quotes
+-    html = html.replace(/(\w+)\s*=\s*'([^']*)'/g, (_, attrName, attrValue) => `${attrName}='${escapeAttributeValue(attrValue)}'`);
+-    // Detect and neutralize event handler attributes
+-    const eventHandlerPattern = /\s*on\w+\s*=\s*["']?[^"'>]+["']?/gi;
+-    if (eventHandlerPattern.test(html)) {
+-        {
++    const neutralized = {};
++    let result = '';
++    let index = 0;
++    let lessThan;
++    // Where a search for the end of a comment found nothing: a search from a later index finds nothing either,
++    // so it is not repeated
++    let unclosedCommentStart = html.length;
++    // The end tag that a search found for an element whose content is text, by tag name: a search from an index
++    // that is not after it finds the same end tag, so it is not repeated
++    const textContentEnds = {};
++    while ((lessThan = html.indexOf('<', index)) !== -1) {
++        result += html.slice(index, lessThan);
++        index = lessThan + 1;
++        const read = readTag(html, lessThan, neutralized);
++        if (read) {
++            const [tag, tagName, end] = read;
++            if (end === -1) {
++                neutralized.unclosed = true;
++                result += escapeLessThan(html.slice(lessThan));
++                index = html.length;
++                break;
++            }
++            index = end;
++            if (tag[1] === '/') {
++                result += tag;
++            }
++            else if (dangerousElementPattern.test(tagName)) {
++                // the start tag becomes text
++                neutralized.element = true;
++                result += escapeLessThan(tag);
++            }
++            else if (textContentElementPattern.test(tagName)) {
++                const name = tagName.toLowerCase();
++                if (!textContentEnds[name] || end > textContentEnds[name][0]) {
++                    textContentEnds[name] = findTextContentEnd(html, end, tagName) || [html.length, false];
++                }
++                const [contentEnd, closed] = textContentEnds[name];
++                if (!closed) {
++                    // the start tag becomes text, and the content is read as HTML, as browsers do then
++                    neutralized.unclosed = true;
++                    result += escapeLessThan(tag);
++                }
++                else {
++                    result += tag + escapeLessThan(html.slice(end, contentEnd));
++                    index = contentEnd;
++                }
++            }
++            else {
++                result += tag;
++            }
++            continue;
++        }
++        const comment = lessThan > unclosedCommentStart ? shortCommentPattern : commentPattern;
++        comment.lastIndex = lessThan;
++        if (comment.test(html)) {
++            result += html.slice(lessThan, comment.lastIndex);
++            index = comment.lastIndex;
++            continue;
++        }
++        if (html.startsWith('<!--', lessThan)) {
++            neutralized.unclosed = true;
++            unclosedCommentStart = Math.min(unclosedCommentStart, lessThan);
++        }
++        // `<!DOCTYPE`, `<![CDATA[`, `<?`, `</` without a tag name, `<` at the end and any other `<` become text
++        result += '&lt;';
++    }
++    result += html.slice(index);
++    {
++        if (neutralized.eventHandler) {
+             warn('Potentially dangerous event handlers detected in translation. ' +
+                 'Consider removing onclick, onerror, etc. from your translation messages.');
+         }
+-        // Neutralize event handler attributes by escaping 'on'
+-        html = html.replace(/(\s+)(on)(\w+\s*=)/gi, '$1&#111;n$3');
++        if (neutralized.srcdoc) {
++            warn('Potentially dangerous srcdoc attribute detected in translation. ' +
++                'Consider removing srcdoc from your translation messages.');
++        }
++        if (neutralized.element) {
++            warn('Potentially dangerous element (<base>, <animate>, <set>, <script> or <plaintext>) ' +
++                'detected in translation. Consider removing it from your translation messages.');
++        }
++        if (neutralized.unclosed) {
++            warn('Unclosed tag, comment or element (such as <textarea>) detected in translation. ' +
++                'Consider closing it in your translation messages.');
++        }
+     }
+-    // Disable javascript: URLs in various contexts
+-    const javascriptUrlPattern = [
+-        // In href, src, action, formaction attributes
+-        /(\s+(?:href|src|action|formaction)\s*=\s*["']?)\s*javascript:/gi,
+-        // In style attributes within url()
+-        /(style\s*=\s*["'][^"']*url\s*\(\s*)javascript:/gi
+-    ];
+-    javascriptUrlPattern.forEach(pattern => {
+-        html = html.replace(pattern, '$1javascript&#58;');
+-    });
+-    return html;
++    return result;
+ }
+ const hasOwnProperty = Object.prototype.hasOwnProperty;
+ function hasOwn(obj, key) {
+diff --git a/dist/shared.esm-browser.prod.js b/dist/shared.esm-browser.prod.js
+deleted file mode 100644
+diff --git a/dist/shared.mjs b/dist/shared.mjs
+index ee90797..a56883d 100644
+--- a/dist/shared.mjs
++++ b/dist/shared.mjs
+@@ -98,39 +98,295 @@ function escapeHtml(rawText) {
+ }
+ function escapeAttributeValue(value) {
+     return value
+-        .replace(/&(?![a-zA-Z0-9#]{2,6};)/g, '&amp;') // escape unescaped `&`
++        .replace(/&(?![a-z0-9#]{2,6};)/gi, '&amp;') // escape unescaped `&`
+         .replace(/"/g, '&quot;')
+         .replace(/'/g, '&apos;')
+         .replace(/</g, '&lt;')
+         .replace(/>/g, '&gt;');
+ }
++const javascriptSchemePattern = /^javascript:/i;
++// `xlink:href` is the older spelling of `href` on SVG elements, and an SVG `<a>` follows either of them
++const urlAttributePattern = /^(?:href|xlink:href|src|action|formaction)$/i;
++const numericCharacterReferencePattern = /&#(?:x([0-9a-f]+)|(\d+));?/gi;
++const namedWhitespaceCharacterReferencePattern = /&(?:Tab|NewLine);/g;
++const colonCharacterReferencePattern = /&colon;?/gi;
++// eslint-disable-next-line no-control-regex -- URL scheme normalization requires the full control range
++const controlOrWhitespacePattern = /[\u0000-\u0020\u007f-\u009f]/g;
++const eventHandlerPattern = /^on\w/i;
++// `srcdoc` holds a whole HTML document: its value is entity-decoded and then parsed again,
++// so neither escaping the value nor neutralizing `on*` inside it makes it inert
++const srcdocPattern = /^srcdoc$/i;
++// `<base>` changes how the page resolves every relative URL after it, and SVG `<animate>` and `<set>`
++// can set `href` of an SVG `<a>` through `values` or `to`, which the URL check does not look at.
++// `<script>` does not run when inserted with `innerHTML`, but it runs when the HTML is rendered
++// on the server (SSR) and the browser parses it as part of the page.
++// `<plaintext>` turns the rest of the page into text
++const dangerousElementPattern = /^(?:base|animate|set|script|plaintext)$/i;
++// The content of these elements is text up to their end tag when they are HTML elements, and markup when
++// they are SVG or MathML elements. Their content is turned into text, so that it reads the same in both
++const textContentElementPattern = /^(?:iframe|noembed|noframes|noscript|style|textarea|title|xmp)$/i;
++// The rules of the HTML tokenizer for tags, comments, and the end of a tag that is not closed (`$`):
++// - `<` or `</`, and the tag name
++const tagStartPattern = /<(\/?)([a-z][^\t\n\f\r />]*)/iy;
++// - whitespace and `/`, and then `>` or an attribute: its name, and its value in quotes or without quotes
++const tagStepPattern = /([\t\n\f\r /]*)(?:(>)|([^\t\n\f\r />][^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:(["'])([\s\S]*?)(\4|$)|([^\t\n\f\r >]*)))?)/y;
++// - a comment, which ends with `-->` or `--!>`, or with `>` or `->` right after `<!--`
++const commentPattern = /<!--(?:>|->|[\s\S]*?--!?>)/y;
++// - what ends a tag name: whitespace, `/`, `>`, or the end of the string
++const tagNameEndPattern = /^[\t\n\f\r />]?$/;
++// - a comment that ends right after `<!--`
++const shortCommentPattern = /<!--(?:>|->)/y;
++function decodeNumericCharacterReference(match, hex, decimal) {
++    const digits = hex || decimal;
++    if (!digits) {
++        return match;
++    }
++    const codePoint = Number.parseInt(digits, hex ? 16 : 10);
++    return codePoint <= 0x7f ? String.fromCharCode(codePoint) : match;
++}
++function hasJavascriptScheme(value) {
++    const normalized = value
++        .replace(numericCharacterReferencePattern, decodeNumericCharacterReference)
++        .replace(namedWhitespaceCharacterReferencePattern, '')
++        .replace(colonCharacterReferencePattern, ':')
++        .replace(controlOrWhitespacePattern, '');
++    return javascriptSchemePattern.test(normalized);
++}
++function sanitizeStyleValue(value) {
++    const urlPattern = /url\s*\(/gi;
++    let sanitized = '';
++    let cursor = 0;
++    let match;
++    while ((match = urlPattern.exec(value)) !== null) {
++        const urlStart = match.index;
++        const openParenIndex = urlPattern.lastIndex - 1;
++        let index = openParenIndex + 1;
++        let depth = 1;
++        let quote = null;
++        for (; index < value.length; index++) {
++            const char = value[index];
++            if (quote) {
++                if (char === quote) {
++                    quote = null;
++                }
++                continue;
++            }
++            if (char === '"' || char === "'") {
++                quote = char;
++            }
++            else if (char === '(') {
++                depth++;
++            }
++            else if (char === ')') {
++                depth--;
++                if (depth === 0) {
++                    break;
++                }
++            }
++        }
++        if (depth !== 0) {
++            break;
++        }
++        const rawUrlValue = value.slice(openParenIndex + 1, index).trim();
++        const unquotedUrlValue = (rawUrlValue.startsWith('"') && rawUrlValue.endsWith('"')) ||
++            (rawUrlValue.startsWith("'") && rawUrlValue.endsWith("'"))
++            ? rawUrlValue.slice(1, -1).trim()
++            : rawUrlValue;
++        sanitized += value.slice(cursor, urlStart);
++        sanitized += hasJavascriptScheme(unquotedUrlValue)
++            ? 'url(about:blank)'
++            : value.slice(urlStart, index + 1);
++        cursor = index + 1;
++        urlPattern.lastIndex = cursor;
++    }
++    return sanitized + value.slice(cursor);
++}
++function sanitizeAttributeValue(attrName, value) {
++    if (urlAttributePattern.test(attrName) && hasJavascriptScheme(value)) {
++        return 'about:blank';
++    }
++    const sanitizedValue = attrName.toLowerCase() === 'style' ? sanitizeStyleValue(value) : value;
++    return escapeAttributeValue(sanitizedValue);
++}
++function escapeLessThan(text) {
++    return text.replace(/</g, '&lt;');
++}
++function serializeAttribute(attrName, value, quote, neutralized) {
++    // Character references are not decoded in attribute names, so escaping a character renames the attribute
++    let name = attrName;
++    if (eventHandlerPattern.test(attrName)) {
++        neutralized.eventHandler = true;
++        name = `&#111;n${attrName.slice(2)}`;
++    }
++    else if (srcdocPattern.test(attrName)) {
++        neutralized.srcdoc = true;
++        name = `&#115;${attrName.slice(1)}`;
++    }
++    if (value === undefined) {
++        return name;
++    }
++    // An unquoted value stays unquoted: it has no whitespace or `>`, and escaping does not add them
++    const valueQuote = quote || '';
++    return `${name}=${valueQuote}${sanitizeAttributeValue(attrName, value)}${valueQuote}`;
++}
++/**
++ * Read a tag with the rules of the HTML tokenizer.
++ * A start tag is written again with its attributes sanitized, and an end tag is kept as it is
++ *
++ * @param html - The HTML
++ * @param start - The index of `<`
++ * @param neutralized - What has been neutralized
++ * @returns The tag, the tag name, and the index after the tag (-1 when the tag is not closed),
++ * or `undefined` when `<` does not start a tag
++ */
++function readTag(html, start, neutralized) {
++    tagStartPattern.lastIndex = start;
++    const tagStart = tagStartPattern.exec(html);
++    if (!tagStart) {
++        return;
++    }
++    const [, slash, tagName] = tagStart;
++    let tag = tagStart[0];
++    let step;
++    tagStepPattern.lastIndex = tagStartPattern.lastIndex;
++    while ((step = tagStepPattern.exec(html))) {
++        const [raw, separator, close, attrName, quote, quotedValue, closingQuote, unquotedValue] = step;
++        if (close) {
++            const end = tagStepPattern.lastIndex;
++            // browsers ignore the attributes of end tags
++            return [slash ? html.slice(start, end) : tag + raw, tagName, end];
++        }
++        if (quote && !closingQuote) {
++            break;
++        }
++        if (!slash) {
++            const value = quote ? quotedValue : unquotedValue;
++            tag += separator + serializeAttribute(attrName, value, quote, neutralized);
++        }
++    }
++    return [tag, tagName, -1];
++}
++/**
++ * Find the end tag of an element whose content is text, as the HTML tokenizer does:
++ * the first `</` followed by the tag name, and by whitespace, `/` or `>`
++ *
++ * @returns The index of the end tag and whether it is closed in the string, or `undefined` when it is not found
++ */
++function findTextContentEnd(html, from, tagName) {
++    const name = tagName.toLowerCase();
++    for (let index = html.indexOf('</', from); index !== -1; index = html.indexOf('</', index + 2)) {
++        // only an end tag with the tag name is read, so that the attributes of other end tags are not parsed
++        const nameEnd = index + 2 + name.length;
++        if (html.slice(index + 2, nameEnd).toLowerCase() !== name ||
++            !tagNameEndPattern.test(html.charAt(nameEnd))) {
++            continue;
++        }
++        const endTag = readTag(html, index, {});
++        if (endTag) {
++            return [index, endTag[2] !== -1];
++        }
++    }
++}
++/**
++ * Sanitize the translated HTML
++ *
++ * @remarks
++ * Tags are read with the rules of the HTML tokenizer, so that the sanitizer and browsers agree on
++ * where each tag and each attribute starts and ends, and every attribute of every start tag is checked.
++ * What is still open at the end of the string (a tag, a comment, or an element whose content is text,
++ * like `<textarea>`) becomes text: on the server (SSR), the rest of the page follows the translation,
++ * and it would be read as a part of what is open
++ *
++ * @param html - The translated HTML
++ * @returns The sanitized HTML
++ */
+ function sanitizeTranslatedHtml(html) {
+-    // Escape dangerous characters in attribute values
+-    // Process attributes with double quotes
+-    html = html.replace(/(\w+)\s*=\s*"([^"]*)"/g, (_, attrName, attrValue) => `${attrName}="${escapeAttributeValue(attrValue)}"`);
+-    // Process attributes with single quotes
+-    html = html.replace(/(\w+)\s*=\s*'([^']*)'/g, (_, attrName, attrValue) => `${attrName}='${escapeAttributeValue(attrValue)}'`);
+-    // Detect and neutralize event handler attributes
+-    const eventHandlerPattern = /\s*on\w+\s*=\s*["']?[^"'>]+["']?/gi;
+-    if (eventHandlerPattern.test(html)) {
+-        if ((process.env.NODE_ENV !== 'production')) {
++    const neutralized = {};
++    let result = '';
++    let index = 0;
++    let lessThan;
++    // Where a search for the end of a comment found nothing: a search from a later index finds nothing either,
++    // so it is not repeated
++    let unclosedCommentStart = html.length;
++    // The end tag that a search found for an element whose content is text, by tag name: a search from an index
++    // that is not after it finds the same end tag, so it is not repeated
++    const textContentEnds = {};
++    while ((lessThan = html.indexOf('<', index)) !== -1) {
++        result += html.slice(index, lessThan);
++        index = lessThan + 1;
++        const read = readTag(html, lessThan, neutralized);
++        if (read) {
++            const [tag, tagName, end] = read;
++            if (end === -1) {
++                neutralized.unclosed = true;
++                result += escapeLessThan(html.slice(lessThan));
++                index = html.length;
++                break;
++            }
++            index = end;
++            if (tag[1] === '/') {
++                result += tag;
++            }
++            else if (dangerousElementPattern.test(tagName)) {
++                // the start tag becomes text
++                neutralized.element = true;
++                result += escapeLessThan(tag);
++            }
++            else if (textContentElementPattern.test(tagName)) {
++                const name = tagName.toLowerCase();
++                if (!textContentEnds[name] || end > textContentEnds[name][0]) {
++                    textContentEnds[name] = findTextContentEnd(html, end, tagName) || [html.length, false];
++                }
++                const [contentEnd, closed] = textContentEnds[name];
++                if (!closed) {
++                    // the start tag becomes text, and the content is read as HTML, as browsers do then
++                    neutralized.unclosed = true;
++                    result += escapeLessThan(tag);
++                }
++                else {
++                    result += tag + escapeLessThan(html.slice(end, contentEnd));
++                    index = contentEnd;
++                }
++            }
++            else {
++                result += tag;
++            }
++            continue;
++        }
++        const comment = lessThan > unclosedCommentStart ? shortCommentPattern : commentPattern;
++        comment.lastIndex = lessThan;
++        if (comment.test(html)) {
++            result += html.slice(lessThan, comment.lastIndex);
++            index = comment.lastIndex;
++            continue;
++        }
++        if (html.startsWith('<!--', lessThan)) {
++            neutralized.unclosed = true;
++            unclosedCommentStart = Math.min(unclosedCommentStart, lessThan);
++        }
++        // `<!DOCTYPE`, `<![CDATA[`, `<?`, `</` without a tag name, `<` at the end and any other `<` become text
++        result += '&lt;';
++    }
++    result += html.slice(index);
++    if ((process.env.NODE_ENV !== 'production')) {
++        if (neutralized.eventHandler) {
+             warn('Potentially dangerous event handlers detected in translation. ' +
+                 'Consider removing onclick, onerror, etc. from your translation messages.');
+         }
+-        // Neutralize event handler attributes by escaping 'on'
+-        html = html.replace(/(\s+)(on)(\w+\s*=)/gi, '$1&#111;n$3');
++        if (neutralized.srcdoc) {
++            warn('Potentially dangerous srcdoc attribute detected in translation. ' +
++                'Consider removing srcdoc from your translation messages.');
++        }
++        if (neutralized.element) {
++            warn('Potentially dangerous element (<base>, <animate>, <set>, <script> or <plaintext>) ' +
++                'detected in translation. Consider removing it from your translation messages.');
++        }
++        if (neutralized.unclosed) {
++            warn('Unclosed tag, comment or element (such as <textarea>) detected in translation. ' +
++                'Consider closing it in your translation messages.');
++        }
+     }
+-    // Disable javascript: URLs in various contexts
+-    const javascriptUrlPattern = [
+-        // In href, src, action, formaction attributes
+-        /(\s+(?:href|src|action|formaction)\s*=\s*["']?)\s*javascript:/gi,
+-        // In style attributes within url()
+-        /(style\s*=\s*["'][^"']*url\s*\(\s*)javascript:/gi
+-    ];
+-    javascriptUrlPattern.forEach(pattern => {
+-        html = html.replace(pattern, '$1javascript&#58;');
+-    });
+-    return html;
++    return result;
+ }
+ const hasOwnProperty = Object.prototype.hasOwnProperty;
+ function hasOwn(obj, key) {
+diff --git a/dist/shared.prod.cjs b/dist/shared.prod.cjs
+index ce6d989..acef2de 100644
+--- a/dist/shared.prod.cjs
++++ b/dist/shared.prod.cjs
+@@ -82,35 +82,277 @@ function escapeHtml(rawText) {
+ }
+ function escapeAttributeValue(value) {
+     return value
+-        .replace(/&(?![a-zA-Z0-9#]{2,6};)/g, '&amp;') // escape unescaped `&`
++        .replace(/&(?![a-z0-9#]{2,6};)/gi, '&amp;') // escape unescaped `&`
+         .replace(/"/g, '&quot;')
+         .replace(/'/g, '&apos;')
+         .replace(/</g, '&lt;')
+         .replace(/>/g, '&gt;');
+ }
++const javascriptSchemePattern = /^javascript:/i;
++// `xlink:href` is the older spelling of `href` on SVG elements, and an SVG `<a>` follows either of them
++const urlAttributePattern = /^(?:href|xlink:href|src|action|formaction)$/i;
++const numericCharacterReferencePattern = /&#(?:x([0-9a-f]+)|(\d+));?/gi;
++const namedWhitespaceCharacterReferencePattern = /&(?:Tab|NewLine);/g;
++const colonCharacterReferencePattern = /&colon;?/gi;
++// eslint-disable-next-line no-control-regex -- URL scheme normalization requires the full control range
++const controlOrWhitespacePattern = /[\u0000-\u0020\u007f-\u009f]/g;
++const eventHandlerPattern = /^on\w/i;
++// `srcdoc` holds a whole HTML document: its value is entity-decoded and then parsed again,
++// so neither escaping the value nor neutralizing `on*` inside it makes it inert
++const srcdocPattern = /^srcdoc$/i;
++// `<base>` changes how the page resolves every relative URL after it, and SVG `<animate>` and `<set>`
++// can set `href` of an SVG `<a>` through `values` or `to`, which the URL check does not look at.
++// `<script>` does not run when inserted with `innerHTML`, but it runs when the HTML is rendered
++// on the server (SSR) and the browser parses it as part of the page.
++// `<plaintext>` turns the rest of the page into text
++const dangerousElementPattern = /^(?:base|animate|set|script|plaintext)$/i;
++// The content of these elements is text up to their end tag when they are HTML elements, and markup when
++// they are SVG or MathML elements. Their content is turned into text, so that it reads the same in both
++const textContentElementPattern = /^(?:iframe|noembed|noframes|noscript|style|textarea|title|xmp)$/i;
++// The rules of the HTML tokenizer for tags, comments, and the end of a tag that is not closed (`$`):
++// - `<` or `</`, and the tag name
++const tagStartPattern = /<(\/?)([a-z][^\t\n\f\r />]*)/iy;
++// - whitespace and `/`, and then `>` or an attribute: its name, and its value in quotes or without quotes
++const tagStepPattern = /([\t\n\f\r /]*)(?:(>)|([^\t\n\f\r />][^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:(["'])([\s\S]*?)(\4|$)|([^\t\n\f\r >]*)))?)/y;
++// - a comment, which ends with `-->` or `--!>`, or with `>` or `->` right after `<!--`
++const commentPattern = /<!--(?:>|->|[\s\S]*?--!?>)/y;
++// - what ends a tag name: whitespace, `/`, `>`, or the end of the string
++const tagNameEndPattern = /^[\t\n\f\r />]?$/;
++// - a comment that ends right after `<!--`
++const shortCommentPattern = /<!--(?:>|->)/y;
++function decodeNumericCharacterReference(match, hex, decimal) {
++    const digits = hex || decimal;
++    if (!digits) {
++        return match;
++    }
++    const codePoint = Number.parseInt(digits, hex ? 16 : 10);
++    return codePoint <= 0x7f ? String.fromCharCode(codePoint) : match;
++}
++function hasJavascriptScheme(value) {
++    const normalized = value
++        .replace(numericCharacterReferencePattern, decodeNumericCharacterReference)
++        .replace(namedWhitespaceCharacterReferencePattern, '')
++        .replace(colonCharacterReferencePattern, ':')
++        .replace(controlOrWhitespacePattern, '');
++    return javascriptSchemePattern.test(normalized);
++}
++function sanitizeStyleValue(value) {
++    const urlPattern = /url\s*\(/gi;
++    let sanitized = '';
++    let cursor = 0;
++    let match;
++    while ((match = urlPattern.exec(value)) !== null) {
++        const urlStart = match.index;
++        const openParenIndex = urlPattern.lastIndex - 1;
++        let index = openParenIndex + 1;
++        let depth = 1;
++        let quote = null;
++        for (; index < value.length; index++) {
++            const char = value[index];
++            if (quote) {
++                if (char === quote) {
++                    quote = null;
++                }
++                continue;
++            }
++            if (char === '"' || char === "'") {
++                quote = char;
++            }
++            else if (char === '(') {
++                depth++;
++            }
++            else if (char === ')') {
++                depth--;
++                if (depth === 0) {
++                    break;
++                }
++            }
++        }
++        if (depth !== 0) {
++            break;
++        }
++        const rawUrlValue = value.slice(openParenIndex + 1, index).trim();
++        const unquotedUrlValue = (rawUrlValue.startsWith('"') && rawUrlValue.endsWith('"')) ||
++            (rawUrlValue.startsWith("'") && rawUrlValue.endsWith("'"))
++            ? rawUrlValue.slice(1, -1).trim()
++            : rawUrlValue;
++        sanitized += value.slice(cursor, urlStart);
++        sanitized += hasJavascriptScheme(unquotedUrlValue)
++            ? 'url(about:blank)'
++            : value.slice(urlStart, index + 1);
++        cursor = index + 1;
++        urlPattern.lastIndex = cursor;
++    }
++    return sanitized + value.slice(cursor);
++}
++function sanitizeAttributeValue(attrName, value) {
++    if (urlAttributePattern.test(attrName) && hasJavascriptScheme(value)) {
++        return 'about:blank';
++    }
++    const sanitizedValue = attrName.toLowerCase() === 'style' ? sanitizeStyleValue(value) : value;
++    return escapeAttributeValue(sanitizedValue);
++}
++function escapeLessThan(text) {
++    return text.replace(/</g, '&lt;');
++}
++function serializeAttribute(attrName, value, quote, neutralized) {
++    // Character references are not decoded in attribute names, so escaping a character renames the attribute
++    let name = attrName;
++    if (eventHandlerPattern.test(attrName)) {
++        neutralized.eventHandler = true;
++        name = `&#111;n${attrName.slice(2)}`;
++    }
++    else if (srcdocPattern.test(attrName)) {
++        neutralized.srcdoc = true;
++        name = `&#115;${attrName.slice(1)}`;
++    }
++    if (value === undefined) {
++        return name;
++    }
++    // An unquoted value stays unquoted: it has no whitespace or `>`, and escaping does not add them
++    const valueQuote = quote || '';
++    return `${name}=${valueQuote}${sanitizeAttributeValue(attrName, value)}${valueQuote}`;
++}
++/**
++ * Read a tag with the rules of the HTML tokenizer.
++ * A start tag is written again with its attributes sanitized, and an end tag is kept as it is
++ *
++ * @param html - The HTML
++ * @param start - The index of `<`
++ * @param neutralized - What has been neutralized
++ * @returns The tag, the tag name, and the index after the tag (-1 when the tag is not closed),
++ * or `undefined` when `<` does not start a tag
++ */
++function readTag(html, start, neutralized) {
++    tagStartPattern.lastIndex = start;
++    const tagStart = tagStartPattern.exec(html);
++    if (!tagStart) {
++        return;
++    }
++    const [, slash, tagName] = tagStart;
++    let tag = tagStart[0];
++    let step;
++    tagStepPattern.lastIndex = tagStartPattern.lastIndex;
++    while ((step = tagStepPattern.exec(html))) {
++        const [raw, separator, close, attrName, quote, quotedValue, closingQuote, unquotedValue] = step;
++        if (close) {
++            const end = tagStepPattern.lastIndex;
++            // browsers ignore the attributes of end tags
++            return [slash ? html.slice(start, end) : tag + raw, tagName, end];
++        }
++        if (quote && !closingQuote) {
++            break;
++        }
++        if (!slash) {
++            const value = quote ? quotedValue : unquotedValue;
++            tag += separator + serializeAttribute(attrName, value, quote, neutralized);
++        }
++    }
++    return [tag, tagName, -1];
++}
++/**
++ * Find the end tag of an element whose content is text, as the HTML tokenizer does:
++ * the first `</` followed by the tag name, and by whitespace, `/` or `>`
++ *
++ * @returns The index of the end tag and whether it is closed in the string, or `undefined` when it is not found
++ */
++function findTextContentEnd(html, from, tagName) {
++    const name = tagName.toLowerCase();
++    for (let index = html.indexOf('</', from); index !== -1; index = html.indexOf('</', index + 2)) {
++        // only an end tag with the tag name is read, so that the attributes of other end tags are not parsed
++        const nameEnd = index + 2 + name.length;
++        if (html.slice(index + 2, nameEnd).toLowerCase() !== name ||
++            !tagNameEndPattern.test(html.charAt(nameEnd))) {
++            continue;
++        }
++        const endTag = readTag(html, index, {});
++        if (endTag) {
++            return [index, endTag[2] !== -1];
++        }
++    }
++}
++/**
++ * Sanitize the translated HTML
++ *
++ * @remarks
++ * Tags are read with the rules of the HTML tokenizer, so that the sanitizer and browsers agree on
++ * where each tag and each attribute starts and ends, and every attribute of every start tag is checked.
++ * What is still open at the end of the string (a tag, a comment, or an element whose content is text,
++ * like `<textarea>`) becomes text: on the server (SSR), the rest of the page follows the translation,
++ * and it would be read as a part of what is open
++ *
++ * @param html - The translated HTML
++ * @returns The sanitized HTML
++ */
+ function sanitizeTranslatedHtml(html) {
+-    // Escape dangerous characters in attribute values
+-    // Process attributes with double quotes
+-    html = html.replace(/(\w+)\s*=\s*"([^"]*)"/g, (_, attrName, attrValue) => `${attrName}="${escapeAttributeValue(attrValue)}"`);
+-    // Process attributes with single quotes
+-    html = html.replace(/(\w+)\s*=\s*'([^']*)'/g, (_, attrName, attrValue) => `${attrName}='${escapeAttributeValue(attrValue)}'`);
+-    // Detect and neutralize event handler attributes
+-    const eventHandlerPattern = /\s*on\w+\s*=\s*["']?[^"'>]+["']?/gi;
+-    if (eventHandlerPattern.test(html)) {
+-        // Neutralize event handler attributes by escaping 'on'
+-        html = html.replace(/(\s+)(on)(\w+\s*=)/gi, '$1&#111;n$3');
++    const neutralized = {};
++    let result = '';
++    let index = 0;
++    let lessThan;
++    // Where a search for the end of a comment found nothing: a search from a later index finds nothing either,
++    // so it is not repeated
++    let unclosedCommentStart = html.length;
++    // The end tag that a search found for an element whose content is text, by tag name: a search from an index
++    // that is not after it finds the same end tag, so it is not repeated
++    const textContentEnds = {};
++    while ((lessThan = html.indexOf('<', index)) !== -1) {
++        result += html.slice(index, lessThan);
++        index = lessThan + 1;
++        const read = readTag(html, lessThan, neutralized);
++        if (read) {
++            const [tag, tagName, end] = read;
++            if (end === -1) {
++                neutralized.unclosed = true;
++                result += escapeLessThan(html.slice(lessThan));
++                index = html.length;
++                break;
++            }
++            index = end;
++            if (tag[1] === '/') {
++                result += tag;
++            }
++            else if (dangerousElementPattern.test(tagName)) {
++                // the start tag becomes text
++                neutralized.element = true;
++                result += escapeLessThan(tag);
++            }
++            else if (textContentElementPattern.test(tagName)) {
++                const name = tagName.toLowerCase();
++                if (!textContentEnds[name] || end > textContentEnds[name][0]) {
++                    textContentEnds[name] = findTextContentEnd(html, end, tagName) || [html.length, false];
++                }
++                const [contentEnd, closed] = textContentEnds[name];
++                if (!closed) {
++                    // the start tag becomes text, and the content is read as HTML, as browsers do then
++                    neutralized.unclosed = true;
++                    result += escapeLessThan(tag);
++                }
++                else {
++                    result += tag + escapeLessThan(html.slice(end, contentEnd));
++                    index = contentEnd;
++                }
++            }
++            else {
++                result += tag;
++            }
++            continue;
++        }
++        const comment = lessThan > unclosedCommentStart ? shortCommentPattern : commentPattern;
++        comment.lastIndex = lessThan;
++        if (comment.test(html)) {
++            result += html.slice(lessThan, comment.lastIndex);
++            index = comment.lastIndex;
++            continue;
++        }
++        if (html.startsWith('<!--', lessThan)) {
++            neutralized.unclosed = true;
++            unclosedCommentStart = Math.min(unclosedCommentStart, lessThan);
++        }
++        // `<!DOCTYPE`, `<![CDATA[`, `<?`, `</` without a tag name, `<` at the end and any other `<` become text
++        result += '&lt;';
+     }
+-    // Disable javascript: URLs in various contexts
+-    const javascriptUrlPattern = [
+-        // In href, src, action, formaction attributes
+-        /(\s+(?:href|src|action|formaction)\s*=\s*["']?)\s*javascript:/gi,
+-        // In style attributes within url()
+-        /(style\s*=\s*["'][^"']*url\s*\(\s*)javascript:/gi
+-    ];
+-    javascriptUrlPattern.forEach(pattern => {
+-        html = html.replace(pattern, '$1javascript&#58;');
+-    });
+-    return html;
++    result += html.slice(index);
++    return result;
+ }
+ const hasOwnProperty = Object.prototype.hasOwnProperty;
+ function hasOwn(obj, key) {
