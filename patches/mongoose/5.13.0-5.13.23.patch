@@ -1,0 +1,250 @@
+diff --git a/lib/cursor/QueryCursor.js b/lib/cursor/QueryCursor.js
+index df0d851..db01106 100644
+--- a/lib/cursor/QueryCursor.js
++++ b/lib/cursor/QueryCursor.js
+@@ -175,6 +175,11 @@ QueryCursor.prototype._markError = function(error) {
+ 
+ QueryCursor.prototype.close = function(callback) {
+   return promiseOrCallback(callback, cb => {
++    // A cursor marked with an error, like a projection cast error, may not have a driver cursor
++    if (this.cursor == null && this._error != null) {
++      this.emit('close');
++      return cb(null);
++    }
+     this.cursor.close(error => {
+       if (error) {
+         cb(error);
+diff --git a/lib/helpers/projection/isExclusive.js b/lib/helpers/projection/isExclusive.js
+index cbf1b78..bcdf1c2 100644
+--- a/lib/helpers/projection/isExclusive.js
++++ b/lib/helpers/projection/isExclusive.js
+@@ -22,7 +22,11 @@ module.exports = function isExclusive(projection) {
+       // Does this projection explicitly define inclusion/exclusion?
+       // Explicitly avoid `$meta` and `$slice`
+       if (keys[ki] !== '_id' && isDefiningProjection(projection[keys[ki]])) {
+-        exclude = !projection[keys[ki]];
++        const valueExclude = isValueExclusive(projection[keys[ki]]);
++        if (valueExclude == null) {
++          continue;
++        }
++        exclude = valueExclude;
+         break;
+       }
+     }
+@@ -30,3 +34,31 @@ module.exports = function isExclusive(projection) {
+ 
+   return exclude;
+ };
++
++/*!
++ * Like `isExclusive()`, but `{ _id: 0 }` is exclusive, because in a nested sub-projection like
++ * `{ profile: { _id: 0 } }` it excludes `profile._id`.
++ */
++
++function isNestedExclusive(projection) {
++  const keys = Object.keys(projection);
++  if (keys.length === 1 && keys[0] === '_id') {
++    return isDefiningProjection(projection._id) ? isValueExclusive(projection._id) : null;
++  }
++  return module.exports(projection);
++}
++
++/*!
++ * Nested sub-projections like `{ inner: { bio: 0 } }` are exclusive based on their nested values.
++ * Operator objects like `{ $elemMatch: { n: 0 } }` are inclusive.
++ */
++
++function isValueExclusive(value) {
++  if (value != null && typeof value === 'object' && !Array.isArray(value) &&
++      !Object.keys(value).some(key => key.startsWith('$'))) {
++    return isNestedExclusive(value);
++  }
++  return !value;
++}
++
++module.exports.isNestedExclusive = isNestedExclusive;
+diff --git a/lib/helpers/query/sanitizeProjection.js b/lib/helpers/query/sanitizeProjection.js
+index dcb61fb..ff41e12 100644
+--- a/lib/helpers/query/sanitizeProjection.js
++++ b/lib/helpers/query/sanitizeProjection.js
+@@ -7,7 +7,24 @@ module.exports = function sanitizeProjection(projection) {
+ 
+   const keys = Object.keys(projection);
+   for (let i = 0; i < keys.length; ++i) {
+-    if (typeof projection[keys[i]] === 'string') {
++    const value = projection[keys[i]];
++    if (typeof value === 'string') {
++      projection[keys[i]] = 1;
++      continue;
++    }
++    if (value == null || typeof value !== 'object') {
++      continue;
++    }
++    // Only allow `$meta: 'textScore'`, `$elemMatch`, and numeric `$slice`. Nested sub-projections, arrays, and
++    // expressions like `{ name: { $concat: ['$password'] } }` become `1`. Note that
++    // `{ $slice: ['$otherArray', 1] }` is an expression that can read another field, and
++    // `$meta: 'indexKey'` and `$meta: 'sortKey'` can return values of `select: false` paths.
++    const slice = value.$slice;
++    const isAllowedProjectionOperator = value.$meta === 'textScore' ||
++      value.$elemMatch != null ||
++      typeof slice === 'number' ||
++      (Array.isArray(slice) && slice.every(v => typeof v === 'number'));
++    if (!isAllowedProjectionOperator) {
+       projection[keys[i]] = 1;
+     }
+   }
+diff --git a/lib/query.js b/lib/query.js
+index 65817f6..a43ee8c 100644
+--- a/lib/query.js
++++ b/lib/query.js
+@@ -29,6 +29,7 @@ const mquery = require('mquery');
+ const parseProjection = require('./helpers/projection/parseProjection');
+ const removeUnusedArrayFilters = require('./helpers/update/removeUnusedArrayFilters');
+ const sanitizeProjection = require('./helpers/query/sanitizeProjection');
++const sanitizeProjectionHelper = sanitizeProjection;
+ const selectPopulatedFields = require('./helpers/query/selectPopulatedFields');
+ const setDefaultsOnInsert = require('./helpers/setDefaultsOnInsert');
+ const slice = require('sliced');
+@@ -970,12 +971,15 @@ Query.prototype.select = function select() {
+   arg = parseProjection(arg);
+ 
+   if (utils.isObject(arg)) {
++    // Strip expressions here too, because some operations like `findOneAndDelete()` don't call `_applyPaths()`
++    let sanitizedArg = arg;
++    if (sanitizeProjection) {
++      sanitizedArg = Object.assign({}, arg);
++      sanitizeProjectionHelper(sanitizedArg);
++    }
+     const keys = Object.keys(arg);
+     for (let i = 0; i < keys.length; ++i) {
+-      let value = arg[keys[i]];
+-      if (typeof value === 'string' && sanitizeProjection) {
+-        value = 1;
+-      }
++      const value = sanitizedArg[keys[i]];
+       fields[keys[i]] = value;
+       userProvidedFields[keys[i]] = value;
+     }
+@@ -2009,7 +2013,13 @@ Query.prototype._find = wrapThunk(function(callback) {
+   callback = _wrapThunkCallback(this, callback);
+ 
+   this._applyPaths();
+-  this._fields = this._castFields(this._fields);
++  const castedFields = this._castFields(this._fields);
++  // If casting the projection fails, report the error instead of sending no projection
++  if (castedFields instanceof Error) {
++    callback(castedFields);
++    return null;
++  }
++  this._fields = castedFields;
+ 
+   const fields = this._fieldsForExec();
+   const mongooseOptions = this._mongooseOptions;
+@@ -2237,7 +2247,13 @@ Query.prototype._findOne = wrapThunk(function(callback) {
+   }
+ 
+   this._applyPaths();
+-  this._fields = this._castFields(this._fields);
++  const castedFields = this._castFields(this._fields);
++  // If casting the projection fails, report the error instead of sending no projection
++  if (castedFields instanceof Error) {
++    callback(castedFields);
++    return null;
++  }
++  this._fields = castedFields;
+ 
+   applyGlobalMaxTimeMS(this.options, this.model);
+ 
+@@ -5012,6 +5028,20 @@ Query.prototype._castFields = function _castFields(fields) {
+ 
+ Query.prototype._applyPaths = function applyPaths() {
+   this._fields = this._fields || {};
++
++  let shouldSanitizeProjection = undefined;
++  if (utils.hasUserDefinedProperty(this.model.db.options, 'sanitizeProjection')) {
++    shouldSanitizeProjection = this.model.db.options.sanitizeProjection;
++  } else if (utils.hasUserDefinedProperty(this.model.base.options, 'sanitizeProjection')) {
++    shouldSanitizeProjection = this.model.base.options.sanitizeProjection;
++  } else {
++    shouldSanitizeProjection = this._mongooseOptions.sanitizeProjection;
++  }
++  // Strip expressions at exec time, because projections may be set before `sanitizeProjection`
++  if (shouldSanitizeProjection) {
++    sanitizeProjection(this._fields);
++  }
++
+   helpers.applyPaths(this._fields, this.model.schema);
+ 
+   let _selectPopulatedPaths = true;
+@@ -5072,7 +5102,12 @@ Query.prototype._applyPaths = function applyPaths() {
+ 
+ Query.prototype.cursor = function cursor(opts) {
+   this._applyPaths();
+-  this._fields = this._castFields(this._fields);
++  const castedFields = this._castFields(this._fields);
++  // If casting the projection fails, report the error instead of sending no projection
++  if (castedFields instanceof Error) {
++    return (new QueryCursor(this, {}))._markError(castedFields);
++  }
++  this._fields = castedFields;
+   this.setOptions({ projection: this._fieldsForExec() });
+   if (opts) {
+     this.setOptions(opts);
+diff --git a/lib/queryhelpers.js b/lib/queryhelpers.js
+index 7fdebdb..c36b04f 100644
+--- a/lib/queryhelpers.js
++++ b/lib/queryhelpers.js
+@@ -10,6 +10,8 @@ const get = require('./helpers/get');
+ const getDiscriminatorByValue =
+   require('./helpers/discriminator/getDiscriminatorByValue');
+ const isDefiningProjection = require('./helpers/projection/isDefiningProjection');
++const isExclusive = require('./helpers/projection/isExclusive');
++const utils = require('./utils');
+ const clone = require('./helpers/clone');
+ 
+ /*!
+@@ -136,6 +138,8 @@ exports.applyPaths = function applyPaths(fields, schema) {
+   if (fields) {
+     keys = Object.keys(fields);
+     keyIndex = keys.length;
++    let hasElemMatch = false;
++    let idExclude;
+ 
+     while (keyIndex--) {
+       if (keys[keyIndex][0] === '+') {
+@@ -146,9 +150,35 @@ exports.applyPaths = function applyPaths(fields, schema) {
+       if (!isDefiningProjection(field)) {
+         continue;
+       }
++      // `$elemMatch` is inclusive on its own, but MongoDB treats `{ arr: { $elemMatch }, name: 0 }` as exclusive
++      if (field != null && field.$elemMatch != null) {
++        hasElemMatch = true;
++        continue;
++      }
++      // `_id: 0` alongside other fields doesn't decide the mode, for example `{ _id: 0, arr: { $elemMatch } }`
++      if (keys[keyIndex] === '_id' && keys.length > 1) {
++        idExclude = !field;
++        continue;
++      }
++      // Nested sub-projections like `{ profile: { bio: 0 } }` are exclusive or inclusive based on their
++      // nested values, unlike expressions like `{ $concat: [...] }`, which are always inclusive
++      if (utils.isPOJO(field) && !Object.keys(field).some(key => key.startsWith('$'))) {
++        const nestedExclude = isExclusive.isNestedExclusive(field);
++        if (nestedExclude == null) {
++          continue;
++        }
++        exclude = nestedExclude;
++        break;
++      }
+       exclude = !field;
+       break;
+     }
++    if (exclude === undefined && hasElemMatch) {
++      exclude = false;
++    }
++    if (exclude === undefined && idExclude !== undefined) {
++      exclude = idExclude;
++    }
+   }
+ 
+   // if selecting, apply default schematype select:true fields
