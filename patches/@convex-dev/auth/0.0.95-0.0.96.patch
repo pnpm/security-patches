@@ -1,0 +1,231 @@
+diff --git a/dist/server/implementation/index.d.ts b/dist/server/implementation/index.d.ts
+index c2fb265..fc3c9bd 100644
+--- a/dist/server/implementation/index.d.ts
++++ b/dist/server/implementation/index.d.ts
+@@ -137,6 +137,7 @@ export declare function convexAuth(config_: ConvexAuthConfig): {
+             refreshToken: string;
+         } | {
+             provider?: string | undefined;
++            accountId?: GenericId<"authAccounts"> | undefined;
+             verifier?: string | undefined;
+             type: "verifyCodeAndSignIn";
+             generateTokens: boolean;
+diff --git a/dist/server/implementation/mutations/index.d.ts b/dist/server/implementation/mutations/index.d.ts
+index 7aa2173..cfc7f7d 100644
+--- a/dist/server/implementation/mutations/index.d.ts
++++ b/dist/server/implementation/mutations/index.d.ts
+@@ -26,6 +26,7 @@ export declare const storeArgs: import("convex/values").VObject<{
+         refreshToken: string;
+     } | {
+         provider?: string | undefined;
++        accountId?: import("convex/values").GenericId<"authAccounts"> | undefined;
+         verifier?: string | undefined;
+         type: "verifyCodeAndSignIn";
+         generateTokens: boolean;
+@@ -94,6 +95,7 @@ export declare const storeArgs: import("convex/values").VObject<{
+         refreshToken: string;
+     } | {
+         provider?: string | undefined;
++        accountId?: import("convex/values").GenericId<"authAccounts"> | undefined;
+         verifier?: string | undefined;
+         type: "verifyCodeAndSignIn";
+         generateTokens: boolean;
+@@ -170,6 +172,7 @@ export declare const storeArgs: import("convex/values").VObject<{
+         type: import("convex/values").VLiteral<"refreshSession", "required">;
+     }, "required", "type" | "refreshToken">, import("convex/values").VObject<{
+         provider?: string | undefined;
++        accountId?: import("convex/values").GenericId<"authAccounts"> | undefined;
+         verifier?: string | undefined;
+         type: "verifyCodeAndSignIn";
+         generateTokens: boolean;
+@@ -179,10 +182,11 @@ export declare const storeArgs: import("convex/values").VObject<{
+         params: import("convex/values").VAny<any, "required", string>;
+         provider: import("convex/values").VString<string | undefined, "optional">;
+         verifier: import("convex/values").VString<string | undefined, "optional">;
++        accountId: import("convex/values").VId<import("convex/values").GenericId<"authAccounts"> | undefined, "optional">;
+         generateTokens: import("convex/values").VBoolean<boolean, "required">;
+         allowExtraProviders: import("convex/values").VBoolean<boolean, "required">;
+         type: import("convex/values").VLiteral<"verifyCodeAndSignIn", "required">;
+-    }, "required", "type" | "provider" | "verifier" | "generateTokens" | "params" | "allowExtraProviders" | `params.${string}`>, import("convex/values").VObject<{
++    }, "required", "type" | "provider" | "accountId" | "verifier" | "generateTokens" | "params" | "allowExtraProviders" | `params.${string}`>, import("convex/values").VObject<{
+         type: "verifier";
+     }, {
+         type: import("convex/values").VLiteral<"verifier", "required">;
+diff --git a/dist/server/implementation/mutations/verifyCodeAndSignIn.d.ts b/dist/server/implementation/mutations/verifyCodeAndSignIn.d.ts
+index dae2e59..fb2e0a5 100644
+--- a/dist/server/implementation/mutations/verifyCodeAndSignIn.d.ts
++++ b/dist/server/implementation/mutations/verifyCodeAndSignIn.d.ts
+@@ -1,8 +1,9 @@
+-import { Infer } from "convex/values";
++import { GenericId, Infer } from "convex/values";
+ import { ActionCtx, MutationCtx, SessionInfo } from "../types.js";
+ import * as Provider from "../provider.js";
+ export declare const verifyCodeAndSignInArgs: import("convex/values").VObject<{
+     provider?: string | undefined;
++    accountId?: GenericId<"authAccounts"> | undefined;
+     verifier?: string | undefined;
+     generateTokens: boolean;
+     params: any;
+@@ -11,9 +12,10 @@ export declare const verifyCodeAndSignInArgs: import("convex/values").VObject<{
+     params: import("convex/values").VAny<any, "required", string>;
+     provider: import("convex/values").VString<string | undefined, "optional">;
+     verifier: import("convex/values").VString<string | undefined, "optional">;
++    accountId: import("convex/values").VId<GenericId<"authAccounts"> | undefined, "optional">;
+     generateTokens: import("convex/values").VBoolean<boolean, "required">;
+     allowExtraProviders: import("convex/values").VBoolean<boolean, "required">;
+-}, "required", "provider" | "verifier" | "generateTokens" | "params" | "allowExtraProviders" | `params.${string}`>;
++}, "required", "provider" | "accountId" | "verifier" | "generateTokens" | "params" | "allowExtraProviders" | `params.${string}`>;
+ type ReturnType = null | SessionInfo;
+ export declare function verifyCodeAndSignInImpl(ctx: MutationCtx, args: Infer<typeof verifyCodeAndSignInArgs>, getProviderOrThrow: Provider.GetProviderOrThrowFunc, config: Provider.Config): Promise<ReturnType>;
+ export declare const callVerifyCodeAndSignIn: (ctx: ActionCtx, args: Infer<typeof verifyCodeAndSignInArgs>) => Promise<ReturnType>;
+diff --git a/dist/server/implementation/mutations/verifyCodeAndSignIn.js b/dist/server/implementation/mutations/verifyCodeAndSignIn.js
+index 7fe5cfa..39f4cd2 100644
+--- a/dist/server/implementation/mutations/verifyCodeAndSignIn.js
++++ b/dist/server/implementation/mutations/verifyCodeAndSignIn.js
+@@ -8,9 +8,11 @@ export const verifyCodeAndSignInArgs = v.object({
+     params: v.any(),
+     provider: v.optional(v.string()),
+     verifier: v.optional(v.string()),
++    accountId: v.optional(v.id("authAccounts")),
+     generateTokens: v.boolean(),
+     allowExtraProviders: v.boolean(),
+ });
++const MIN_HIGH_ENTROPY_CODE_LENGTH = 20;
+ export async function verifyCodeAndSignInImpl(ctx, args, getProviderOrThrow, config) {
+     logWithLevel(LOG_LEVELS.DEBUG, "verifyCodeAndSignInImpl args:", {
+         params: { email: args.params.email, phone: args.params.phone },
+@@ -62,6 +64,7 @@ async function verifyCodeOnly(ctx, args,
+  */
+ methodProviderId, getProviderOrThrow, allowExtraProviders, config, sessionId) {
+     const { params, verifier } = args;
++    const identifier = params.email ?? params.phone;
+     const codeHash = await sha256(params.code);
+     const verificationCode = await ctx.db
+         .query("authVerificationCodes")
+@@ -85,6 +88,14 @@ methodProviderId, getProviderOrThrow, allowExtraProviders, config, sessionId) {
+         await ctx.db.delete(verificationCode._id);
+         return null;
+     }
++    if (args.accountId === undefined &&
++        identifier === undefined &&
++        verificationCode.verifier === undefined &&
++        params.code.length < MIN_HIGH_ENTROPY_CODE_LENGTH) {
++        logWithLevel(LOG_LEVELS.ERROR, `Low-entropy verification code used for provider "${verificationCode.provider}". ` +
++            "Modify its `generateVerificationToken` to generate codes with more entropy.");
++        return null;
++    }
+     const { accountId, emailVerified, phoneVerified } = verificationCode;
+     const account = await ctx.db.get(accountId);
+     if (account === null) {
+@@ -92,6 +103,14 @@ methodProviderId, getProviderOrThrow, allowExtraProviders, config, sessionId) {
+         logWithLevel(LOG_LEVELS.WARN, "Account associated with this email has been deleted");
+         return null;
+     }
++    if (args.accountId !== undefined && args.accountId !== accountId) {
++        return null;
++    }
++    if (args.accountId === undefined &&
++        identifier !== undefined &&
++        account.providerAccountId !== identifier) {
++        return null;
++    }
+     if (methodProviderId !== null &&
+         verificationCode.provider !== methodProviderId) {
+         // Unusual: client redeemed a code against a different provider than issued it.
+diff --git a/dist/server/implementation/signIn.js b/dist/server/implementation/signIn.js
+index 9b76310..804444a 100644
+--- a/dist/server/implementation/signIn.js
++++ b/dist/server/implementation/signIn.js
+@@ -42,6 +42,7 @@ async function handleEmailAndPhoneProvider(ctx, provider, args, options) {
+         const result = await callVerifyCodeAndSignIn(ctx, {
+             params: args.params,
+             provider: provider.id,
++            accountId: args.accountId,
+             generateTokens: options.generateTokens,
+             allowExtraProviders: options.allowExtraProviders,
+         });
+diff --git a/src/server/implementation/mutations/verifyCodeAndSignIn.ts b/src/server/implementation/mutations/verifyCodeAndSignIn.ts
+index 9117b80..089d10b 100644
+--- a/src/server/implementation/mutations/verifyCodeAndSignIn.ts
++++ b/src/server/implementation/mutations/verifyCodeAndSignIn.ts
+@@ -19,12 +19,15 @@ export const verifyCodeAndSignInArgs = v.object({
+   params: v.any(),
+   provider: v.optional(v.string()),
+   verifier: v.optional(v.string()),
++  accountId: v.optional(v.id("authAccounts")),
+   generateTokens: v.boolean(),
+   allowExtraProviders: v.boolean(),
+ });
+ 
+ type ReturnType = null | SessionInfo;
+ 
++const MIN_HIGH_ENTROPY_CODE_LENGTH = 20;
++
+ export async function verifyCodeAndSignInImpl(
+   ctx: MutationCtx,
+   args: Infer<typeof verifyCodeAndSignInArgs>,
+@@ -102,6 +105,7 @@ async function verifyCodeOnly(
+     params: any;
+     verifier?: string;
+     identifier?: string;
++    accountId?: GenericId<"authAccounts">;
+   },
+   /**
+    * There are two providers at play:
+@@ -118,6 +122,7 @@ async function verifyCodeOnly(
+   sessionId: GenericId<"authSessions"> | null,
+ ) {
+   const { params, verifier } = args;
++  const identifier = params.email ?? params.phone;
+   const codeHash = await sha256(params.code);
+   const verificationCode = await ctx.db
+     .query("authVerificationCodes")
+@@ -141,6 +146,19 @@ async function verifyCodeOnly(
+     await ctx.db.delete(verificationCode._id);
+     return null;
+   }
++  if (
++    args.accountId === undefined &&
++    identifier === undefined &&
++    verificationCode.verifier === undefined &&
++    params.code.length < MIN_HIGH_ENTROPY_CODE_LENGTH
++  ) {
++    logWithLevel(
++      LOG_LEVELS.ERROR,
++      `Low-entropy verification code used for provider "${verificationCode.provider}". ` +
++        "Modify its `generateVerificationToken` to generate codes with more entropy.",
++    );
++    return null;
++  }
+   const { accountId, emailVerified, phoneVerified } = verificationCode;
+   const account = await ctx.db.get(accountId);
+   if (account === null) {
+@@ -151,6 +169,16 @@ async function verifyCodeOnly(
+     );
+     return null;
+   }
++  if (args.accountId !== undefined && args.accountId !== accountId) {
++    return null;
++  }
++  if (
++    args.accountId === undefined &&
++    identifier !== undefined &&
++    account.providerAccountId !== identifier
++  ) {
++    return null;
++  }
+   if (
+     methodProviderId !== null &&
+     verificationCode.provider !== methodProviderId
+diff --git a/src/server/implementation/signIn.ts b/src/server/implementation/signIn.ts
+index ea0b45c..a7ec58e 100644
+--- a/src/server/implementation/signIn.ts
++++ b/src/server/implementation/signIn.ts
+@@ -109,6 +109,7 @@ async function handleEmailAndPhoneProvider(
+     const result = await callVerifyCodeAndSignIn(ctx, {
+       params: args.params,
+       provider: provider.id,
++      accountId: args.accountId,
+       generateTokens: options.generateTokens,
+       allowExtraProviders: options.allowExtraProviders,
+     });
