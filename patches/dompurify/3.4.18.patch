@@ -1,0 +1,498 @@
+diff --git a/dist/purify.cjs.js b/dist/purify.cjs.js
+index 3a8f1bb..c7ab0ae 100644
+--- a/dist/purify.cjs.js
++++ b/dist/purify.cjs.js
+@@ -964,7 +964,9 @@ const xml = freeze([
+ const MUSTACHE_EXPR = seal(/{{[\w\W]*|^[\w\W]*}}/g);
+ const ERB_EXPR = seal(/<%[\w\W]*|^[\w\W]*%>/g);
+ const TMPLIT_EXPR = seal(/\${[\w\W]*/g);
+-const TMPL_MARKER_SERIALIZED = seal(/{{|}}|\${|<%|%>|&lt;%|%&gt;/);
++const TMPL_MARKER = seal(/{{|}}|\${|<%|%>/);
++const NON_WHITESPACE = seal(/[^\t\n\f\r ]/);
++const NUL = seal(/\u0000/g);
+ const DATA_ATTR = seal(/^data-[\-\w.\u00B7-\uFFFF]+$/);
+ const ARIA_ATTR = seal(/^aria-[\-\w]+$/);
+ const IS_ALLOWED_URI = seal(/^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i);
+@@ -1858,6 +1860,47 @@ function createDOMPurify() {
+ 			if (_isDocumentFragment(tmpl.content)) _scrubTemplateExpressions2(tmpl.content);
+ 		});
+ 	};
++	const TABLE_STRUCTURE = "table,tbody,thead,tfoot,tr,colgroup";
++	const TABLE_CONTENT = addToSet({}, [
++		"caption",
++		"colgroup",
++		"col",
++		"thead",
++		"tbody",
++		"tfoot",
++		"tr",
++		"td",
++		"th",
++		"style",
++		"script",
++		"template"
++	]);
++	/**
++	* Moves content the HTML parser would foster-parent to where it would put
++	* it: in front of the table. Only a tree the parser did not build, or one
++	* changed after the parse, holds such content. Without this, a reparse
++	* reorders the text and can join fragments that were not neighbours.
++	*
++	* @param root The root whose tables should be checked.
++	*/
++	const _fosterTableContent = function _fosterTableContent(root) {
++		var _root$querySelectorAl;
++		if (PARSER_MEDIA_TYPE === "application/xhtml+xml") return;
++		const structures = (_root$querySelectorAl = root.querySelectorAll) === null || _root$querySelectorAl === void 0 ? void 0 : _root$querySelectorAl.call(root, TABLE_STRUCTURE);
++		if (!structures || structures.length === 0) return;
++		arrayForEach(structures, (structure) => {
++			arrayForEach(arraySlice(getChildNodes(structure)), (child) => {
++				const nodeType = _readNodeType(child);
++				if (!(nodeType === NODE_TYPE.text ? regExpTest(NON_WHITESPACE, child.data) : nodeType === NODE_TYPE.element && !TABLE_CONTENT[stringToLowerCase(_readNodeName(child))])) return;
++				let table = structure;
++				while (table && stringToLowerCase(_readNodeName(table)) !== "table") table = table === root ? null : getParentNode(table);
++				const tableParent = table && table !== root ? getParentNode(table) : null;
++				if (tableParent) try {
++					tableParent.insertBefore(child, table);
++				} catch (_) {}
++			});
++		});
++	};
+ 	/**
+ 	* Normalizes `node` and strips template expressions from its own character
+ 	* data. Template contents and shadow roots are not entered, their own
+@@ -1866,11 +1909,29 @@ function createDOMPurify() {
+ 	* @param node The root whose own character data should be scrubbed.
+ 	*/
+ 	const _scrubOwnCharacterData = function _scrubOwnCharacterData(node) {
++		_fosterTableContent(node);
+ 		node.normalize();
+ 		const walker = _createNodeIterator(node, true);
++		let previousText = null;
+ 		let currentNode = walker.nextNode();
+ 		while (currentNode) {
+-			currentNode.data = _stripTemplateExpressions(currentNode.data);
++			let data = currentNode.data;
++			if (regExpTest(NUL, data)) {
++				data = stringReplace(data, NUL, "");
++				currentNode.data = data;
++			}
++			if (regExpTest(TMPL_MARKER, data)) {
++				data = _stripTemplateExpressions(data);
++				currentNode.data = data;
++			}
++			if (data && _readNodeType(currentNode) === NODE_TYPE.text) {
++				if (previousText) {
++					const tail = previousText.data;
++					const boundary = tail[tail.length - 1] + data[0];
++					if (regExpTest(TMPL_MARKER, boundary)) previousText.data = _stripTemplateExpressions(tail + data[0]);
++				}
++				previousText = currentNode;
++			}
+ 			currentNode = walker.nextNode();
+ 		}
+ 	};
+@@ -2396,12 +2457,8 @@ function createDOMPurify() {
+ 			if (ALLOWED_ATTR.shadowroot || ALLOWED_ATTR.shadowrootmode) returnNode = importNode.call(originalDocument, returnNode, true);
+ 			return returnNode;
+ 		}
+-		const serialize = () => WHOLE_DOCUMENT ? body.outerHTML : body.innerHTML;
+-		let serializedHTML = serialize();
+-		if (SAFE_FOR_TEMPLATES && regExpTest(TMPL_MARKER_SERIALIZED, serializedHTML)) {
+-			_scrubOwnCharacterData(body);
+-			serializedHTML = serialize();
+-		}
++		if (SAFE_FOR_TEMPLATES) _scrubOwnCharacterData(body);
++		let serializedHTML = WHOLE_DOCUMENT ? body.outerHTML : body.innerHTML;
+ 		if (WHOLE_DOCUMENT && ALLOWED_TAGS["!doctype"] && body.ownerDocument && body.ownerDocument.doctype && body.ownerDocument.doctype.name && regExpTest(DOCTYPE_NAME, body.ownerDocument.doctype.name)) serializedHTML = "<!DOCTYPE " + body.ownerDocument.doctype.name + ">\n" + serializedHTML;
+ 		return _signOutput(serializedHTML);
+ 	};
+diff --git a/dist/purify.es.mjs b/dist/purify.es.mjs
+index a00f565..bc78fe7 100644
+--- a/dist/purify.es.mjs
++++ b/dist/purify.es.mjs
+@@ -963,7 +963,9 @@ const xml = freeze([
+ const MUSTACHE_EXPR = seal(/{{[\w\W]*|^[\w\W]*}}/g);
+ const ERB_EXPR = seal(/<%[\w\W]*|^[\w\W]*%>/g);
+ const TMPLIT_EXPR = seal(/\${[\w\W]*/g);
+-const TMPL_MARKER_SERIALIZED = seal(/{{|}}|\${|<%|%>|&lt;%|%&gt;/);
++const TMPL_MARKER = seal(/{{|}}|\${|<%|%>/);
++const NON_WHITESPACE = seal(/[^\t\n\f\r ]/);
++const NUL = seal(/\u0000/g);
+ const DATA_ATTR = seal(/^data-[\-\w.\u00B7-\uFFFF]+$/);
+ const ARIA_ATTR = seal(/^aria-[\-\w]+$/);
+ const IS_ALLOWED_URI = seal(/^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i);
+@@ -1857,6 +1859,47 @@ function createDOMPurify() {
+ 			if (_isDocumentFragment(tmpl.content)) _scrubTemplateExpressions2(tmpl.content);
+ 		});
+ 	};
++	const TABLE_STRUCTURE = "table,tbody,thead,tfoot,tr,colgroup";
++	const TABLE_CONTENT = addToSet({}, [
++		"caption",
++		"colgroup",
++		"col",
++		"thead",
++		"tbody",
++		"tfoot",
++		"tr",
++		"td",
++		"th",
++		"style",
++		"script",
++		"template"
++	]);
++	/**
++	* Moves content the HTML parser would foster-parent to where it would put
++	* it: in front of the table. Only a tree the parser did not build, or one
++	* changed after the parse, holds such content. Without this, a reparse
++	* reorders the text and can join fragments that were not neighbours.
++	*
++	* @param root The root whose tables should be checked.
++	*/
++	const _fosterTableContent = function _fosterTableContent(root) {
++		var _root$querySelectorAl;
++		if (PARSER_MEDIA_TYPE === "application/xhtml+xml") return;
++		const structures = (_root$querySelectorAl = root.querySelectorAll) === null || _root$querySelectorAl === void 0 ? void 0 : _root$querySelectorAl.call(root, TABLE_STRUCTURE);
++		if (!structures || structures.length === 0) return;
++		arrayForEach(structures, (structure) => {
++			arrayForEach(arraySlice(getChildNodes(structure)), (child) => {
++				const nodeType = _readNodeType(child);
++				if (!(nodeType === NODE_TYPE.text ? regExpTest(NON_WHITESPACE, child.data) : nodeType === NODE_TYPE.element && !TABLE_CONTENT[stringToLowerCase(_readNodeName(child))])) return;
++				let table = structure;
++				while (table && stringToLowerCase(_readNodeName(table)) !== "table") table = table === root ? null : getParentNode(table);
++				const tableParent = table && table !== root ? getParentNode(table) : null;
++				if (tableParent) try {
++					tableParent.insertBefore(child, table);
++				} catch (_) {}
++			});
++		});
++	};
+ 	/**
+ 	* Normalizes `node` and strips template expressions from its own character
+ 	* data. Template contents and shadow roots are not entered, their own
+@@ -1865,11 +1908,29 @@ function createDOMPurify() {
+ 	* @param node The root whose own character data should be scrubbed.
+ 	*/
+ 	const _scrubOwnCharacterData = function _scrubOwnCharacterData(node) {
++		_fosterTableContent(node);
+ 		node.normalize();
+ 		const walker = _createNodeIterator(node, true);
++		let previousText = null;
+ 		let currentNode = walker.nextNode();
+ 		while (currentNode) {
+-			currentNode.data = _stripTemplateExpressions(currentNode.data);
++			let data = currentNode.data;
++			if (regExpTest(NUL, data)) {
++				data = stringReplace(data, NUL, "");
++				currentNode.data = data;
++			}
++			if (regExpTest(TMPL_MARKER, data)) {
++				data = _stripTemplateExpressions(data);
++				currentNode.data = data;
++			}
++			if (data && _readNodeType(currentNode) === NODE_TYPE.text) {
++				if (previousText) {
++					const tail = previousText.data;
++					const boundary = tail[tail.length - 1] + data[0];
++					if (regExpTest(TMPL_MARKER, boundary)) previousText.data = _stripTemplateExpressions(tail + data[0]);
++				}
++				previousText = currentNode;
++			}
+ 			currentNode = walker.nextNode();
+ 		}
+ 	};
+@@ -2395,12 +2456,8 @@ function createDOMPurify() {
+ 			if (ALLOWED_ATTR.shadowroot || ALLOWED_ATTR.shadowrootmode) returnNode = importNode.call(originalDocument, returnNode, true);
+ 			return returnNode;
+ 		}
+-		const serialize = () => WHOLE_DOCUMENT ? body.outerHTML : body.innerHTML;
+-		let serializedHTML = serialize();
+-		if (SAFE_FOR_TEMPLATES && regExpTest(TMPL_MARKER_SERIALIZED, serializedHTML)) {
+-			_scrubOwnCharacterData(body);
+-			serializedHTML = serialize();
+-		}
++		if (SAFE_FOR_TEMPLATES) _scrubOwnCharacterData(body);
++		let serializedHTML = WHOLE_DOCUMENT ? body.outerHTML : body.innerHTML;
+ 		if (WHOLE_DOCUMENT && ALLOWED_TAGS["!doctype"] && body.ownerDocument && body.ownerDocument.doctype && body.ownerDocument.doctype.name && regExpTest(DOCTYPE_NAME, body.ownerDocument.doctype.name)) serializedHTML = "<!DOCTYPE " + body.ownerDocument.doctype.name + ">\n" + serializedHTML;
+ 		return _signOutput(serializedHTML);
+ 	};
+diff --git a/dist/purify.js b/dist/purify.js
+index 357586c..67e4dad 100644
+--- a/dist/purify.js
++++ b/dist/purify.js
+@@ -967,7 +967,9 @@
+ 	const MUSTACHE_EXPR = seal(/{{[\w\W]*|^[\w\W]*}}/g);
+ 	const ERB_EXPR = seal(/<%[\w\W]*|^[\w\W]*%>/g);
+ 	const TMPLIT_EXPR = seal(/\${[\w\W]*/g);
+-	const TMPL_MARKER_SERIALIZED = seal(/{{|}}|\${|<%|%>|&lt;%|%&gt;/);
++	const TMPL_MARKER = seal(/{{|}}|\${|<%|%>/);
++	const NON_WHITESPACE = seal(/[^\t\n\f\r ]/);
++	const NUL = seal(/\u0000/g);
+ 	const DATA_ATTR = seal(/^data-[\-\w.\u00B7-\uFFFF]+$/);
+ 	const ARIA_ATTR = seal(/^aria-[\-\w]+$/);
+ 	const IS_ALLOWED_URI = seal(/^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i);
+@@ -1861,6 +1863,47 @@
+ 				if (_isDocumentFragment(tmpl.content)) _scrubTemplateExpressions2(tmpl.content);
+ 			});
+ 		};
++		const TABLE_STRUCTURE = "table,tbody,thead,tfoot,tr,colgroup";
++		const TABLE_CONTENT = addToSet({}, [
++			"caption",
++			"colgroup",
++			"col",
++			"thead",
++			"tbody",
++			"tfoot",
++			"tr",
++			"td",
++			"th",
++			"style",
++			"script",
++			"template"
++		]);
++		/**
++		* Moves content the HTML parser would foster-parent to where it would put
++		* it: in front of the table. Only a tree the parser did not build, or one
++		* changed after the parse, holds such content. Without this, a reparse
++		* reorders the text and can join fragments that were not neighbours.
++		*
++		* @param root The root whose tables should be checked.
++		*/
++		const _fosterTableContent = function _fosterTableContent(root) {
++			var _root$querySelectorAl;
++			if (PARSER_MEDIA_TYPE === "application/xhtml+xml") return;
++			const structures = (_root$querySelectorAl = root.querySelectorAll) === null || _root$querySelectorAl === void 0 ? void 0 : _root$querySelectorAl.call(root, TABLE_STRUCTURE);
++			if (!structures || structures.length === 0) return;
++			arrayForEach(structures, (structure) => {
++				arrayForEach(arraySlice(getChildNodes(structure)), (child) => {
++					const nodeType = _readNodeType(child);
++					if (!(nodeType === NODE_TYPE.text ? regExpTest(NON_WHITESPACE, child.data) : nodeType === NODE_TYPE.element && !TABLE_CONTENT[stringToLowerCase(_readNodeName(child))])) return;
++					let table = structure;
++					while (table && stringToLowerCase(_readNodeName(table)) !== "table") table = table === root ? null : getParentNode(table);
++					const tableParent = table && table !== root ? getParentNode(table) : null;
++					if (tableParent) try {
++						tableParent.insertBefore(child, table);
++					} catch (_) {}
++				});
++			});
++		};
+ 		/**
+ 		* Normalizes `node` and strips template expressions from its own character
+ 		* data. Template contents and shadow roots are not entered, their own
+@@ -1869,11 +1912,29 @@
+ 		* @param node The root whose own character data should be scrubbed.
+ 		*/
+ 		const _scrubOwnCharacterData = function _scrubOwnCharacterData(node) {
++			_fosterTableContent(node);
+ 			node.normalize();
+ 			const walker = _createNodeIterator(node, true);
++			let previousText = null;
+ 			let currentNode = walker.nextNode();
+ 			while (currentNode) {
+-				currentNode.data = _stripTemplateExpressions(currentNode.data);
++				let data = currentNode.data;
++				if (regExpTest(NUL, data)) {
++					data = stringReplace(data, NUL, "");
++					currentNode.data = data;
++				}
++				if (regExpTest(TMPL_MARKER, data)) {
++					data = _stripTemplateExpressions(data);
++					currentNode.data = data;
++				}
++				if (data && _readNodeType(currentNode) === NODE_TYPE.text) {
++					if (previousText) {
++						const tail = previousText.data;
++						const boundary = tail[tail.length - 1] + data[0];
++						if (regExpTest(TMPL_MARKER, boundary)) previousText.data = _stripTemplateExpressions(tail + data[0]);
++					}
++					previousText = currentNode;
++				}
+ 				currentNode = walker.nextNode();
+ 			}
+ 		};
+@@ -2399,12 +2460,8 @@
+ 				if (ALLOWED_ATTR.shadowroot || ALLOWED_ATTR.shadowrootmode) returnNode = importNode.call(originalDocument, returnNode, true);
+ 				return returnNode;
+ 			}
+-			const serialize = () => WHOLE_DOCUMENT ? body.outerHTML : body.innerHTML;
+-			let serializedHTML = serialize();
+-			if (SAFE_FOR_TEMPLATES && regExpTest(TMPL_MARKER_SERIALIZED, serializedHTML)) {
+-				_scrubOwnCharacterData(body);
+-				serializedHTML = serialize();
+-			}
++			if (SAFE_FOR_TEMPLATES) _scrubOwnCharacterData(body);
++			let serializedHTML = WHOLE_DOCUMENT ? body.outerHTML : body.innerHTML;
+ 			if (WHOLE_DOCUMENT && ALLOWED_TAGS["!doctype"] && body.ownerDocument && body.ownerDocument.doctype && body.ownerDocument.doctype.name && regExpTest(DOCTYPE_NAME, body.ownerDocument.doctype.name)) serializedHTML = "<!DOCTYPE " + body.ownerDocument.doctype.name + ">\n" + serializedHTML;
+ 			return _signOutput(serializedHTML);
+ 		};
+diff --git a/src/purify.ts b/src/purify.ts
+index c126237..eb2662f 100644
+--- a/src/purify.ts
++++ b/src/purify.ts
+@@ -1716,6 +1716,72 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
+     }
+   };
+ 
++  /* Elements that hold table structure, and what the parser lets them hold */
++  const TABLE_STRUCTURE = 'table,tbody,thead,tfoot,tr,colgroup';
++  const TABLE_CONTENT = addToSet({}, [
++    'caption',
++    'colgroup',
++    'col',
++    'thead',
++    'tbody',
++    'tfoot',
++    'tr',
++    'td',
++    'th',
++    'style',
++    'script',
++    'template',
++  ]);
++
++  /**
++   * Moves content the HTML parser would foster-parent to where it would put
++   * it: in front of the table. Only a tree the parser did not build, or one
++   * changed after the parse, holds such content. Without this, a reparse
++   * reorders the text and can join fragments that were not neighbours.
++   *
++   * @param root The root whose tables should be checked.
++   */
++  const _fosterTableContent = function (root: Element): void {
++    if (PARSER_MEDIA_TYPE === 'application/xhtml+xml') {
++      return;
++    }
++
++    const structures = root.querySelectorAll?.(TABLE_STRUCTURE);
++    if (!structures || structures.length === 0) {
++      return;
++    }
++
++    arrayForEach(structures, (structure: Element) => {
++      arrayForEach(arraySlice(getChildNodes(structure)), (child: Node) => {
++        const nodeType = _readNodeType(child);
++        const misplaced =
++          nodeType === NODE_TYPE.text
++            ? regExpTest(EXPRESSIONS.NON_WHITESPACE, (child as Text).data)
++            : nodeType === NODE_TYPE.element &&
++              !TABLE_CONTENT[stringToLowerCase(_readNodeName(child))];
++        if (!misplaced) {
++          return;
++        }
++
++        let table: Node | null = structure;
++        while (table && stringToLowerCase(_readNodeName(table)) !== 'table') {
++          table = table === root ? null : getParentNode(table);
++        }
++
++        const tableParent =
++          table && table !== root ? getParentNode(table) : null;
++        if (tableParent) {
++          try {
++            // eslint-disable-next-line unicorn/prefer-modern-dom-apis
++            tableParent.insertBefore(child, table);
++          } catch (_) {
++            /* Clobbered parent: leave the node where it is */
++          }
++        }
++      });
++    });
++  };
++
+   /**
+    * Normalizes `node` and strips template expressions from its own character
+    * data. Template contents and shadow roots are not entered, their own
+@@ -1724,12 +1790,41 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
+    * @param node The root whose own character data should be scrubbed.
+    */
+   const _scrubOwnCharacterData = function (node: Element): void {
++    _fosterTableContent(node);
+     node.normalize();
+     const walker = _createNodeIterator(node, true);
++    let previousText: CharacterData | null = null;
+ 
+     let currentNode = walker.nextNode() as CharacterData | null;
+     while (currentNode) {
+-      currentNode.data = _stripTemplateExpressions(currentNode.data);
++      let { data } = currentNode;
++      /* The parser drops NUL from text, which can join a marker */
++      if (regExpTest(EXPRESSIONS.NUL, data)) {
++        data = stringReplace(data, EXPRESSIONS.NUL, '');
++        currentNode.data = data;
++      }
++
++      if (regExpTest(EXPRESSIONS.TMPL_MARKER, data)) {
++        data = _stripTemplateExpressions(data);
++        currentNode.data = data;
++      }
++
++      /* A reparse can drop the tags between two text nodes, e.g. those of a
++         nested form. If their boundary completes a marker, scrub the previous
++         text as if the next character belonged to it. */
++      if (data && _readNodeType(currentNode) === NODE_TYPE.text) {
++        if (previousText) {
++          const tail = previousText.data;
++          // eslint-disable-next-line unicorn/prefer-at
++          const boundary = tail[tail.length - 1] + data[0];
++          if (regExpTest(EXPRESSIONS.TMPL_MARKER, boundary)) {
++            previousText.data = _stripTemplateExpressions(tail + data[0]);
++          }
++        }
++
++        previousText = currentNode;
++      }
++
+       currentNode = walker.nextNode() as CharacterData | null;
+     }
+   };
+@@ -2860,21 +2955,14 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
+       return returnNode;
+     }
+ 
+-    const serialize = (): string =>
+-      WHOLE_DOCUMENT ? body.outerHTML : body.innerHTML;
+-    let serializedHTML = serialize();
+-
+     /* Scrub our tree, not the markup: a regex over markup cuts through
+-       tags. Only needed if the output holds a marker pair. Template
+-       content was already scrubbed by _sanitizeShadowDOM. */
+-    if (
+-      SAFE_FOR_TEMPLATES &&
+-      regExpTest(EXPRESSIONS.TMPL_MARKER_SERIALIZED, serializedHTML)
+-    ) {
++       tags. Template content was already scrubbed by _sanitizeShadowDOM. */
++    if (SAFE_FOR_TEMPLATES) {
+       _scrubOwnCharacterData(body);
+-      serializedHTML = serialize();
+     }
+ 
++    let serializedHTML = WHOLE_DOCUMENT ? body.outerHTML : body.innerHTML;
++
+     /* Serialize doctype if allowed */
+     if (
+       WHOLE_DOCUMENT &&
+diff --git a/src/regexp.ts b/src/regexp.ts
+index ad98c04..55d40ee 100644
+--- a/src/regexp.ts
++++ b/src/regexp.ts
+@@ -3,8 +3,10 @@ import { seal } from './utils.js';
+ export const MUSTACHE_EXPR = seal(/{{[\w\W]*|^[\w\W]*}}/g);
+ export const ERB_EXPR = seal(/<%[\w\W]*|^[\w\W]*%>/g);
+ export const TMPLIT_EXPR = seal(/\${[\w\W]*/g);
+-// A template marker pair as it appears in serialized output
+-export const TMPL_MARKER_SERIALIZED = seal(/{{|}}|\${|<%|%>|&lt;%|%&gt;/);
++// Any marker the three expressions above react to
++export const TMPL_MARKER = seal(/{{|}}|\${|<%|%>/);
++export const NON_WHITESPACE = seal(/[^\t\n\f\r ]/);
++export const NUL = seal(/\u0000/g); // eslint-disable-line no-control-regex
+ export const DATA_ATTR = seal(/^data-[\-\w.\u00B7-\uFFFF]+$/); // eslint-disable-line no-useless-escape
+ export const ARIA_ATTR = seal(/^aria-[\-\w]+$/); // eslint-disable-line no-useless-escape
+ export const IS_ALLOWED_URI = seal(
+diff --git a/dist/purify.cov.cjs.js b/dist/purify.cov.cjs.js
+deleted file mode 100644
+diff --git a/dist/purify.cov.cjs.js.map b/dist/purify.cov.cjs.js.map
+deleted file mode 100644
+diff --git a/dist/purify.min.js b/dist/purify.min.js
+deleted file mode 100644
+diff --git a/dist/purify.min.js.map b/dist/purify.min.js.map
+deleted file mode 100644
