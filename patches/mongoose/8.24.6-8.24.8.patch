@@ -1,0 +1,307 @@
+diff --git a/lib/cursor/queryCursor.js b/lib/cursor/queryCursor.js
+index 5b07175..33ea6c3 100644
+--- a/lib/cursor/queryCursor.js
++++ b/lib/cursor/queryCursor.js
+@@ -72,7 +72,17 @@ function QueryCursor(query) {
+       this.listeners('error').length > 0 && this.emit('error', err);
+       return;
+     }
+-    Object.assign(this.options, query._optionsForExec());
++    // `_optionsForExec()` can throw, for example if casting the projection fails
++    try {
++      Object.assign(this.options, query._optionsForExec());
++    } catch (err) {
++      this._markError(err);
++      // Setup stops here without a driver cursor, so let `_destroy()` finish
++      this._setupFailed = true;
++      this.emit('_setupFailed');
++      this.listeners('error').length > 0 && this.emit('error', err);
++      return;
++    }
+     this._transforms = this._transforms.concat(query._transforms.slice());
+     if (this.options.transform) {
+       this._transforms.push(this.options.transform);
+@@ -154,6 +164,9 @@ QueryCursor.prototype.getDriverCursor = async function getDriverCursor() {
+   if (this.cursor) {
+     return this.cursor;
+   }
++  if (this._error) {
++    throw this._error;
++  }
+ 
+   await once(this, 'cursor');
+   return this.cursor;
+@@ -252,9 +265,18 @@ QueryCursor.prototype.close = async function close() {
+ 
+ QueryCursor.prototype._destroy = function _destroy(_err, callback) {
+   let waitForCursor = null;
+-  if (!this.cursor) {
++  if (!this.cursor && this._setupFailed) {
++    // Setup failed, so there is no driver cursor to wait for or close
++    waitForCursor = Promise.resolve();
++  } else if (!this.cursor) {
+     waitForCursor = new Promise((resolve) => {
+-      this.once('cursor', resolve);
++      const done = () => {
++        this.removeListener('cursor', done);
++        this.removeListener('_setupFailed', done);
++        resolve();
++      };
++      this.once('cursor', done);
++      this.once('_setupFailed', done);
+     });
+   } else {
+     waitForCursor = Promise.resolve();
+@@ -262,7 +284,7 @@ QueryCursor.prototype._destroy = function _destroy(_err, callback) {
+ 
+   waitForCursor
+     .then(() => {
+-      this.cursor.close();
++      this.cursor?.close();
+     })
+     .then(() => {
+       this._closed = true;
+diff --git a/lib/helpers/query/sanitizeProjection.js b/lib/helpers/query/sanitizeProjection.js
+index 0c03487..5e9bf13 100644
+--- a/lib/helpers/query/sanitizeProjection.js
++++ b/lib/helpers/query/sanitizeProjection.js
+@@ -7,7 +7,24 @@ module.exports = function sanitizeProjection(projection) {
+ 
+   const keys = Object.keys(projection);
+   for (let i = 0; i < keys.length; ++i) {
+-    if (typeof projection[keys[i]] === 'string') {
++    const value = projection[keys[i]];
++    if (typeof value === 'string') {
++      projection[keys[i]] = 1;
++      continue;
++    }
++    if (value == null || typeof value !== 'object') {
++      continue;
++    }
++    // Only allow `$meta: 'textScore'`, `$elemMatch`, and numeric `$slice`. Nested sub-projections, arrays, and
++    // expressions like `{ name: { $concat: ['$password'] } }` become `1`. Note that
++    // `{ $slice: ['$otherArray', 1] }` is an expression that can read another field, and
++    // `$meta: 'indexKey'` and `$meta: 'sortKey'` can return values of `select: false` paths.
++    const slice = value.$slice;
++    const isAllowedProjectionOperator = value.$meta === 'textScore' ||
++      value.$elemMatch != null ||
++      typeof slice === 'number' ||
++      (Array.isArray(slice) && slice.every(v => typeof v === 'number'));
++    if (!isAllowedProjectionOperator) {
+       projection[keys[i]] = 1;
+     }
+   }
+diff --git a/lib/query.js b/lib/query.js
+index 69e132b..8a19d88 100644
+--- a/lib/query.js
++++ b/lib/query.js
+@@ -1148,6 +1148,11 @@ Query.prototype.select = function select() {
+   }
+   arg = parseProjection(arg, true); // we want to keep the minus and pluses, so add boolean arg.
+   if (utils.isObject(arg)) {
++    // `fields['__proto__'] = value` would re-point the projection's prototype
++    if (Object.hasOwn(arg, '__proto__')) {
++      arg = { ...arg };
++      delete arg['__proto__'];
++    }
+     if (this.selectedInclusively()) {
+       Object.entries(arg).forEach(([key, value]) => {
+         if (value) {
+@@ -5108,11 +5113,7 @@ Query.prototype._castFields = function _castFields(fields) {
+ 
+   if (selected) {
+     // they passed $elemMatch, cast em
+-    try {
+-      out = this.cast(this.model, selected);
+-    } catch (err) {
+-      return err;
+-    }
++    out = this.cast(this.model, selected);
+ 
+     // apply the casted field args
+     for (let i = 0; i < elemMatchKeys.length; ++i) {
+@@ -5135,19 +5136,30 @@ Query.prototype._applyPaths = function applyPaths() {
+   }
+   this._fields = this._fields || {};
+ 
+-  let sanitizeProjection = undefined;
++  let shouldSanitizeProjection = undefined;
+   if (this.model != null && utils.hasUserDefinedProperty(this.model.db.options, 'sanitizeProjection')) {
+-    sanitizeProjection = this.model.db.options.sanitizeProjection;
++    shouldSanitizeProjection = this.model.db.options.sanitizeProjection;
+   } else if (this.model != null && utils.hasUserDefinedProperty(this.model.base.options, 'sanitizeProjection')) {
+-    sanitizeProjection = this.model.base.options.sanitizeProjection;
++    shouldSanitizeProjection = this.model.base.options.sanitizeProjection;
+   } else {
+-    sanitizeProjection = this._mongooseOptions.sanitizeProjection;
++    shouldSanitizeProjection = this._mongooseOptions.sanitizeProjection;
++  }
++
++  // Even with `schemaLevelProjections` disabled, `sanitizeProjection` should strip expressions
++  if (shouldSanitizeProjection) {
++    sanitizeProjection(this._fields);
+   }
+ 
+   const schemaLevelProjections = this._mongooseOptions.schemaLevelProjections ?? true;
+ 
+   if (schemaLevelProjections) {
+-    helpers.applyPaths(this._fields, this.model.schema, sanitizeProjection);
++    // If the filter has a discriminator key, apply that discriminator's schema-level projections
++    let schema = this.model.schema;
++    const discriminatorKey = schema.options.discriminatorKey;
++    if (this._conditions != null && Object.hasOwn(this._conditions, discriminatorKey)) {
++      schema = getDiscriminatorByValue(this.model.discriminators, this._conditions[discriminatorKey])?.schema ?? schema;
++    }
++    helpers.applyPaths(this._fields, schema, shouldSanitizeProjection);
+   }
+ 
+   let _selectPopulatedPaths = true;
+diff --git a/lib/queryHelpers.js b/lib/queryHelpers.js
+index a96cf24..3ddc77a 100644
+--- a/lib/queryHelpers.js
++++ b/lib/queryHelpers.js
+@@ -12,6 +12,8 @@ const get = require('./helpers/get');
+ const getDiscriminatorByValue =
+   require('./helpers/discriminator/getDiscriminatorByValue');
+ const isDefiningProjection = require('./helpers/projection/isDefiningProjection');
++const isExclusive = require('./helpers/projection/isExclusive');
++const isPOJO = require('./helpers/isPOJO');
+ const clone = require('./helpers/clone');
+ const isPathSelectedInclusive = require('./helpers/projection/isPathSelectedInclusive');
+ 
+@@ -138,6 +140,16 @@ exports.applyPaths = function applyPaths(fields, schema, sanitizeProjection) {
+   const minusPathsToSkip = new Set();
+ 
+   if (fields) {
++    // `+path` can't override schema-level `select: false` with `sanitizeProjection`. Also remove
++    // `-+path`, because collapsing minus paths below would turn it into `+path`.
++    if (sanitizeProjection) {
++      for (const key of Object.keys(fields)) {
++        if (key[0] === '+' || key.startsWith('-+')) {
++          delete fields[key];
++        }
++      }
++    }
++
+     keys = Object.keys(fields);
+ 
+     // Collapse minus paths
+@@ -157,6 +169,7 @@ exports.applyPaths = function applyPaths(fields, schema, sanitizeProjection) {
+     }
+ 
+     keys = Object.keys(fields);
++    let hasElemMatch = false;
+     for (let keyIndex = 0; keyIndex < keys.length; ++keyIndex) {
+       if (keys[keyIndex][0] === '+') {
+         continue;
+@@ -166,15 +179,32 @@ exports.applyPaths = function applyPaths(fields, schema, sanitizeProjection) {
+       if (!isDefiningProjection(field)) {
+         continue;
+       }
++      // `$elemMatch` is inclusive on its own, but MongoDB treats `{ arr: { $elemMatch }, name: 0 }` as exclusive
++      if (field?.$elemMatch != null) {
++        hasElemMatch = true;
++        continue;
++      }
+       if (keys[keyIndex] === '_id' && keys.length > 1) {
+         continue;
+       }
+       if (keys[keyIndex] === schema.options.discriminatorKey && keys.length > 1 && field != null && !field) {
+         continue;
+       }
++      // Nested sub-projections like `{ profile: { bio: 0 } }` are exclusive or inclusive based on their
++      // nested values, unlike expressions like `{ $concat: [...] }`, which are always inclusive
++      if (isPOJO(field) && !Object.keys(field).some(key => key.startsWith('$'))) {
++        exclude = isExclusive(field) ?? undefined;
++        if (exclude === undefined) {
++          continue;
++        }
++        break;
++      }
+       exclude = !field;
+       break;
+     }
++    if (exclude === undefined && hasElemMatch) {
++      exclude = false;
++    }
+ 
+     // Potentially add back minus paths based on schema-level path config
+     // and whether the projection is inclusive
+@@ -202,6 +232,13 @@ exports.applyPaths = function applyPaths(fields, schema, sanitizeProjection) {
+   const stack = [];
+ 
+   analyzeSchema(schema);
++  // If `sanitizeProjection` removed every inclusion, the projection is now exclusive
++  if (sanitizeProjection && exclude === false) {
++    const keys = Object.keys(fields);
++    if (!keys.some(key => (key !== '_id' || keys.length === 1) && isDefiningProjection(fields[key]) && fields[key])) {
++      exclude = true;
++    }
++  }
+   switch (exclude) {
+     case true:
+       for (const fieldName of excluded) {
+@@ -272,7 +309,10 @@ exports.applyPaths = function applyPaths(fields, schema, sanitizeProjection) {
+       if (type.$isSchemaMap || path.endsWith('.$*')) {
+         const plusPath = '+' + path;
+         const hasPlusPath = fields && plusPath in fields;
+-        if (type.options && type.options.select === false && !hasPlusPath) {
++        if (type.options?.select === false && sanitizeProjection) {
++          removeInclusions(path);
++          excluded.push(path);
++        } else if (type.options?.select === false && !hasPlusPath) {
+           excluded.push(path);
+         }
+         return;
+@@ -312,12 +352,11 @@ exports.applyPaths = function applyPaths(fields, schema, sanitizeProjection) {
+       return;
+     }
+ 
+-    // User overwriting default exclusion
+-    if (type.selected === false && fields[path]) {
+-      if (sanitizeProjection) {
+-        fields[path] = 0;
+-      }
+-
++    if (type.selected === false && sanitizeProjection) {
++      // Fall through so `path` is excluded
++      removeInclusions(path);
++    } else if (type.selected === false && fields[path]) {
++      // User overwriting default exclusion
+       return;
+     }
+ 
+@@ -342,10 +381,8 @@ exports.applyPaths = function applyPaths(fields, schema, sanitizeProjection) {
+ 
+       // if there are other fields being included, add this one
+       // if no other included fields, leave this out (implied inclusion)
+-      if (exclude === false && keys.length > 1 && !~keys.indexOf(path) && !sanitizeProjection) {
++      if (exclude === false && keys.length > 1 && !~keys.indexOf(path)) {
+         fields[path] = 1;
+-      } else if (exclude == null && sanitizeProjection && type.selected === false) {
+-        fields[path] = 0;
+       }
+ 
+       return;
+@@ -379,6 +416,21 @@ exports.applyPaths = function applyPaths(fields, schema, sanitizeProjection) {
+     return path;
+   }
+ 
++  // With `sanitizeProjection`, remove anything other than an exclusion that would project in
++  // `path`: `path` itself, a parent like `profile` for `profile.ssn`, or a child path.
++  function removeInclusions(path) {
++    for (const key of Object.keys(fields)) {
++      if (isDefiningProjection(fields[key]) && !fields[key]) {
++        continue;
++      }
++      // Positional projections like `comments.$` project in the whole array element
++      const keyPath = key.endsWith('.$') ? key.slice(0, -2) : key;
++      if (keyPath === path || keyPath.startsWith(path + '.') || path.startsWith(keyPath + '.')) {
++        delete fields[key];
++      }
++    }
++  }
++
+   function hasExcludedAncestor(fields, path) {
+     let i = -1;
+     while ((i = path.indexOf('.', i + 1)) !== -1) {
