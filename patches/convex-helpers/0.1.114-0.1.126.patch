@@ -1,0 +1,224 @@
+diff --git a/server/pagination.d.ts b/server/pagination.d.ts
+--- a/server/pagination.d.ts
++++ b/server/pagination.d.ts
+@@ -7,7 +7,7 @@
+     table: T;
+     /** Where the page starts. Default or empty array is the start of the table. */
+     startIndexKey?: IndexKey;
+-    /** Whether the startIndexKey is inclusive. Default is false. */
++    /** Whether the startIndexKey is inclusive. Default is false. Ignored for an empty key. */
+     startInclusive?: boolean;
+     /** Where the page ends. If provided, all documents up to this key will be
+      * included, if possible. targetMaxRows will be ignored (but absoluteMaxRows
+@@ -15,7 +15,7 @@
+      * An empty array means the end of the table.
+      */
+     endIndexKey?: IndexKey;
+-    /** Whether the endIndexKey is inclusive. Default is true.*/
++    /** Whether the endIndexKey is inclusive. Default is true. Ignored for an empty key. */
+     endInclusive?: boolean;
+     /** Maximum number of rows to return, as long as endIndexKey is not provided.
+      * Default is 100.
+diff --git a/server/pagination.js b/server/pagination.js
+--- a/server/pagination.js
++++ b/server/pagination.js
+@@ -37,9 +37,11 @@
+     const indexFields = getIndexFields(request.table, request.index, request.schema);
+     const startIndexKey = request.startIndexKey ?? [];
+     const endIndexKey = request.endIndexKey ?? [];
+-    const startInclusive = request.startInclusive ?? false;
++    // This API uses empty keys as unbounded endpoints regardless of inclusivity.
++    // Stream bounds instead interpret an exclusive empty prefix as an empty range.
++    const startInclusive = startIndexKey.length === 0 || (request.startInclusive ?? false);
+     const order = request.order === "desc" ? "desc" : "asc";
+-    const endInclusive = request.endInclusive ?? true;
++    const endInclusive = endIndexKey.length === 0 || (request.endInclusive ?? true);
+     if (indexFields.length < startIndexKey.length ||
+         indexFields.length < endIndexKey.length) {
+         throw new Error("Index key length exceeds index fields length");
+diff --git a/server/pagination.ts b/server/pagination.ts
+--- a/server/pagination.ts
++++ b/server/pagination.ts
+@@ -26,7 +26,7 @@
+   table: T;
+   /** Where the page starts. Default or empty array is the start of the table. */
+   startIndexKey?: IndexKey;
+-  /** Whether the startIndexKey is inclusive. Default is false. */
++  /** Whether the startIndexKey is inclusive. Default is false. Ignored for an empty key. */
+   startInclusive?: boolean;
+   /** Where the page ends. If provided, all documents up to this key will be
+    * included, if possible. targetMaxRows will be ignored (but absoluteMaxRows
+@@ -34,7 +34,7 @@
+    * An empty array means the end of the table.
+    */
+   endIndexKey?: IndexKey;
+-  /** Whether the endIndexKey is inclusive. Default is true.*/
++  /** Whether the endIndexKey is inclusive. Default is true. Ignored for an empty key. */
+   endInclusive?: boolean;
+   /** Maximum number of rows to return, as long as endIndexKey is not provided.
+    * Default is 100.
+@@ -137,9 +137,13 @@
+   );
+   const startIndexKey = request.startIndexKey ?? [];
+   const endIndexKey = request.endIndexKey ?? [];
+-  const startInclusive = request.startInclusive ?? false;
++  // This API uses empty keys as unbounded endpoints regardless of inclusivity.
++  // Stream bounds instead interpret an exclusive empty prefix as an empty range.
++  const startInclusive =
++    startIndexKey.length === 0 || (request.startInclusive ?? false);
+   const order = request.order === "desc" ? "desc" : "asc";
+-  const endInclusive = request.endInclusive ?? true;
++  const endInclusive =
++    endIndexKey.length === 0 || (request.endInclusive ?? true);
+   if (
+     indexFields.length < startIndexKey.length ||
+     indexFields.length < endIndexKey.length
+diff --git a/server/stream.d.ts b/server/stream.d.ts
+--- a/server/stream.d.ts
++++ b/server/stream.d.ts
+@@ -504,7 +504,7 @@
+  */
+ export declare class EmptyStream<T extends GenericStreamItem> extends QueryStream<T> {
+     #private;
+-    constructor(order: "asc" | "desc", indexFields: string[]);
++    constructor(order: "asc" | "desc", indexFields: string[], equalityIndexFilter?: Value[]);
+     iterWithKeys(_trackBandwidth?: boolean): StreamIterable<T>;
+     getOrder(): "asc" | "desc";
+     getIndexFields(): string[];
+diff --git a/server/stream.js b/server/stream.js
+--- a/server/stream.js
++++ b/server/stream.js
+@@ -565,12 +565,16 @@
+             minUpperBound = indexBounds.upperBound;
+             minUpperBoundInclusive = indexBounds.upperBoundInclusive;
+         }
+-        return streamIndexRange(db, schema, table, index, {
++        const narrowed = streamIndexRange(db, schema, table, index, {
+             lowerBound: maxLowerBound,
+             lowerBoundInclusive: maxLowerBoundInclusive,
+             upperBound: minUpperBound,
+             upperBoundInclusive: minUpperBoundInclusive,
+         }, order);
++        // Retain fixed index fields when the intersection is empty.
++        return narrowed instanceof EmptyStream
++            ? new EmptyStream(order, this.getIndexFields(), this.getEqualityIndexFilter())
++            : narrowed;
+     }
+ }
+ /**
+@@ -578,6 +582,16 @@
+  */
+ export function streamIndexRange(db, schema, table, index, bounds, order) {
+     const indexFields = getIndexFields(table, index, schema);
++    // Empty intersections have no subranges to split.
++    if (compareKeys({
++        value: bounds.lowerBound,
++        kind: bounds.lowerBoundInclusive ? "predecessor" : "successor",
++    }, {
++        value: bounds.upperBound,
++        kind: bounds.upperBoundInclusive ? "successor" : "predecessor",
++    }) >= 0) {
++        return new EmptyStream(order, indexFields);
++    }
+     const splitBounds = splitRange(indexFields, order, bounds.lowerBound, bounds.upperBound, bounds.lowerBoundInclusive ? "gte" : "gt", bounds.upperBoundInclusive ? "lte" : "lt");
+     const subQueries = splitBounds.map((splitBound) => stream(db, schema)
+         .query(table)
+@@ -1136,10 +1150,12 @@
+ export class EmptyStream extends QueryStream {
+     #order;
+     #indexFields;
+-    constructor(order, indexFields) {
++    #equalityIndexFilter;
++    constructor(order, indexFields, equalityIndexFilter = []) {
+         super();
+         this.#order = order;
+         this.#indexFields = indexFields;
++        this.#equalityIndexFilter = equalityIndexFilter;
+     }
+     iterWithKeys(_trackBandwidth = false) {
+         return {
+@@ -1159,7 +1175,7 @@
+         return this.#indexFields;
+     }
+     getEqualityIndexFilter() {
+-        return [];
++        return this.#equalityIndexFilter;
+     }
+     narrow(_indexBounds) {
+         return this;
+diff --git a/server/stream.ts b/server/stream.ts
+--- a/server/stream.ts
++++ b/server/stream.ts
+@@ -845,7 +845,7 @@
+       minUpperBound = indexBounds.upperBound;
+       minUpperBoundInclusive = indexBounds.upperBoundInclusive;
+     }
+-    return streamIndexRange(
++    const narrowed = streamIndexRange(
+       db,
+       schema,
+       table,
+@@ -858,6 +858,14 @@
+       },
+       order,
+     );
++    // Retain fixed index fields when the intersection is empty.
++    return narrowed instanceof EmptyStream
++      ? new EmptyStream<DocumentByName<DM<Schema>, T>>(
++          order,
++          this.getIndexFields(),
++          this.getEqualityIndexFilter(),
++        )
++      : narrowed;
+   }
+ }
+ 
+@@ -877,6 +885,21 @@
+   order: "asc" | "desc",
+ ): QueryStream<DocumentByName<DM<Schema>, T>> {
+   const indexFields = getIndexFields(table, index, schema);
++  // Empty intersections have no subranges to split.
++  if (
++    compareKeys(
++      {
++        value: bounds.lowerBound,
++        kind: bounds.lowerBoundInclusive ? "predecessor" : "successor",
++      },
++      {
++        value: bounds.upperBound,
++        kind: bounds.upperBoundInclusive ? "successor" : "predecessor",
++      },
++    ) >= 0
++  ) {
++    return new EmptyStream(order, indexFields);
++  }
+   const splitBounds = splitRange(
+     indexFields,
+     order,
+@@ -1588,10 +1611,16 @@
+ export class EmptyStream<T extends GenericStreamItem> extends QueryStream<T> {
+   #order: "asc" | "desc";
+   #indexFields: string[];
+-  constructor(order: "asc" | "desc", indexFields: string[]) {
++  #equalityIndexFilter: Value[];
++  constructor(
++    order: "asc" | "desc",
++    indexFields: string[],
++    equalityIndexFilter: Value[] = [],
++  ) {
+     super();
+     this.#order = order;
+     this.#indexFields = indexFields;
++    this.#equalityIndexFilter = equalityIndexFilter;
+   }
+   iterWithKeys(_trackBandwidth = false): StreamIterable<T> {
+     return {
+@@ -1611,7 +1640,7 @@
+     return this.#indexFields;
+   }
+   getEqualityIndexFilter(): Value[] {
+-    return [];
++    return this.#equalityIndexFilter;
+   }
+   narrow(_indexBounds: IndexBounds) {
+     return this;
