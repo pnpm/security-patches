@@ -1,11 +1,18 @@
-import assert from 'node:assert/strict';
-import test from 'node:test';
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
 
 import {
   collectCoveredGhsas,
   extractNpmCandidates,
+  getCachedDownloads,
+  loadDownloadsCache,
   parseArgs,
-} from '../scripts/find-advisories.mjs';
+  resolveWeeklyDownloads,
+  saveDownloadsCache,
+} from '../scripts/find-advisories.mjs'
 
 test('collectCoveredGhsas normalizes case from config.yaml rules', () => {
   const covered = collectCoveredGhsas({
@@ -74,5 +81,52 @@ test('parseArgs parses numeric CLI flags', () => {
   assert.deepEqual(
     parseArgs(['--min-weekly-downloads', '50000', '--limit', '10', '--pages', '3', '--days', '7']),
     { minWeeklyDownloads: 50_000, limit: 10, pages: 3, days: 7 }
-  );
-});
+  )
+})
+
+test('resolveWeeklyDownloads caches successful bulk and scoped lookups without caching errors', async () => {
+  const seenUrls = []
+  const fakeFetch = async (url) => {
+    seenUrls.push(url)
+    if (url.endsWith('/stalePkg,foo,bar')) {
+      return {
+        ok: true,
+        json: async () => ({
+          foo: { downloads: 500_000 },
+          bar: { downloads: 200_000 },
+        }),
+      }
+    }
+    if (url.endsWith('/%40scope%2Fok')) {
+      return {
+        ok: true,
+        json: async () => ({ downloads: 150_000 }),
+      }
+    }
+    return { ok: false, status: 429, json: async () => ({}) }
+  }
+
+  const now = 1_000_000
+  const cache = {
+    cachedPkg: { downloads: 300_000, fetchedAt: now - 1000 },
+    stalePkg: { downloads: 10_000, fetchedAt: now - 100_000_000 },
+  }
+  const resolved = await resolveWeeklyDownloads(
+    ['cachedPkg', 'stalePkg', 'foo', 'bar', '@scope/ok', '@scope/fail'],
+    { cache, now, fetchImpl: fakeFetch }
+  )
+
+  assert.equal(resolved.get('cachedPkg'), 300_000)
+  assert.equal(resolved.get('foo'), 500_000)
+  assert.equal(resolved.get('bar'), 200_000)
+  assert.equal(resolved.get('@scope/ok'), 150_000)
+  assert.equal(resolved.has('@scope/fail'), false)
+  assert.equal(getCachedDownloads(cache, '@scope/fail', now), null)
+  assert.equal(seenUrls.some((url) => url.includes('cachedPkg')), false)
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-dl-cache-'))
+  const cachePath = path.join(tmpDir, 'downloads-cache.json')
+  saveDownloadsCache(cache, cachePath)
+  assert.deepEqual(loadDownloadsCache(cachePath), cache)
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+})
