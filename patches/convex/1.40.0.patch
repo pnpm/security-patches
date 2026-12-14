@@ -1,7 +1,7 @@
 diff --git a/dist/cjs/cli/lib/localDeployment/dashboard.js b/dist/cjs/cli/lib/localDeployment/dashboard.js
 --- a/dist/cjs/cli/lib/localDeployment/dashboard.js
 +++ b/dist/cjs/cli/lib/localDeployment/dashboard.js
-@@ -81,7 +81,7 @@
+@@ -81,7 +81,7 @@ async function handleDashboard(ctx, version) {
      },
      {}
    );
@@ -10,7 +10,7 @@ diff --git a/dist/cjs/cli/lib/localDeployment/dashboard.js b/dist/cjs/cli/lib/lo
    return {
      dashboardPort,
      cleanupHandle
-@@ -108,11 +108,23 @@
+@@ -108,11 +108,23 @@ async function reportSelfHostedEvent(ctx, {
    } catch {
    }
  }
@@ -35,7 +35,7 @@ diff --git a/dist/cjs/cli/lib/localDeployment/dashboard.js b/dist/cjs/cli/lib/lo
        const deployments = await (0, import_anonymous.listExistingAnonymousDeployments)(ctx);
        const deploymentsJson = deployments.map((d) => ({
          name: d.deploymentName,
-@@ -122,11 +134,17 @@
+@@ -122,11 +134,17 @@ async function startServingListDeploymentsApi(ctx, port) {
        response.setHeader("Content-Type", "application/json");
        response.end(JSON.stringify({ deployments: deploymentsJson }));
      },
@@ -59,7 +59,7 @@ diff --git a/dist/cjs/cli/lib/localDeployment/dashboard.js b/dist/cjs/cli/lib/lo
 diff --git a/dist/esm/cli/lib/localDeployment/dashboard.js b/dist/esm/cli/lib/localDeployment/dashboard.js
 --- a/dist/esm/cli/lib/localDeployment/dashboard.js
 +++ b/dist/esm/cli/lib/localDeployment/dashboard.js
-@@ -50,7 +50,7 @@
+@@ -50,7 +50,7 @@ export async function handleDashboard(ctx, version) {
      },
      {}
    );
@@ -68,7 +68,7 @@ diff --git a/dist/esm/cli/lib/localDeployment/dashboard.js b/dist/esm/cli/lib/lo
    return {
      dashboardPort,
      cleanupHandle
-@@ -77,11 +77,23 @@
+@@ -77,11 +77,23 @@ async function reportSelfHostedEvent(ctx, {
    } catch {
    }
  }
@@ -93,7 +93,7 @@ diff --git a/dist/esm/cli/lib/localDeployment/dashboard.js b/dist/esm/cli/lib/lo
        const deployments = await listExistingAnonymousDeployments(ctx);
        const deploymentsJson = deployments.map((d) => ({
          name: d.deploymentName,
-@@ -91,11 +103,17 @@
+@@ -91,11 +103,17 @@ async function startServingListDeploymentsApi(ctx, port) {
        response.setHeader("Content-Type", "application/json");
        response.end(JSON.stringify({ deployments: deploymentsJson }));
      },
@@ -117,7 +117,138 @@ diff --git a/dist/esm/cli/lib/localDeployment/dashboard.js b/dist/esm/cli/lib/lo
 diff --git a/dist/cli.bundle.cjs b/dist/cli.bundle.cjs
 --- a/dist/cli.bundle.cjs
 +++ b/dist/cli.bundle.cjs
-@@ -89225,7 +89225,7 @@
+@@ -62680,7 +62680,7 @@ async function handleLocalDeployment(ctx, options) {
+     requestedPorts: options.ports,
+     suggestedPorts: existingDeploymentForProject == null ? void 0 : existingDeploymentForProject.config.ports
+   });
+-  const { deploymentName, adminKey, projectId } = await bigBrainStart(ctx, {
++  const { deploymentName, adminKey: bigBrainAdminKey, projectId } = await bigBrainStart(ctx, {
+     port: cloudPort,
+     projectSlug: options.projectSlug,
+     teamSlug: options.teamSlug,
+@@ -62699,15 +62699,15 @@ async function handleLocalDeployment(ctx, options) {
+       instanceName: deploymentName
+     });
+   };
+-  const { cleanupHandle } = await handlePotentialUpgrade(ctx, {
++  const { cleanupHandle, adminKey } = await handlePotentialUpgrade(ctx, {
+     deploymentKind: "local",
+     deploymentName,
+     oldVersion: (existingDeploymentForProject == null ? void 0 : existingDeploymentForProject.config.backendVersion) ?? null,
+     newBinaryPath: binaryPath,
+     newVersion: version4,
+     ports: { cloud: cloudPort, site: sitePort },
+-    adminKey,
+-    instanceSecret: LOCAL_BACKEND_INSTANCE_SECRET,
++    adminKey: (existingDeploymentForProject === null ? void 0 : existingDeploymentForProject.config.adminKey) ?? bigBrainAdminKey,
++    instanceSecret: (existingDeploymentForProject === null ? void 0 : existingDeploymentForProject.config.instanceSecret) ?? LOCAL_BACKEND_INSTANCE_SECRET,
+     forceUpgrade: options.forceUpgrade,
+     cloudProjectId: projectId
+   });
+@@ -62787,7 +62787,7 @@ async function handleOffline(ctx, options) {
+     ports: { cloud: cloudPort, site: sitePort },
+     deploymentName,
+     deploymentKind: "local",
+-    instanceSecret: LOCAL_BACKEND_INSTANCE_SECRET,
++    instanceSecret: config3.instanceSecret ?? LOCAL_BACKEND_INSTANCE_SECRET,
+     isLatestVersion: false
+   });
+   return {
+@@ -78301,7 +78301,44 @@ var init_convexImport = __esm({
+ });
+ 
+ // src/cli/lib/localDeployment/upgrade.ts
++async function generateLocalDevSecrets(ctx, args) {
++  logVerbose("Generating local dev secrets");
++  const { binaryPath: latestBinaryPath } = await ensureBackendBinaryDownloaded(ctx, {
++    kind: "latest"
++  });
++  const instanceSecret = generateInstanceSecret();
++  let stdout;
++  try {
++    ({ stdout } = await require("util").promisify(require("child_process").execFile)(latestBinaryPath, [
++      "keygen",
++      "admin-key",
++      "--instance-name",
++      args.deploymentName,
++      "--instance-secret",
++      instanceSecret
++    ]));
++  } catch (e) {
++    const detail = e.stderr ? e.stderr : e.message;
++    const message = `Failed to generate admin key:
++${detail}`;
++    return ctx.crash({
++      exitCode: 1,
++      errorType: "fatal",
++      printedMessage: message,
++      errForSentry: new LocalDeploymentError(message)
++    });
++  }
++  return { instanceSecret, adminKey: stdout.trim() };
++}
+ async function handlePotentialUpgrade(ctx, args) {
++  const credentials = args.instanceSecret === LOCAL_BACKEND_INSTANCE_SECRET ? await generateLocalDevSecrets(ctx, { deploymentName: args.deploymentName }) : { adminKey: args.adminKey, instanceSecret: args.instanceSecret };
++  const result = await handlePotentialUpgradeWithCredentials(ctx, {
++    ...args,
++    ...credentials
++  });
++  return { ...result, adminKey: credentials.adminKey };
++}
++async function handlePotentialUpgradeWithCredentials(ctx, args) {
+   var _a2;
+   const newConfig = {
+     ports: args.ports,
+@@ -78385,7 +78422,7 @@ async function handlePotentialUpgrade(ctx, args) {
+     });
+   }
+   const newAdminKey = args.adminKey;
+-  const oldAdminKey = ((_a2 = loadDeploymentConfig(ctx, args.deploymentKind, args.deploymentName)) == null ? void 0 : _a2.adminKey) ?? args.adminKey;
++  const oldAdminKey = args.adminKey;
+   return handleUpgrade(ctx, {
+     deploymentKind: args.deploymentKind,
+     deploymentName: args.deploymentName,
+@@ -78568,6 +78605,7 @@ var init_upgrade = __esm({
+     init_fsUtils();
+     init_errors3();
+     init_download();
++    init_utils2();
+   }
+ });
+ 
+@@ -79551,7 +79589,7 @@ async function handleAnonymousDeployment(ctx, options) {
+       return;
+     }
+   };
+-  const { cleanupHandle } = await handlePotentialUpgrade(ctx, {
++  const { cleanupHandle, adminKey: startedAdminKey } = await handlePotentialUpgrade(ctx, {
+     deploymentName: deployment2.deploymentName,
+     deploymentKind: "anonymous",
+     oldVersion: deployment2.kind === "existing" ? deployment2.config.backendVersion : null,
+@@ -79564,6 +79602,7 @@ async function handleAnonymousDeployment(ctx, options) {
+     // Anonymous deployments aren't registered against a cloud project.
+     cloudProjectId: void 0
+   });
++  adminKey = startedAdminKey;
+   const cleanupFunc = ctx.removeCleanup(cleanupHandle);
+   ctx.registerCleanup(async (exitCode, err) => {
+     if (cleanupFunc !== null) {
+@@ -79782,9 +79821,13 @@ async function handleLinkToProject(ctx, args) {
+       deploymentName: localDeploymentName
+     }
+   );
++  const localDevSecrets = await generateLocalDevSecrets(ctx, {
++    deploymentName: localDeploymentName
++  });
+   logVerbose(`Saving deployment config for ${localDeploymentName}`);
+   saveDeploymentConfig(ctx, "local", localDeploymentName, {
+-    adminKey,
++    adminKey: localDevSecrets.adminKey,
++    instanceSecret: localDevSecrets.instanceSecret,
+     backendVersion: config3.backendVersion,
+     ports: config3.ports,
+     cloudProjectId: projectId
+@@ -89225,7 +89268,7 @@ async function handleDashboard(ctx, version4) {
      },
      {}
    );
@@ -126,7 +257,7 @@ diff --git a/dist/cli.bundle.cjs b/dist/cli.bundle.cjs
    return {
      dashboardPort,
      cleanupHandle
-@@ -89252,11 +89252,23 @@
+@@ -89252,11 +89295,23 @@ async function reportSelfHostedEvent(ctx, {
    } catch {
    }
  }
@@ -151,7 +282,7 @@ diff --git a/dist/cli.bundle.cjs b/dist/cli.bundle.cjs
        const deployments2 = await listExistingAnonymousDeployments(ctx);
        const deploymentsJson = deployments2.map((d) => ({
          name: d.deploymentName,
-@@ -89266,11 +89278,17 @@
+@@ -89266,11 +89321,17 @@ async function startServingListDeploymentsApi(ctx, port) {
        response.setHeader("Content-Type", "application/json");
        response.end(JSON.stringify({ deployments: deploymentsJson }));
      },
@@ -172,3 +303,384 @@ diff --git a/dist/cli.bundle.cjs b/dist/cli.bundle.cjs
  async function checkIfDashboardIsRunning(ctx) {
    const dashboardConfig = loadDashboardConfig(ctx);
    if (dashboardConfig === null) {
+@@ -136570,17 +136631,20 @@ async function createLocalDeployment(ctx, currentDeployment, select, baseDeploym
+   });
+   const { cloudPort, sitePort } = await chooseLocalBackendPorts(ctx);
+   showSpinner("Registering local deployment...");
+-  const { deploymentName, adminKey } = await bigBrainStart(ctx, {
++  const { deploymentName } = await bigBrainStart(ctx, {
+     port: cloudPort,
+     projectSlug,
+     teamSlug,
+     instanceName: null
+   });
++  const { instanceSecret, adminKey } = await generateLocalDevSecrets(ctx, {
++    deploymentName
++  });
+   saveDeploymentConfig(ctx, "local", deploymentName, {
+     backendVersion: version4,
+     ports: { cloud: cloudPort, site: sitePort },
+     adminKey,
+-    instanceSecret: LOCAL_BACKEND_INSTANCE_SECRET,
++    instanceSecret,
+     cloudProjectId
+   });
+   logFinishedStep(
+diff --git a/dist/cjs/cli/deploymentCreate.js b/dist/cjs/cli/deploymentCreate.js
+--- a/dist/cjs/cli/deploymentCreate.js
++++ b/dist/cjs/cli/deploymentCreate.js
+@@ -44,6 +44,7 @@ var import_utils2 = require("./lib/localDeployment/utils.js");
+ var import_bigBrain = require("./lib/localDeployment/bigBrain.js");
+ var import_localDeployment = require("./lib/localDeployment/localDeployment.js");
+ var import_run = require("./lib/localDeployment/run.js");
++var import_upgrade = require("./lib/localDeployment/upgrade.js");
+ var import_announceDeploymentTarget = require("./lib/announceDeploymentTarget.js");
+ const SUPPORTED_TYPES = ["dev", "prod", "preview"];
+ const deploymentCreate = new import_extra_typings.Command("create").summary("Create a new deployment for a project").description(
+@@ -239,17 +240,20 @@ async function createLocalDeployment(ctx, currentDeployment, select, baseDeploym
+   });
+   const { cloudPort, sitePort } = await (0, import_utils2.chooseLocalBackendPorts)(ctx);
+   (0, import_log.showSpinner)("Registering local deployment...");
+-  const { deploymentName, adminKey } = await (0, import_bigBrain.bigBrainStart)(ctx, {
++  const { deploymentName } = await (0, import_bigBrain.bigBrainStart)(ctx, {
+     port: cloudPort,
+     projectSlug,
+     teamSlug,
+     instanceName: null
+   });
++  const { instanceSecret, adminKey } = await (0, import_upgrade.generateLocalDevSecrets)(ctx, {
++    deploymentName
++  });
+   (0, import_filePaths.saveDeploymentConfig)(ctx, "local", deploymentName, {
+     backendVersion: version,
+     ports: { cloud: cloudPort, site: sitePort },
+     adminKey,
+-    instanceSecret: import_utils2.LOCAL_BACKEND_INSTANCE_SECRET,
++    instanceSecret,
+     cloudProjectId
+   });
+   (0, import_log.logFinishedStep)(
+diff --git a/dist/cjs/cli/lib/localDeployment/anonymous.js b/dist/cjs/cli/lib/localDeployment/anonymous.js
+--- a/dist/cjs/cli/lib/localDeployment/anonymous.js
++++ b/dist/cjs/cli/lib/localDeployment/anonymous.js
+@@ -142,7 +142,7 @@ async function handleAnonymousDeployment(ctx, options) {
+       return;
+     }
+   };
+-  const { cleanupHandle } = await (0, import_upgrade.handlePotentialUpgrade)(ctx, {
++  const { cleanupHandle, adminKey: startedAdminKey } = await (0, import_upgrade.handlePotentialUpgrade)(ctx, {
+     deploymentName: deployment.deploymentName,
+     deploymentKind: "anonymous",
+     oldVersion: deployment.kind === "existing" ? deployment.config.backendVersion : null,
+@@ -155,6 +155,7 @@ async function handleAnonymousDeployment(ctx, options) {
+     // Anonymous deployments aren't registered against a cloud project.
+     cloudProjectId: void 0
+   });
++  adminKey = startedAdminKey;
+   const cleanupFunc = ctx.removeCleanup(cleanupHandle);
+   ctx.registerCleanup(async (exitCode, err) => {
+     if (cleanupFunc !== null) {
+@@ -373,9 +374,13 @@ async function handleLinkToProject(ctx, args) {
+       deploymentName: localDeploymentName
+     }
+   );
++  const localDevSecrets = await (0, import_upgrade.generateLocalDevSecrets)(ctx, {
++    deploymentName: localDeploymentName
++  });
+   (0, import_log.logVerbose)(`Saving deployment config for ${localDeploymentName}`);
+   (0, import_filePaths.saveDeploymentConfig)(ctx, "local", localDeploymentName, {
+-    adminKey,
++    adminKey: localDevSecrets.adminKey,
++    instanceSecret: localDevSecrets.instanceSecret,
+     backendVersion: config.backendVersion,
+     ports: config.ports,
+     cloudProjectId: projectId
+diff --git a/dist/cjs/cli/lib/localDeployment/localDeployment.js b/dist/cjs/cli/lib/localDeployment/localDeployment.js
+--- a/dist/cjs/cli/lib/localDeployment/localDeployment.js
++++ b/dist/cjs/cli/lib/localDeployment/localDeployment.js
+@@ -75,7 +75,7 @@ async function handleLocalDeployment(ctx, options) {
+     requestedPorts: options.ports,
+     suggestedPorts: existingDeploymentForProject?.config.ports
+   });
+-  const { deploymentName, adminKey, projectId } = await (0, import_bigBrain.bigBrainStart)(ctx, {
++  const { deploymentName, adminKey: bigBrainAdminKey, projectId } = await (0, import_bigBrain.bigBrainStart)(ctx, {
+     port: cloudPort,
+     projectSlug: options.projectSlug,
+     teamSlug: options.teamSlug,
+@@ -94,15 +94,15 @@ async function handleLocalDeployment(ctx, options) {
+       instanceName: deploymentName
+     });
+   };
+-  const { cleanupHandle } = await (0, import_upgrade.handlePotentialUpgrade)(ctx, {
++  const { cleanupHandle, adminKey } = await (0, import_upgrade.handlePotentialUpgrade)(ctx, {
+     deploymentKind: "local",
+     deploymentName,
+     oldVersion: existingDeploymentForProject?.config.backendVersion ?? null,
+     newBinaryPath: binaryPath,
+     newVersion: version,
+     ports: { cloud: cloudPort, site: sitePort },
+-    adminKey,
+-    instanceSecret: import_utils2.LOCAL_BACKEND_INSTANCE_SECRET,
++    adminKey: (existingDeploymentForProject === null ? void 0 : existingDeploymentForProject.config.adminKey) ?? bigBrainAdminKey,
++    instanceSecret: (existingDeploymentForProject === null ? void 0 : existingDeploymentForProject.config.instanceSecret) ?? import_utils2.LOCAL_BACKEND_INSTANCE_SECRET,
+     forceUpgrade: options.forceUpgrade,
+     cloudProjectId: projectId
+   });
+@@ -182,7 +182,7 @@ async function handleOffline(ctx, options) {
+     ports: { cloud: cloudPort, site: sitePort },
+     deploymentName,
+     deploymentKind: "local",
+-    instanceSecret: import_utils2.LOCAL_BACKEND_INSTANCE_SECRET,
++    instanceSecret: config.instanceSecret ?? import_utils2.LOCAL_BACKEND_INSTANCE_SECRET,
+     isLatestVersion: false
+   });
+   return {
+diff --git a/dist/cjs/cli/lib/localDeployment/upgrade.js b/dist/cjs/cli/lib/localDeployment/upgrade.js
+--- a/dist/cjs/cli/lib/localDeployment/upgrade.js
++++ b/dist/cjs/cli/lib/localDeployment/upgrade.js
+@@ -28,6 +28,7 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
+ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+ var upgrade_exports = {};
+ __export(upgrade_exports, {
++  generateLocalDevSecrets: () => generateLocalDevSecrets,
+   handlePotentialUpgrade: () => handlePotentialUpgrade
+ });
+ module.exports = __toCommonJS(upgrade_exports);
+@@ -43,7 +44,47 @@ var import_prompts = require("../utils/prompts.js");
+ var import_fsUtils = require("../fsUtils.js");
+ var import_errors = require("./errors.js");
+ var import_download = require("./download.js");
++var import_utils2 = require("./utils.js");
++var import_child_process = require("child_process");
++var import_util = require("util");
++async function generateLocalDevSecrets(ctx, args) {
++  (0, import_log.logVerbose)("Generating local dev secrets");
++  const { binaryPath: latestBinaryPath } = await (0, import_download.ensureBackendBinaryDownloaded)(ctx, {
++    kind: "latest"
++  });
++  const instanceSecret = (0, import_utils2.generateInstanceSecret)();
++  let stdout;
++  try {
++    ({ stdout } = await (0, import_util.promisify)(import_child_process.execFile)(latestBinaryPath, [
++      "keygen",
++      "admin-key",
++      "--instance-name",
++      args.deploymentName,
++      "--instance-secret",
++      instanceSecret
++    ]));
++  } catch (e) {
++    const detail = e.stderr ? e.stderr : e.message;
++    const message = `Failed to generate admin key:
++${detail}`;
++    return ctx.crash({
++      exitCode: 1,
++      errorType: "fatal",
++      printedMessage: message,
++      errForSentry: new import_errors.LocalDeploymentError(message)
++    });
++  }
++  return { instanceSecret, adminKey: stdout.trim() };
++}
+ async function handlePotentialUpgrade(ctx, args) {
++  const credentials = args.instanceSecret === import_utils2.LOCAL_BACKEND_INSTANCE_SECRET ? await generateLocalDevSecrets(ctx, { deploymentName: args.deploymentName }) : { adminKey: args.adminKey, instanceSecret: args.instanceSecret };
++  const result = await handlePotentialUpgradeWithCredentials(ctx, {
++    ...args,
++    ...credentials
++  });
++  return { ...result, adminKey: credentials.adminKey };
++}
++async function handlePotentialUpgradeWithCredentials(ctx, args) {
+   const newConfig = {
+     ports: args.ports,
+     backendVersion: args.newVersion,
+@@ -126,7 +167,7 @@ async function handlePotentialUpgrade(ctx, args) {
+     });
+   }
+   const newAdminKey = args.adminKey;
+-  const oldAdminKey = (0, import_filePaths.loadDeploymentConfig)(ctx, args.deploymentKind, args.deploymentName)?.adminKey ?? args.adminKey;
++  const oldAdminKey = args.adminKey;
+   return handleUpgrade(ctx, {
+     deploymentKind: args.deploymentKind,
+     deploymentName: args.deploymentName,
+diff --git a/dist/esm/cli/deploymentCreate.js b/dist/esm/cli/deploymentCreate.js
+--- a/dist/esm/cli/deploymentCreate.js
++++ b/dist/esm/cli/deploymentCreate.js
+@@ -30,6 +30,7 @@ import {
+   validateExpiration
+ } from "./lib/expiration.js";
+ import { ensureBackendBinaryDownloaded } from "./lib/localDeployment/download.js";
++import { generateLocalDevSecrets } from "./lib/localDeployment/upgrade.js";
+ import {
+   loadProjectLocalConfig,
+   saveDeploymentConfig
+@@ -236,17 +237,20 @@ export async function createLocalDeployment(ctx, currentDeployment, select, base
+   });
+   const { cloudPort, sitePort } = await chooseLocalBackendPorts(ctx);
+   showSpinner("Registering local deployment...");
+-  const { deploymentName, adminKey } = await bigBrainStart(ctx, {
++  const { deploymentName } = await bigBrainStart(ctx, {
+     port: cloudPort,
+     projectSlug,
+     teamSlug,
+     instanceName: null
+   });
++  const { instanceSecret, adminKey } = await generateLocalDevSecrets(ctx, {
++    deploymentName
++  });
+   saveDeploymentConfig(ctx, "local", deploymentName, {
+     backendVersion: version,
+     ports: { cloud: cloudPort, site: sitePort },
+     adminKey,
+-    instanceSecret: LOCAL_BACKEND_INSTANCE_SECRET,
++    instanceSecret,
+     cloudProjectId
+   });
+   logFinishedStep(
+diff --git a/dist/esm/cli/lib/localDeployment/anonymous.js b/dist/esm/cli/lib/localDeployment/anonymous.js
+--- a/dist/esm/cli/lib/localDeployment/anonymous.js
++++ b/dist/esm/cli/lib/localDeployment/anonymous.js
+@@ -25,7 +25,7 @@ import {
+ import { rootDeploymentStateDir } from "./filePaths.js";
+ import { ensureBackendStopped, localDeploymentUrl } from "./run.js";
+ import { ensureBackendRunning } from "./run.js";
+-import { handlePotentialUpgrade } from "./upgrade.js";
++import { generateLocalDevSecrets, handlePotentialUpgrade } from "./upgrade.js";
+ import {
+   isOffline,
+   generateInstanceSecret,
+@@ -127,7 +127,7 @@ export async function handleAnonymousDeployment(ctx, options) {
+       return;
+     }
+   };
+-  const { cleanupHandle } = await handlePotentialUpgrade(ctx, {
++  const { cleanupHandle, adminKey: startedAdminKey } = await handlePotentialUpgrade(ctx, {
+     deploymentName: deployment.deploymentName,
+     deploymentKind: "anonymous",
+     oldVersion: deployment.kind === "existing" ? deployment.config.backendVersion : null,
+@@ -140,6 +140,7 @@ export async function handleAnonymousDeployment(ctx, options) {
+     // Anonymous deployments aren't registered against a cloud project.
+     cloudProjectId: void 0
+   });
++  adminKey = startedAdminKey;
+   const cleanupFunc = ctx.removeCleanup(cleanupHandle);
+   ctx.registerCleanup(async (exitCode, err) => {
+     if (cleanupFunc !== null) {
+@@ -358,9 +359,13 @@ export async function handleLinkToProject(ctx, args) {
+       deploymentName: localDeploymentName
+     }
+   );
++  const localDevSecrets = await generateLocalDevSecrets(ctx, {
++    deploymentName: localDeploymentName
++  });
+   logVerbose(`Saving deployment config for ${localDeploymentName}`);
+   saveDeploymentConfig(ctx, "local", localDeploymentName, {
+-    adminKey,
++    adminKey: localDevSecrets.adminKey,
++    instanceSecret: localDevSecrets.instanceSecret,
+     backendVersion: config.backendVersion,
+     ports: config.ports,
+     cloudProjectId: projectId
+diff --git a/dist/esm/cli/lib/localDeployment/localDeployment.js b/dist/esm/cli/lib/localDeployment/localDeployment.js
+--- a/dist/esm/cli/lib/localDeployment/localDeployment.js
++++ b/dist/esm/cli/lib/localDeployment/localDeployment.js
+@@ -79,7 +79,7 @@ export async function handleLocalDeployment(ctx, options) {
+     requestedPorts: options.ports,
+     suggestedPorts: existingDeploymentForProject?.config.ports
+   });
+-  const { deploymentName, adminKey, projectId } = await bigBrainStart(ctx, {
++  const { deploymentName, adminKey: bigBrainAdminKey, projectId } = await bigBrainStart(ctx, {
+     port: cloudPort,
+     projectSlug: options.projectSlug,
+     teamSlug: options.teamSlug,
+@@ -98,15 +98,15 @@ export async function handleLocalDeployment(ctx, options) {
+       instanceName: deploymentName
+     });
+   };
+-  const { cleanupHandle } = await handlePotentialUpgrade(ctx, {
++  const { cleanupHandle, adminKey } = await handlePotentialUpgrade(ctx, {
+     deploymentKind: "local",
+     deploymentName,
+     oldVersion: existingDeploymentForProject?.config.backendVersion ?? null,
+     newBinaryPath: binaryPath,
+     newVersion: version,
+     ports: { cloud: cloudPort, site: sitePort },
+-    adminKey,
+-    instanceSecret: LOCAL_BACKEND_INSTANCE_SECRET,
++    adminKey: (existingDeploymentForProject === null ? void 0 : existingDeploymentForProject.config.adminKey) ?? bigBrainAdminKey,
++    instanceSecret: (existingDeploymentForProject === null ? void 0 : existingDeploymentForProject.config.instanceSecret) ?? LOCAL_BACKEND_INSTANCE_SECRET,
+     forceUpgrade: options.forceUpgrade,
+     cloudProjectId: projectId
+   });
+@@ -186,7 +186,7 @@ async function handleOffline(ctx, options) {
+     ports: { cloud: cloudPort, site: sitePort },
+     deploymentName,
+     deploymentKind: "local",
+-    instanceSecret: LOCAL_BACKEND_INSTANCE_SECRET,
++    instanceSecret: config.instanceSecret ?? LOCAL_BACKEND_INSTANCE_SECRET,
+     isLatestVersion: false
+   });
+   return {
+diff --git a/dist/esm/cli/lib/localDeployment/upgrade.js b/dist/esm/cli/lib/localDeployment/upgrade.js
+--- a/dist/esm/cli/lib/localDeployment/upgrade.js
++++ b/dist/esm/cli/lib/localDeployment/upgrade.js
+@@ -30,7 +30,50 @@ import { promptOptions, promptYesNo } from "../utils/prompts.js";
+ import { recursivelyDelete } from "../fsUtils.js";
+ import { LocalDeploymentError } from "./errors.js";
+ import { ensureBackendBinaryDownloaded } from "./download.js";
++import {
++  generateInstanceSecret,
++  LOCAL_BACKEND_INSTANCE_SECRET
++} from "./utils.js";
++import { execFile } from "child_process";
++import { promisify } from "util";
++export async function generateLocalDevSecrets(ctx, args) {
++  logVerbose("Generating local dev secrets");
++  const { binaryPath: latestBinaryPath } = await ensureBackendBinaryDownloaded(ctx, {
++    kind: "latest"
++  });
++  const instanceSecret = generateInstanceSecret();
++  let stdout;
++  try {
++    ({ stdout } = await promisify(execFile)(latestBinaryPath, [
++      "keygen",
++      "admin-key",
++      "--instance-name",
++      args.deploymentName,
++      "--instance-secret",
++      instanceSecret
++    ]));
++  } catch (e) {
++    const detail = e.stderr ? e.stderr : e.message;
++    const message = `Failed to generate admin key:
++${detail}`;
++    return ctx.crash({
++      exitCode: 1,
++      errorType: "fatal",
++      printedMessage: message,
++      errForSentry: new LocalDeploymentError(message)
++    });
++  }
++  return { instanceSecret, adminKey: stdout.trim() };
++}
+ export async function handlePotentialUpgrade(ctx, args) {
++  const credentials = args.instanceSecret === LOCAL_BACKEND_INSTANCE_SECRET ? await generateLocalDevSecrets(ctx, { deploymentName: args.deploymentName }) : { adminKey: args.adminKey, instanceSecret: args.instanceSecret };
++  const result = await handlePotentialUpgradeWithCredentials(ctx, {
++    ...args,
++    ...credentials
++  });
++  return { ...result, adminKey: credentials.adminKey };
++}
++async function handlePotentialUpgradeWithCredentials(ctx, args) {
+   const newConfig = {
+     ports: args.ports,
+     backendVersion: args.newVersion,
+@@ -113,7 +156,7 @@ export async function handlePotentialUpgrade(ctx, args) {
+     });
+   }
+   const newAdminKey = args.adminKey;
+-  const oldAdminKey = loadDeploymentConfig(ctx, args.deploymentKind, args.deploymentName)?.adminKey ?? args.adminKey;
++  const oldAdminKey = args.adminKey;
+   return handleUpgrade(ctx, {
+     deploymentKind: args.deploymentKind,
+     deploymentName: args.deploymentName,
