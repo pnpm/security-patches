@@ -1,6 +1,13 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { loadMergedConfig } from './build-config.mjs'
+
+const DOWNLOAD_CACHE_TTL_MS = 24 * 60 * 60 * 1000
+const BULK_BATCH_SIZE = 128
+const SCOPED_CONCURRENCY = 4
 
 export function collectCoveredGhsas (config) {
   const covered = new Set()
@@ -86,10 +93,53 @@ export function parseArgs (argv) {
   return opts
 }
 
-async function fetchJson (url, headers = {}) {
-  const res = await fetch(url, { headers })
+function defaultDownloadsCachePath () {
+  const cacheRoot = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache')
+  return path.join(cacheRoot, 'security-patches', 'downloads-cache.json')
+}
+
+export function loadDownloadsCache (cachePath = defaultDownloadsCachePath()) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+export function saveDownloadsCache (cache, cachePath = defaultDownloadsCachePath()) {
+  try {
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true })
+    const tmpPath = `${cachePath}.${process.pid}.tmp`
+    fs.writeFileSync(tmpPath, JSON.stringify(cache), 'utf8')
+    fs.renameSync(tmpPath, cachePath)
+  } catch {
+    // best-effort cache persistence
+  }
+}
+
+export function getCachedDownloads (cache, pkgName, now = Date.now(), ttlMs = DOWNLOAD_CACHE_TTL_MS) {
+  const entry = cache?.[pkgName]
+  if (!entry || typeof entry.downloads !== 'number' || typeof entry.fetchedAt !== 'number') {
+    return null
+  }
+  return now - entry.fetchedAt < ttlMs ? entry.downloads : null
+}
+
+function chunkArray (items, size) {
+  const chunks = []
+  for (let index = 0; index < items.length; index += size) {
+    chunks.push(items.slice(index, index + size))
+  }
+  return chunks
+}
+
+async function fetchJson (url, headers = {}, fetchImpl = fetch) {
+  const res = await fetchImpl(url, { headers })
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status} for ${url}`)
+    const error = new Error(`HTTP ${res.status} for ${url}`)
+    error.status = res.status
+    throw error
   }
   return res.json()
 }
@@ -114,17 +164,104 @@ async function fetchAdvisories (pages) {
   return batches.flat().filter(Boolean)
 }
 
-async function fetchWeeklyDownloads (pkgName, cache) {
-  if (cache.has(pkgName)) {
-    return cache.get(pkgName)
+async function fetchSingleDownloads (pkgName, fetchImpl) {
+  try {
+    const data = await fetchJson(
+      `https://api.npmjs.org/downloads/point/last-week/${encodeURIComponent(pkgName)}`,
+      {},
+      fetchImpl
+    )
+    return typeof data?.downloads === 'number' ? data.downloads : null
+  } catch {
+    return null
   }
-  const promise = fetchJson(
-    `https://api.npmjs.org/downloads/point/last-week/${encodeURIComponent(pkgName)}`
+}
+
+async function fetchBulkDownloads (pkgNames, fetchImpl) {
+  if (pkgNames.length === 1) {
+    const single = await fetchSingleDownloads(pkgNames[0], fetchImpl)
+    return single === null ? {} : { [pkgNames[0]]: single }
+  }
+  try {
+    const joined = pkgNames.map((pkgName) => encodeURIComponent(pkgName)).join(',')
+    const data = await fetchJson(
+      `https://api.npmjs.org/downloads/point/last-week/${joined}`,
+      {},
+      fetchImpl
+    )
+    const results = {}
+    for (const pkgName of pkgNames) {
+      const downloads = data?.[pkgName]?.downloads
+      if (typeof downloads === 'number') {
+        results[pkgName] = downloads
+      }
+    }
+    return results
+  } catch {
+    return {}
+  }
+}
+
+async function runPool (items, concurrency, worker) {
+  const queue = [...items]
+  async function next () {
+    if (queue.length === 0) {
+      return
+    }
+    await worker(queue.shift())
+    await next()
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => next()))
+}
+
+export async function resolveWeeklyDownloads (
+  pkgNames,
+  { cache = {}, now = Date.now(), ttlMs = DOWNLOAD_CACHE_TTL_MS, fetchImpl = fetch } = {}
+) {
+  const resolved = new Map()
+  const missingUnscoped = []
+  const missingScoped = []
+  for (const pkgName of new Set(pkgNames)) {
+    const cached = getCachedDownloads(cache, pkgName, now, ttlMs)
+    if (cached !== null) {
+      resolved.set(pkgName, cached)
+    } else if (pkgName.startsWith('@')) {
+      missingScoped.push(pkgName)
+    } else {
+      missingUnscoped.push(pkgName)
+    }
+  }
+  const bulkResults = await Promise.all(
+    chunkArray(missingUnscoped, BULK_BATCH_SIZE).map((batch) => fetchBulkDownloads(batch, fetchImpl))
   )
-    .then((data) => (typeof data?.downloads === 'number' ? data.downloads : 0))
-    .catch(() => 0)
-  cache.set(pkgName, promise)
-  return promise
+  for (const batchResult of bulkResults) {
+    for (const [pkgName, downloads] of Object.entries(batchResult)) {
+      cache[pkgName] = { downloads, fetchedAt: now }
+      resolved.set(pkgName, downloads)
+    }
+  }
+  await runPool(missingScoped, SCOPED_CONCURRENCY, async (pkgName) => {
+    const downloads = await fetchSingleDownloads(pkgName, fetchImpl)
+    if (downloads !== null) {
+      cache[pkgName] = { downloads, fetchedAt: now }
+      resolved.set(pkgName, downloads)
+    }
+  })
+  return resolved
+}
+
+async function loadDownloadsForCandidates (candidates) {
+  const cachePath = defaultDownloadsCachePath()
+  const cache = loadDownloadsCache(cachePath)
+  const beforeCount = Object.keys(cache).length
+  const downloadsByPkg = await resolveWeeklyDownloads(
+    candidates.map((candidate) => candidate.packageName),
+    { cache }
+  )
+  if (Object.keys(cache).length !== beforeCount || candidates.length > 0) {
+    saveDownloadsCache(cache, cachePath)
+  }
+  return downloadsByPkg
 }
 
 async function main () {
@@ -133,15 +270,13 @@ async function main () {
   const sinceIso = new Date(Date.now() - opts.days * 86_400_000).toISOString()
   const advisories = await fetchAdvisories(opts.pages)
   const candidates = extractNpmCandidates(advisories, collectCoveredGhsas(config), { sinceIso })
+  const downloadsByPkg = await loadDownloadsForCandidates(candidates)
 
-  const downloadCache = new Map()
-  const withDownloads = await Promise.all(
-    candidates.map(async (candidate) => ({
+  const enriched = candidates
+    .map((candidate) => ({
       ...candidate,
-      weeklyDownloads: await fetchWeeklyDownloads(candidate.packageName, downloadCache),
+      weeklyDownloads: downloadsByPkg.get(candidate.packageName) ?? 0,
     }))
-  )
-  const enriched = withDownloads
     .filter((entry) => entry.weeklyDownloads >= opts.minWeeklyDownloads)
     .sort((left, right) => right.weeklyDownloads - left.weeklyDownloads)
   console.log(JSON.stringify(enriched.slice(0, opts.limit), null, 2))
