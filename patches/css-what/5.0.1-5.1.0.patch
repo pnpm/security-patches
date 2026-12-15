@@ -1,0 +1,179 @@
+diff --git a/lib/parse.js b/lib/parse.js
+index 786b13e..73fa9fb 100644
+--- a/lib/parse.js
++++ b/lib/parse.js
+@@ -11,4 +11,4 @@
+ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.isTraversal = void 0;
+-var reName = /^[^\\#]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\-\u00b0-\uFFFF])+/;
++var reName = /^[^\\#{}@]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\-\u00b0-\uFFFF])+/;
+ var reEscape = /\\([\da-f]{1,6}\s?|(\s)|.)/gi;
+@@ -151,6 +151,8 @@ function parseSelector(subselects, selector, options, selectorIndex) {
+     if (options === void 0) { options = {}; }
+     var tokens = [];
+     var sawWS = false;
++    // Enclosing selectors of the nested pseudos (eg. `:is(...)`) being parsed.
++    var stack = [];
+     function getName(offset) {
+         var match = selector.slice(selectorIndex + offset).match(reName);
+         if (!match) {
+@@ -336,11 +338,13 @@ function parseSelector(subselects, selector, options, selectorIndex) {
+                             throw new Error("Pseudo-selector " + name_3 + " cannot be quoted");
+                         }
+                         data = [];
+-                        selectorIndex = parseSelector(data, selector, options, selectorIndex + 1);
+-                        if (selector.charAt(selectorIndex) !== ")") {
+-                            throw new Error("Missing closing parenthesis in :" + name_3 + " (" + selector + ")");
+-                        }
+-                        selectorIndex += 1;
++                        tokens.push({ type: "pseudo", name: name_3, data: data });
++                        // Parse the nested selectors in this loop, instead of recursing.
++                        stack.push({ subselects: subselects, tokens: tokens, name: name_3 });
++                        subselects = data;
++                        tokens = [];
++                        stripWhitespace(1);
++                        continue;
+                     }
+                     else {
+                         selectorIndex += 1;
+@@ -397,7 +401,18 @@ function parseSelector(subselects, selector, options, selectorIndex) {
+                         tokens.pop();
+                     }
+                     addToken(subselects, tokens);
+-                    return selectorIndex;
++                    if (stack.length === 0) {
++                        return selectorIndex;
++                    }
++                    // The nested selectors end here, continue with the outer one.
++                    var outer = stack.pop();
++                    if (selector.charAt(selectorIndex) !== ")") {
++                        throw new Error("Missing closing parenthesis in :" + outer.name + " (" + selector + ")");
++                    }
++                    selectorIndex += 1;
++                    subselects = outer.subselects;
++                    tokens = outer.tokens;
++                    continue;
+                 }
+                 if (selector.charAt(selectorIndex) === "|") {
+                     namespace = name_4;
+diff --git a/lib/stringify.js b/lib/stringify.js
+index ccd3d6c..f8bdb86 100644
+--- a/lib/stringify.js
++++ b/lib/stringify.js
+@@ -36,12 +36,37 @@ var charsToEscape = new Set(__spreadArray(__spreadArray([], Object.keys(actionTy
+  * @param selector Selector to stringify.
+  */
+ function stringify(selector) {
+-    return selector.map(stringifySubselector).join(", ");
++    var result = "";
++    // Nested selectors (eg. in `:is(…)`) are added to this stack.
++    var stack = [{ selector: selector, group: 0, index: 0 }];
++    while (stack.length > 0) {
++        var frame = stack[stack.length - 1];
++        var tokens = frame.selector[frame.group];
++        if (frame.group === frame.selector.length) {
++            stack.pop();
++            if (stack.length > 0) {
++                result += ")";
++            }
++        }
++        else if (frame.index === tokens.length) {
++            frame.index = 0;
++            if (++frame.group < frame.selector.length) {
++                result += ", ";
++            }
++        }
++        else {
++            var token = tokens[frame.index];
++            result += stringifyToken(token);
++            if (token.type === "pseudo" &&
++                Array.isArray(token.data)) {
++                stack.push({ selector: token.data, group: 0, index: 0 });
++            }
++            frame.index++;
++        }
++    }
++    return result;
+ }
+ exports.default = stringify;
+-function stringifySubselector(token) {
+-    return token.map(stringifyToken).join("");
+-}
+ function stringifyToken(token) {
+     switch (token.type) {
+         // Simple types
+@@ -60,26 +85,26 @@ function stringifyToken(token) {
+         case "tag":
+             return getNamespacedName(token);
+         case "pseudo-element":
+-            return "::" + escapeName(token.name);
++            return "::" + escapeName(token.name, charsToEscapeInName);
+         case "pseudo":
+             if (token.data === null)
+-                return ":" + escapeName(token.name);
++                return ":" + escapeName(token.name, charsToEscapeInName);
+             if (typeof token.data === "string") {
+-                return ":" + escapeName(token.name) + "(" + escapeName(token.data) + ")";
++                return ":" + escapeName(token.name, charsToEscapeInName) + "(" + escapeName(token.data, charsToEscape) + ")";
+             }
+-            return ":" + escapeName(token.name) + "(" + stringify(token.data) + ")";
++            return ":" + escapeName(token.name, charsToEscapeInName) + "(";
+         case "attribute": {
+             if (token.name === "id" &&
+                 token.action === "equals" &&
+                 !token.ignoreCase &&
+                 !token.namespace) {
+-                return "#" + escapeName(token.value);
++                return "#" + escapeName(token.value, charsToEscapeInName);
+             }
+             if (token.name === "class" &&
+                 token.action === "element" &&
+                 !token.ignoreCase &&
+                 !token.namespace) {
+-                return "." + escapeName(token.value);
++                return "." + escapeName(token.value, charsToEscapeInName);
+             }
+             var name_1 = getNamespacedName(token);
+             if (token.action === "exists") {
+@@ -92,4 +117,4 @@
+ function getNamespacedName(token) {
+-    return "" + getNamespace(token.namespace) + escapeName(token.name);
++    return "" + getNamespace(token.namespace) + escapeName(token.name, charsToEscapeInName);
+ }
+ function getNamespace(namespace) {
+@@ -97,9 +122,32 @@
+-        ? (namespace === "*" ? "*" : escapeName(namespace)) + "|"
++        ? (namespace === "*" ? "*" : escapeName(namespace, charsToEscapeInName)) + "|"
+         : "";
+ }
+-function escapeName(str) {
++// Attribute values are emitted in single quotes.
++var charsToEscapeInValue = new Set(Array.from(charsToEscape).concat(["'"]));
++// Names are emitted unquoted, so every CSS delimiter has to stay escaped.
++var charsToEscapeInName = new Set(Array.from(charsToEscapeInValue).concat([
++    "\"",
++    "+",
++    ".",
++    "%",
++    "#",
++    ">",
++    "<",
++    "/",
++    ",",
++    ";",
++    "=",
++    "&",
++    "?",
++    "@",
++    "`",
++    "{",
++    "}",
++]));
++function escapeName(str, chars) {
++    if (chars === void 0) { chars = charsToEscapeInValue; }
+     return str
+         .split("")
+-        .map(function (c) { return (charsToEscape.has(c) ? "\\" + c : c); })
++        .map(function (c) { return (chars.has(c) ? "\\" + c : c); })
+         .join("");
+ }

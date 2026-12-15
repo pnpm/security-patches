@@ -1,5 +1,5 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index abe4471..868c978 100644
+index abe4471..f7bdec7 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
 @@ -1,7 +1,7 @@
@@ -11,6 +11,92 @@ index abe4471..868c978 100644
  var reEscape = /\\([\da-f]{1,6}\s?|(\s)|.)/gi;
  // Modified version of https://github.com/jquery/sizzle/blob/master/src/sizzle.js#L87
  var reAttr = /^\s*((?:\\.|[\w\u00b0-\uFFFF-])+)\s*(?:(\S?)=\s*(?:(['"])((?:[^\\]|\\[^])*?)\3|(#?(?:\\.|[\w\u00b0-\uFFFF-])*)|)|)\s*(i)?\]/;
+@@ -67,6 +67,8 @@ function parseSelector(subselects, selector, options) {
+     if (options === void 0) { options = {}; }
+     var tokens = [];
+     var sawWS = false;
++    // Enclosing selectors of the nested pseudos (eg. `:is(...)`) being parsed.
++    var stack = [];
+     function getName() {
+         var match = selector.match(reName);
+         if (!match) {
+@@ -87,6 +89,24 @@ function parseSelector(subselects, selector, options) {
+             slashCount++;
+         return (slashCount & 1) === 1;
+     }
++    // The nested selectors end here, continue with the outer one.
++    function closeNested() {
++        var outer = stack.pop();
++        if (outer.quot !== null) {
++            if (!selector.startsWith(outer.quot)) {
++                throw new Error("Unmatched quotes in :" + outer.name);
++            }
++            else {
++                selector = selector.substr(1);
++            }
++        }
++        if (!selector.startsWith(")")) {
++            throw new Error("Missing closing parenthesis in :" + outer.name + " (" + selector + ")");
++        }
++        selector = selector.substr(1);
++        subselects = outer.subselects;
++        tokens = outer.tokens;
++    }
+     stripWhitespace(0);
+     while (selector !== "") {
+         var firstChar = selector.charAt(0);
+@@ -168,19 +188,18 @@ function parseSelector(subselects, selector, options) {
+                         var quoted = quotes.has(quot);
+                         selector = selector.substr(quoted ? 2 : 1);
+                         data = [];
+-                        selector = parseSelector(data, selector, options);
+-                        if (quoted) {
+-                            if (!selector.startsWith(quot)) {
+-                                throw new Error("Unmatched quotes in :" + name_3);
+-                            }
+-                            else {
+-                                selector = selector.substr(1);
+-                            }
+-                        }
+-                        if (!selector.startsWith(")")) {
+-                            throw new Error("Missing closing parenthesis in :" + name_3 + " (" + selector + ")");
+-                        }
+-                        selector = selector.substr(1);
++                        tokens.push({ type: "pseudo", name: name_3, data: data });
++                        // Parse the nested selectors in this loop, instead of recursing.
++                        stack.push({
++                            subselects: subselects,
++                            tokens: tokens,
++                            name: name_3,
++                            quot: quoted ? quot : null,
++                        });
++                        subselects = data;
++                        tokens = [];
++                        stripWhitespace(0);
++                        continue;
+                     }
+                     else {
+                         var pos = 1;
+@@ -224,11 +243,18 @@ function parseSelector(subselects, selector, options) {
+                     tokens.pop();
+                 }
+                 addToken(subselects, tokens);
+-                return selector;
++                if (stack.length === 0) {
++                    return selector;
++                }
++                closeNested();
+             }
+         }
+     }
+     addToken(subselects, tokens);
++    if (stack.length > 0) {
++        // The selector ended inside of a nested pseudo, report it.
++        closeNested();
++    }
+     return selector;
+ }
+ function addToken(subselects, tokens) {
 diff --git a/lib/stringify.js b/lib/stringify.js
 index b496ff1..3cffc96 100644
 --- a/lib/stringify.js

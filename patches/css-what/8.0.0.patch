@@ -1,5 +1,5 @@
 diff --git a/dist/parse.js b/dist/parse.js
-index f598b5c..64a14f3 100644
+index f598b5c..444327f 100644
 --- a/dist/parse.js
 +++ b/dist/parse.js
 @@ -1,5 +1,5 @@
@@ -9,6 +9,69 @@ index f598b5c..64a14f3 100644
  const reEscape = /\\([\da-f]{1,6}\s?|(\s)|.)/gi;
  var CharCode;
  (function (CharCode) {
+@@ -218,6 +218,8 @@ function parseSelector(subselects, selector, selectorIndex) {
+     if (selector.length === selectorIndex) {
+         return selectorIndex;
+     }
++    // Enclosing selectors of the nested pseudos (eg. `:is(...)`) being parsed.
++    const stack = [];
+     loop: while (selectorIndex < selector.length) {
+         const firstChar = selector.charCodeAt(selectorIndex);
+         switch (firstChar) {
+@@ -402,12 +404,10 @@ function parseSelector(subselects, selector, selectorIndex) {
+                             throw new Error(`Pseudo-selector ${name} cannot be quoted`);
+                         }
+                         data = [];
+-                        selectorIndex = parseSelector(data, selector, selectorIndex + 1);
+-                        if (selector.charCodeAt(selectorIndex) !==
+-                            CharCode.RightParenthesis) {
++                        stripWhitespace(1);
++                        if (selectorIndex === selector.length) {
+                             throw new Error(`Missing closing parenthesis in :${name} (${selector})`);
+                         }
+-                        selectorIndex += 1;
+                     }
+                     else {
+                         data = readValueWithParenthesis();
+@@ -422,6 +422,12 @@ function parseSelector(subselects, selector, selectorIndex) {
+                     }
+                 }
+                 tokens.push({ type: SelectorType.Pseudo, name, data });
++                if (Array.isArray(data)) {
++                    // Parse the nested selectors in this loop, instead of recursing.
++                    stack.push({ subselects: subselects, tokens: tokens, name: name });
++                    subselects = data;
++                    tokens = [];
++                }
+                 break;
+             }
+             case CharCode.Comma: {
+@@ -460,6 +466,16 @@ function parseSelector(subselects, selector, selectorIndex) {
+                 else if (reName.test(selector.slice(selectorIndex))) {
+                     name = getName(0);
+                 }
++                else if (stack.length > 0 &&
++                    firstChar === CharCode.RightParenthesis) {
++                    // The nested selectors end here, continue with the outer one.
++                    finalizeSubselector();
++                    const outer = stack.pop();
++                    subselects = outer.subselects;
++                    tokens = outer.tokens;
++                    selectorIndex += 1;
++                    break;
++                }
+                 else {
+                     break loop;
+                 }
+@@ -482,5 +498,8 @@ function parseSelector(subselects, selector, selectorIndex) {
+         }
+     }
+     finalizeSubselector();
++    if (stack.length > 0) {
++        throw new Error(`Missing closing parenthesis in :${stack[stack.length - 1].name} (${selector})`);
++    }
+     return selectorIndex;
+ }
 diff --git a/dist/stringify.js b/dist/stringify.js
 index c7978a0..9189900 100644
 --- a/dist/stringify.js
@@ -88,7 +151,7 @@ index c7978a0..9189900 100644
          case SelectorType.Attribute: {
              if (token.name === "id" &&
 diff --git a/src/parse.ts b/src/parse.ts
-index 218ed2d..5cd7e5e 100644
+index 218ed2d..a60eb9b 100644
 --- a/src/parse.ts
 +++ b/src/parse.ts
 @@ -8,7 +8,7 @@ import {
@@ -100,6 +163,90 @@ index 218ed2d..5cd7e5e 100644
  const reEscape = /\\([\da-f]{1,6}\s?|(\s)|.)/gi;
  
  const enum CharCode {
+@@ -287,6 +287,13 @@ function parseSelector(
+         return selectorIndex;
+     }
+ 
++    // Enclosing selectors of the nested pseudos (eg. `:is(...)`) being parsed.
++    const stack: {
++        subselects: Selector[][];
++        tokens: Selector[];
++        name: string;
++    }[] = [];
++
+     loop: while (selectorIndex < selector.length) {
+         const firstChar = selector.charCodeAt(selectorIndex);
+ 
+@@ -522,22 +529,13 @@ function parseSelector(
+                         }
+ 
+                         data = [];
+-                        selectorIndex = parseSelector(
+-                            data,
+-                            selector,
+-                            selectorIndex + 1,
+-                        );
++                        stripWhitespace(1);
+ 
+-                        if (
+-                            selector.charCodeAt(selectorIndex) !==
+-                            CharCode.RightParenthesis
+-                        ) {
++                        if (selectorIndex === selector.length) {
+                             throw new Error(
+                                 `Missing closing parenthesis in :${name} (${selector})`,
+                             );
+                         }
+-
+-                        selectorIndex += 1;
+                     } else {
+                         data = readValueWithParenthesis();
+ 
+@@ -557,6 +555,14 @@ function parseSelector(
+                 }
+ 
+                 tokens.push({ type: SelectorType.Pseudo, name, data });
++
++                if (Array.isArray(data)) {
++                    // Parse the nested selectors in this loop, instead of recursing.
++                    stack.push({ subselects, tokens, name });
++                    subselects = data;
++                    tokens = [];
++                }
++
+                 break;
+             }
+             case CharCode.Comma: {
+@@ -601,6 +607,16 @@ function parseSelector(
+                     }
+                 } else if (reName.test(selector.slice(selectorIndex))) {
+                     name = getName(0);
++                } else if (
++                    stack.length > 0 &&
++                    firstChar === CharCode.RightParenthesis
++                ) {
++                    // The nested selectors end here, continue with the outer one.
++                    finalizeSubselector();
++                    ({ subselects, tokens } = stack[stack.length - 1]);
++                    stack.pop();
++                    selectorIndex += 1;
++                    break;
+                 } else {
+                     break loop;
+                 }
+@@ -631,5 +647,12 @@ function parseSelector(
+     }
+ 
+     finalizeSubselector();
++
++    if (stack.length > 0) {
++        throw new Error(
++            `Missing closing parenthesis in :${stack[stack.length - 1].name} (${selector})`,
++        );
++    }
++
+     return selectorIndex;
+ }
 diff --git a/src/stringify.ts b/src/stringify.ts
 index 227a223..c0e4602 100644
 --- a/src/stringify.ts
