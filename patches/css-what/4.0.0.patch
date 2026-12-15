@@ -1,5 +1,5 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index 786b13e..4173f6e 100644
+index 9f8144c..692209b 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
 @@ -11,4 +11,4 @@
@@ -8,6 +8,54 @@ index 786b13e..4173f6e 100644
 -var reName = /^[^\\#]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\-\u00b0-\uFFFF])+/;
 +var reName = /^[^\\#{}@]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\-\u00b0-\uFFFF])+/;
  var reEscape = /\\([\da-f]{1,6}\s?|(\s)|.)/gi;
+@@ -98,6 +98,8 @@ function parseSelector(subselects, selector, options, selectorIndex) {
+     if (options === void 0) { options = {}; }
+     var tokens = [];
+     var sawWS = false;
++    // Enclosing selectors of the nested pseudos (eg. `:is(...)`) being parsed.
++    var stack = [];
+     function getName(offset) {
+         var match = selector.slice(selectorIndex + offset).match(reName);
+         if (!match) {
+@@ -200,11 +202,13 @@ function parseSelector(subselects, selector, options, selectorIndex) {
+                             throw new Error("Pseudo-selector " + name_3 + " cannot be quoted");
+                         }
+                         data = [];
+-                        selectorIndex = parseSelector(data, selector, options, selectorIndex + 1);
+-                        if (selector.charAt(selectorIndex) !== ")") {
+-                            throw new Error("Missing closing parenthesis in :" + name_3 + " (" + selector + ")");
+-                        }
+-                        selectorIndex += 1;
++                        tokens.push({ type: "pseudo", name: name_3, data: data });
++                        // Parse the nested selectors in this loop, instead of recursing.
++                        stack.push({ subselects: subselects, tokens: tokens, name: name_3 });
++                        subselects = data;
++                        tokens = [];
++                        stripWhitespace(1);
++                        continue;
+                     }
+                     else {
+                         selectorIndex += 1;
+@@ -257,7 +261,18 @@ function parseSelector(subselects, selector, options, selectorIndex) {
+                         tokens.pop();
+                     }
+                     addToken(subselects, tokens);
+-                    return selectorIndex;
++                    if (stack.length === 0) {
++                        return selectorIndex;
++                    }
++                    // The nested selectors end here, continue with the outer one.
++                    var outer = stack.pop();
++                    if (selector.charAt(selectorIndex) !== ")") {
++                        throw new Error("Missing closing parenthesis in :" + outer.name + " (" + selector + ")");
++                    }
++                    selectorIndex += 1;
++                    subselects = outer.subselects;
++                    tokens = outer.tokens;
++                    continue;
+                 }
+                 if (selector.charAt(selectorIndex) === "|") {
+                     namespace = name_4;
 diff --git a/lib/stringify.js b/lib/stringify.js
 index ccd3d6c..f8bdb86 100644
 --- a/lib/stringify.js

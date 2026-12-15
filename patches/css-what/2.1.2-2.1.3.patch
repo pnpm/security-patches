@@ -1,0 +1,100 @@
+diff --git a/index.js b/index.js
+index fdb98c9..483edfd 100644
+--- a/index.js
++++ b/index.js
+@@ -93,6 +93,9 @@ function parseSelector(subselects, selector, options){
+ 		sawWS = false,
+ 		data, firstChar, name, quot;
+ 
++	// Enclosing selectors of the nested pseudos (eg. `:is(...)`) being parsed.
++	var stack = [];
++
+ 	function getName(){
+ 		var sub = selector.match(re_name)[0];
+ 		selector = selector.substr(sub.length);
+@@ -111,6 +114,27 @@ function parseSelector(subselects, selector, options){
+ 		return (slashCount & 1) === 1;
+ 	}
+ 
++	// The nested selectors end here, continue with the outer one.
++	function closeNested(){
++		var outer = stack.pop();
++
++		if(outer.quot !== null){
++			if(selector.charAt(0) !== outer.quot){
++				throw new SyntaxError("unmatched quotes in :" + outer.name);
++			} else {
++				selector = selector.substr(1);
++			}
++		}
++
++		if(selector.charAt(0) !== ")"){
++			throw new SyntaxError("missing closing parenthesis in :" + outer.name + " " + selector);
++		}
++
++		selector = selector.substr(1);
++		subselects = outer.subselects;
++		tokens = outer.tokens;
++	}
++
+ 	stripWhitespace(0);
+ 
+ 	while(selector !== ""){
+@@ -199,21 +223,19 @@ function parseSelector(subselects, selector, options){
+ 						selector = selector.substr(quoted + 1);
+ 
+ 						data = [];
+-						selector = parseSelector(data, selector, options);
+-
+-						if(quoted){
+-							if(selector.charAt(0) !== quot){
+-								throw new SyntaxError("unmatched quotes in :" + name);
+-							} else {
+-								selector = selector.substr(1);
+-							}
+-						}
+-
+-						if(selector.charAt(0) !== ")"){
+-							throw new SyntaxError("missing closing parenthesis in :" + name + " " + selector);
+-						}
+-
+-						selector = selector.substr(1);
++						tokens.push({type: "pseudo", name: name, data: data});
++
++						// Parse the nested selectors in this loop, instead of recursing.
++						stack.push({
++							subselects: subselects,
++							tokens: tokens,
++							name: name,
++							quot: quoted ? quot : null
++						});
++						subselects = data;
++						tokens = [];
++						stripWhitespace(0);
++						continue;
+ 					} else {
+ 						var pos = 1, counter = 1;
+ 
+@@ -255,13 +277,21 @@ function parseSelector(subselects, selector, options){
+ 					tokens.pop();
+ 				}
+ 				addToken(subselects, tokens);
+-				return selector;
++				if(stack.length === 0){
++					return selector;
++				}
++				closeNested();
+ 			}
+ 		}
+ 	}
+ 
+ 	addToken(subselects, tokens);
+ 
++	if(stack.length > 0){
++		// The selector ended inside of a nested pseudo, report it.
++		closeNested();
++	}
++
+ 	return selector;
+ }
+ 
