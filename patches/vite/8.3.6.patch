@@ -1,0 +1,74 @@
+diff --git a/dist/node/chunks/node.js b/dist/node/chunks/node.js
+index f60f0b5..eb66e71 100644
+--- a/dist/node/chunks/node.js
++++ b/dist/node/chunks/node.js
+@@ -29173,7 +29173,7 @@ const perEnvironmentOrWorkerPlugin = (name, overrideEnvConfig, f) => {
+ 	}];
+ };
+ function oxcResolvePlugin(resolveOptions, overrideEnvConfig, isJsPluginContainer = false) {
+-	return [...resolveOptions.optimizeDeps && !resolveOptions.isBuild ? [optimizerResolvePlugin(resolveOptions)] : [], ...perEnvironmentOrWorkerPlugin("vite:resolve-builtin", overrideEnvConfig, (partialEnv, getEnv) => {
++	return [...resolveOptions.optimizeDeps && !resolveOptions.isBuild ? [optimizerResolvePlugin(resolveOptions)] : [], ...perEnvironmentOrWorkerPlugin("vite:resolve-virtual-modules", overrideEnvConfig, (partialEnv) => escapedResolveVirtualModulesPlugin(partialEnv.config.isBundled, resolveOptions.isProduction)), ...perEnvironmentOrWorkerPlugin("vite:resolve-builtin", overrideEnvConfig, (partialEnv, getEnv) => {
+ 		const depsOptimizerEnabled = resolveOptions.optimizeDeps && !resolveOptions.isBuild && !partialEnv.config.isBundled && !isDepOptimizationDisabled(partialEnv.config.optimizeDeps);
+ 		const getDepsOptimizer = () => {
+ 			const env = getEnv();
+@@ -29257,6 +29257,60 @@ function oxcResolvePlugin(resolveOptions, overrideEnvConfig, isJsPluginContainer
+ 		return plugin;
+ 	})];
+ }
++/**
++* The resolve plugin in the Rolldown binary embeds the module id, which is derived
++* from the URL, into the code of the `__vite-browser-external` and
++* `__vite-optional-peer-dep` virtual modules without escaping it (GHSA-p4f5-76q4-ffq7).
++* This plugin runs before the builtin one and loads these modules with the ids escaped,
++* generating the same code as the fixed Rolldown versions. Like the builtin plugin, it
++* matches every id that starts with one of the two prefixes, whatever follows the prefix.
++*/
++function escapedResolveVirtualModulesPlugin(isBundled, isProduction) {
++	return {
++		name: "vite:resolve-virtual-modules",
++		load: {
++			filter: { id: [prefixRegex(browserExternalId), prefixRegex(optionalPeerDepId)] },
++			handler(id) {
++				if (id.startsWith(browserExternalId)) {
++					if (id === browserExternalId) return;
++					if (isProduction) return { code: isBundled ? "module.exports = {}" : "export default {}" };
++					const path = JSON.stringify(id.slice(browserExternalId.length + 1));
++					if (isBundled) return { code: `\
++module.exports = Object.create(new Proxy({}, {
++  get(_, key) {
++    if (
++      key !== '__esModule' &&
++      key !== '__proto__' &&
++      key !== 'constructor' &&
++      key !== 'splice'
++    ) {
++      const path = ${path};
++      throw new Error(\`Module "\${path}" has been externalized for browser compatibility. Cannot access "\${path}.\${key}" in client code.  See https://vite.dev/guide/troubleshooting.html#module-externalized-for-browser-compatibility for more details.\`)
++    }
++  }
++}))` };
++					return { code: `\
++export default new Proxy({}, {
++  get(_, key) {
++    const path = ${path};
++    throw new Error(\`Module "\${path}" has been externalized for browser compatibility. Cannot access "\${path}.\${key}" in client code.  See https://vite.dev/guide/troubleshooting.html#module-externalized-for-browser-compatibility for more details.\`)
++  }
++})` };
++				}
++				if (id.startsWith(optionalPeerDepId)) {
++					const [, peerDepRaw = "", ...parentDepParts] = id.split(":");
++					const peerDep = JSON.stringify(peerDepRaw);
++					const parentDep = JSON.stringify(parentDepParts.join(":"));
++					return { code: `\
++export default {};
++const peerDep = ${peerDep};
++const parentDep = ${parentDep};
++throw new Error(\`Could not resolve "\${peerDep}" imported by "\${parentDep}".${isProduction ? " Is it installed?" : ""}\`)` };
++				}
++			}
++		}
++	};
++}
+ function optimizerResolvePlugin(resolveOptions) {
+ 	const { root, asSrc } = resolveOptions;
+ 	return {
