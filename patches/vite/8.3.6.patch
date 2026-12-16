@@ -1,5 +1,5 @@
 diff --git a/dist/node/chunks/node.js b/dist/node/chunks/node.js
-index f60f0b5..4207aaa 100644
+index f60f0b5..eb66e71 100644
 --- a/dist/node/chunks/node.js
 +++ b/dist/node/chunks/node.js
 @@ -29173,7 +29173,7 @@ const perEnvironmentOrWorkerPlugin = (name, overrideEnvConfig, f) => {
@@ -11,24 +11,26 @@ index f60f0b5..4207aaa 100644
  		const depsOptimizerEnabled = resolveOptions.optimizeDeps && !resolveOptions.isBuild && !partialEnv.config.isBundled && !isDepOptimizationDisabled(partialEnv.config.optimizeDeps);
  		const getDepsOptimizer = () => {
  			const env = getEnv();
-@@ -29257,6 +29257,59 @@ function oxcResolvePlugin(resolveOptions, overrideEnvConfig, isJsPluginContainer
+@@ -29257,6 +29257,60 @@ function oxcResolvePlugin(resolveOptions, overrideEnvConfig, isJsPluginContainer
  		return plugin;
  	})];
  }
 +/**
 +* The resolve plugin in the Rolldown binary embeds the module id, which is derived
-+* from the URL, into the code of the `__vite-browser-external:` and
-+* `__vite-optional-peer-dep:` virtual modules without escaping it (GHSA-p4f5-76q4-ffq7).
++* from the URL, into the code of the `__vite-browser-external` and
++* `__vite-optional-peer-dep` virtual modules without escaping it (GHSA-p4f5-76q4-ffq7).
 +* This plugin runs before the builtin one and loads these modules with the ids escaped,
-+* generating the same code as the fixed Rolldown versions.
++* generating the same code as the fixed Rolldown versions. Like the builtin plugin, it
++* matches every id that starts with one of the two prefixes, whatever follows the prefix.
 +*/
 +function escapedResolveVirtualModulesPlugin(isBundled, isProduction) {
 +	return {
 +		name: "vite:resolve-virtual-modules",
 +		load: {
-+			filter: { id: [prefixRegex(`${browserExternalId}:`), prefixRegex(`${optionalPeerDepId}:`)] },
++			filter: { id: [prefixRegex(browserExternalId), prefixRegex(optionalPeerDepId)] },
 +			handler(id) {
-+				if (id.startsWith(`${browserExternalId}:`)) {
++				if (id.startsWith(browserExternalId)) {
++					if (id === browserExternalId) return;
 +					if (isProduction) return { code: isBundled ? "module.exports = {}" : "export default {}" };
 +					const path = JSON.stringify(id.slice(browserExternalId.length + 1));
 +					if (isBundled) return { code: `\
@@ -53,11 +55,10 @@ index f60f0b5..4207aaa 100644
 +  }
 +})` };
 +				}
-+				if (id.startsWith(`${optionalPeerDepId}:`)) {
-+					const rest = id.slice(optionalPeerDepId.length + 1);
-+					const peerDepEnd = rest.indexOf(":");
-+					const peerDep = JSON.stringify(peerDepEnd === -1 ? rest : rest.slice(0, peerDepEnd));
-+					const parentDep = JSON.stringify(peerDepEnd === -1 ? "" : rest.slice(peerDepEnd + 1));
++				if (id.startsWith(optionalPeerDepId)) {
++					const [, peerDepRaw = "", ...parentDepParts] = id.split(":");
++					const peerDep = JSON.stringify(peerDepRaw);
++					const parentDep = JSON.stringify(parentDepParts.join(":"));
 +					return { code: `\
 +export default {};
 +const peerDep = ${peerDep};
