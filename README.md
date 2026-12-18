@@ -1,6 +1,6 @@
 # @pnpm/security-patches
 
-Security patches for vulnerable npm package versions, distributed as a static [pnpm config dependency](https://pnpm.io/config-dependencies) without `pnpmfile` hooks.
+Security patches for vulnerable npm package versions, distributed as a static [pnpm config dependency](https://pnpm.io/config-dependencies).
 
 The patches are written and maintained by the pnpm maintainers using automated agents. Pull requests from outside contributors are not accepted; to request a patch for an advisory, open an issue.
 
