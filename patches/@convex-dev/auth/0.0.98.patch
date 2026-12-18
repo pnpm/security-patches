@@ -1,0 +1,144 @@
+diff --git a/dist/server/implementation/index.js b/dist/server/implementation/index.js
+index 107e1b0..4493723 100644
+--- a/dist/server/implementation/index.js
++++ b/dist/server/implementation/index.js
+@@ -358,7 +358,14 @@ export async function getAuthUserId(ctx) {
+  */
+ export async function createAccount(ctx, args) {
+     const actionCtx = ctx;
+-    return await callCreateAccountFromCredentials(actionCtx, args);
++    const result = await callCreateAccountFromCredentials(actionCtx, args);
++    if (result === "AccountAlreadyExists") {
++        throw new Error(`Account ${args.account.id} already exists`);
++    }
++    if (result === "TooManyFailedAttempts") {
++        throw new Error(`Sign-up refused for existing account ${args.account.id}: too many failed attempts`);
++    }
++    return result;
+ }
+ /**
+  * Use this function from a
+diff --git a/dist/server/implementation/mutations/createAccountFromCredentials.d.ts b/dist/server/implementation/mutations/createAccountFromCredentials.d.ts
+index c246bb3..8f1cf3e 100644
+--- a/dist/server/implementation/mutations/createAccountFromCredentials.d.ts
++++ b/dist/server/implementation/mutations/createAccountFromCredentials.d.ts
+@@ -23,7 +23,7 @@ export declare const createAccountFromCredentialsArgs: import("convex/values").V
+     shouldLinkViaEmail: import("convex/values").VBoolean<boolean | undefined, "optional">;
+     shouldLinkViaPhone: import("convex/values").VBoolean<boolean | undefined, "optional">;
+ }, "required", "profile" | "account" | "provider" | `profile.${string}` | "shouldLinkViaEmail" | "shouldLinkViaPhone" | "account.id" | "account.secret">;
+-type ReturnType = {
++type ReturnType = "AccountAlreadyExists" | "TooManyFailedAttempts" | {
+     account: Doc<"authAccounts">;
+     user: Doc<"users">;
+ };
+diff --git a/dist/server/implementation/mutations/createAccountFromCredentials.js b/dist/server/implementation/mutations/createAccountFromCredentials.js
+index e4551df..66be0e8 100644
+--- a/dist/server/implementation/mutations/createAccountFromCredentials.js
++++ b/dist/server/implementation/mutations/createAccountFromCredentials.js
+@@ -1,5 +1,6 @@
+ import { v } from "convex/values";
+ import * as Provider from "../provider.js";
++import { isSignInRateLimited, recordFailedSignIn, resetSignInRateLimit, } from "../rateLimit.js";
+ import { upsertUserAndAccount } from "../users.js";
+ import { getAuthSessionId } from "../sessions.js";
+ import { LOG_LEVELS, logWithLevel, maybeRedact } from "../utils.js";
+@@ -25,9 +26,15 @@ export async function createAccountFromCredentialsImpl(ctx, args, getProviderOrT
+         .withIndex("providerAndAccountId", (q) => q.eq("provider", provider.id).eq("providerAccountId", account.id))
+         .unique();
+     if (existingAccount !== null) {
+-        if (account.secret !== undefined &&
+-            !(await Provider.verify(provider, account.secret, existingAccount.secret ?? ""))) {
+-            throw new Error(`Account ${account.id} already exists`);
++        if (account.secret !== undefined) {
++            if (await isSignInRateLimited(ctx, existingAccount._id, config)) {
++                return "TooManyFailedAttempts";
++            }
++            if (!(await Provider.verify(provider, account.secret, existingAccount.secret ?? ""))) {
++                await recordFailedSignIn(ctx, existingAccount._id, config);
++                return "AccountAlreadyExists";
++            }
++            await resetSignInRateLimit(ctx, existingAccount._id);
+         }
+         return {
+             account: existingAccount,
+diff --git a/src/server/implementation/index.ts b/src/server/implementation/index.ts
+index 3cb4bfc..27cdeaa 100644
+--- a/src/server/implementation/index.ts
++++ b/src/server/implementation/index.ts
+@@ -555,7 +555,16 @@ export async function createAccount<
+   user: GenericDoc<DataModel, "users">;
+ }> {
+   const actionCtx = ctx as unknown as ActionCtx;
+-  return await callCreateAccountFromCredentials(actionCtx, args);
++  const result = await callCreateAccountFromCredentials(actionCtx, args);
++  if (result === "AccountAlreadyExists") {
++    throw new Error(`Account ${args.account.id} already exists`);
++  }
++  if (result === "TooManyFailedAttempts") {
++    throw new Error(
++      `Sign-up refused for existing account ${args.account.id}: too many failed attempts`,
++    );
++  }
++  return result;
+ }
+ 
+ /**
+diff --git a/src/server/implementation/mutations/createAccountFromCredentials.ts b/src/server/implementation/mutations/createAccountFromCredentials.ts
+index 3d93a27..a8d5be2 100644
+--- a/src/server/implementation/mutations/createAccountFromCredentials.ts
++++ b/src/server/implementation/mutations/createAccountFromCredentials.ts
+@@ -1,6 +1,11 @@
+ import { Infer, v } from "convex/values";
+ import { ActionCtx, Doc, MutationCtx } from "../types.js";
+ import * as Provider from "../provider.js";
++import {
++  isSignInRateLimited,
++  recordFailedSignIn,
++  resetSignInRateLimit,
++} from "../rateLimit.js";
+ import { ConvexCredentialsConfig } from "../../types.js";
+ import { upsertUserAndAccount } from "../users.js";
+ import { getAuthSessionId } from "../sessions.js";
+@@ -14,7 +19,10 @@ export const createAccountFromCredentialsArgs = v.object({
+   shouldLinkViaPhone: v.optional(v.boolean()),
+ });
+ 
+-type ReturnType = { account: Doc<"authAccounts">; user: Doc<"users"> };
++type ReturnType =
++  | "AccountAlreadyExists"
++  | "TooManyFailedAttempts"
++  | { account: Doc<"authAccounts">; user: Doc<"users"> };
+ 
+ export async function createAccountFromCredentialsImpl(
+   ctx: MutationCtx,
+@@ -44,15 +52,21 @@ export async function createAccountFromCredentialsImpl(
+     )
+     .unique();
+   if (existingAccount !== null) {
+-    if (
+-      account.secret !== undefined &&
+-      !(await Provider.verify(
+-        provider,
+-        account.secret,
+-        existingAccount.secret ?? "",
+-      ))
+-    ) {
+-      throw new Error(`Account ${account.id} already exists`);
++    if (account.secret !== undefined) {
++      if (await isSignInRateLimited(ctx, existingAccount._id, config)) {
++        return "TooManyFailedAttempts";
++      }
++      if (
++        !(await Provider.verify(
++          provider,
++          account.secret,
++          existingAccount.secret ?? "",
++        ))
++      ) {
++        await recordFailedSignIn(ctx, existingAccount._id, config);
++        return "AccountAlreadyExists";
++      }
++      await resetSignInRateLimit(ctx, existingAccount._id);
+     }
+     return {
+       account: existingAccount,
