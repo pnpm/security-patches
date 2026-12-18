@@ -61,6 +61,73 @@ index e4551df..66be0e8 100644
          }
          return {
              account: existingAccount,
+diff --git a/dist/server/implementation/mutations/createVerificationCode.js b/dist/server/implementation/mutations/createVerificationCode.js
+index 5ea1066..36f2ad6 100644
+--- a/dist/server/implementation/mutations/createVerificationCode.js
++++ b/dist/server/implementation/mutations/createVerificationCode.js
+@@ -17,22 +17,27 @@ export async function createVerificationCodeImpl(ctx, args, getProviderOrThrow,
+         code: "<redacted>",
+     });
+     const { email, phone, code, expirationTime, provider: providerId, accountId: existingAccountId, allowExtraProviders, } = args;
++    const provider = getProviderOrThrow(providerId, allowExtraProviders);
++    if (provider.type !== "email" && provider.type !== "phone") {
++        throw new Error(`Provider "${providerId}" does not send verification codes`);
++    }
++    const identifier = provider.type === "email" ? email : phone;
++    if (identifier === undefined) {
++        throw new Error(`Missing \`${provider.type}\` param for provider "${providerId}"`);
++    }
+     const existingAccount = existingAccountId !== undefined
+         ? await getAccountOrThrow(ctx, existingAccountId)
+         : await ctx.db
+             .query("authAccounts")
+-            .withIndex("providerAndAccountId", (q) => q
+-            .eq("provider", providerId)
+-            .eq("providerAccountId", email ?? phone))
++            .withIndex("providerAndAccountId", (q) => q.eq("provider", providerId).eq("providerAccountId", identifier))
+             .unique();
+-    const provider = getProviderOrThrow(providerId, allowExtraProviders);
+     const { accountId } = await upsertUserAndAccount(ctx, await getAuthSessionId(ctx), existingAccount !== null
+         ? { existingAccount }
+-        : { providerAccountId: email ?? phone }, provider.type === "email"
+-        ? { type: "email", provider, profile: { email: email } }
+-        : { type: "phone", provider, profile: { phone: phone } }, config);
+-    await generateUniqueVerificationCode(ctx, accountId, providerId, code, expirationTime, { email, phone });
+-    return email ?? phone;
++        : { providerAccountId: identifier }, provider.type === "email"
++        ? { type: "email", provider, profile: { email: identifier } }
++        : { type: "phone", provider, profile: { phone: identifier } }, config);
++    await generateUniqueVerificationCode(ctx, accountId, providerId, code, expirationTime, provider.type === "email" ? { email: identifier } : { phone: identifier });
++    return identifier;
+ }
+ export const callCreateVerificationCode = async (ctx, args) => {
+     return ctx.runMutation("auth:store", {
+diff --git a/dist/server/implementation/mutations/verifyCodeAndSignIn.js b/dist/server/implementation/mutations/verifyCodeAndSignIn.js
+index 39f4cd2..b9812de 100644
+--- a/dist/server/implementation/mutations/verifyCodeAndSignIn.js
++++ b/dist/server/implementation/mutations/verifyCodeAndSignIn.js
+@@ -96,7 +96,7 @@ methodProviderId, getProviderOrThrow, allowExtraProviders, config, sessionId) {
+             "Modify its `generateVerificationToken` to generate codes with more entropy.");
+         return null;
+     }
+-    const { accountId, emailVerified, phoneVerified } = verificationCode;
++    const { accountId } = verificationCode;
+     const account = await ctx.db.get(accountId);
+     if (account === null) {
+         // Unusual: the account was deleted between code issuance and redemption.
+@@ -139,6 +139,12 @@ methodProviderId, getProviderOrThrow, allowExtraProviders, config, sessionId) {
+         logWithLevel(LOG_LEVELS.WARN, `Provider "${account.provider}" for this account is not configured`);
+         return null;
+     }
++    const emailVerified = methodProvider.type === "email"
++        ? verificationCode.emailVerified
++        : undefined;
++    const phoneVerified = methodProvider.type === "phone"
++        ? verificationCode.phoneVerified
++        : undefined;
+     // Every check passed, so consume the code.
+     await ctx.db.delete(verificationCode._id);
+     let userId = account.userId;
 diff --git a/src/server/implementation/index.ts b/src/server/implementation/index.ts
 index 3cb4bfc..27cdeaa 100644
 --- a/src/server/implementation/index.ts
@@ -142,3 +209,102 @@ index 3d93a27..a8d5be2 100644
      }
      return {
        account: existingAccount,
+diff --git a/src/server/implementation/mutations/createVerificationCode.ts b/src/server/implementation/mutations/createVerificationCode.ts
+index e075377..2b98f51 100644
+--- a/src/server/implementation/mutations/createVerificationCode.ts
++++ b/src/server/implementation/mutations/createVerificationCode.ts
+@@ -1,7 +1,6 @@
+ import { GenericId, Infer, v } from "convex/values";
+ import { ActionCtx, MutationCtx } from "../types.js";
+ import * as Provider from "../provider.js";
+-import { EmailConfig, PhoneConfig } from "../../types.js";
+ import { getAccountOrThrow, upsertUserAndAccount } from "../users.js";
+ import { getAuthSessionId } from "../sessions.js";
+ import { LOG_LEVELS, logWithLevel, sha256 } from "../utils.js";
+@@ -37,30 +36,37 @@ export async function createVerificationCodeImpl(
+     accountId: existingAccountId,
+     allowExtraProviders,
+   } = args;
++  const provider = getProviderOrThrow(providerId, allowExtraProviders);
++  if (provider.type !== "email" && provider.type !== "phone") {
++    throw new Error(
++      `Provider "${providerId}" does not send verification codes`,
++    );
++  }
++  const identifier = provider.type === "email" ? email : phone;
++  if (identifier === undefined) {
++    throw new Error(
++      `Missing \`${provider.type}\` param for provider "${providerId}"`,
++    );
++  }
+   const existingAccount =
+     existingAccountId !== undefined
+       ? await getAccountOrThrow(ctx, existingAccountId)
+       : await ctx.db
+           .query("authAccounts")
+           .withIndex("providerAndAccountId", (q) =>
+-            q
+-              .eq("provider", providerId)
+-              .eq("providerAccountId", email ?? phone!),
++            q.eq("provider", providerId).eq("providerAccountId", identifier),
+           )
+           .unique();
+ 
+-  const provider = getProviderOrThrow(providerId, allowExtraProviders) as
+-    | EmailConfig
+-    | PhoneConfig;
+   const { accountId } = await upsertUserAndAccount(
+     ctx,
+     await getAuthSessionId(ctx),
+     existingAccount !== null
+       ? { existingAccount }
+-      : { providerAccountId: email ?? phone! },
++      : { providerAccountId: identifier },
+     provider.type === "email"
+-      ? { type: "email", provider, profile: { email: email! } }
+-      : { type: "phone", provider, profile: { phone: phone! } },
++      ? { type: "email", provider, profile: { email: identifier } }
++      : { type: "phone", provider, profile: { phone: identifier } },
+     config,
+   );
+   await generateUniqueVerificationCode(
+@@ -69,9 +75,9 @@ export async function createVerificationCodeImpl(
+     providerId,
+     code,
+     expirationTime,
+-    { email, phone },
++    provider.type === "email" ? { email: identifier } : { phone: identifier },
+   );
+-  return email ?? phone!;
++  return identifier;
+ }
+ 
+ export const callCreateVerificationCode = async (
+diff --git a/src/server/implementation/mutations/verifyCodeAndSignIn.ts b/src/server/implementation/mutations/verifyCodeAndSignIn.ts
+index 089d10b..48e9f1c 100644
+--- a/src/server/implementation/mutations/verifyCodeAndSignIn.ts
++++ b/src/server/implementation/mutations/verifyCodeAndSignIn.ts
+@@ -159,7 +159,7 @@ async function verifyCodeOnly(
+     );
+     return null;
+   }
+-  const { accountId, emailVerified, phoneVerified } = verificationCode;
++  const { accountId } = verificationCode;
+   const account = await ctx.db.get(accountId);
+   if (account === null) {
+     // Unusual: the account was deleted between code issuance and redemption.
+@@ -231,6 +231,14 @@ async function verifyCodeOnly(
+     );
+     return null;
+   }
++  const emailVerified =
++    methodProvider.type === "email"
++      ? verificationCode.emailVerified
++      : undefined;
++  const phoneVerified =
++    methodProvider.type === "phone"
++      ? verificationCode.phoneVerified
++      : undefined;
+   // Every check passed, so consume the code.
+   await ctx.db.delete(verificationCode._id);
+   let userId = account.userId;
