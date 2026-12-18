@@ -1,0 +1,398 @@
+diff --git a/dist/server/implementation/index.d.ts b/dist/server/implementation/index.d.ts
+index c2fb265..fc3c9bd 100644
+--- a/dist/server/implementation/index.d.ts
++++ b/dist/server/implementation/index.d.ts
+@@ -137,6 +137,7 @@ export declare function convexAuth(config_: ConvexAuthConfig): {
+             refreshToken: string;
+         } | {
+             provider?: string | undefined;
++            accountId?: GenericId<"authAccounts"> | undefined;
+             verifier?: string | undefined;
+             type: "verifyCodeAndSignIn";
+             generateTokens: boolean;
+diff --git a/dist/server/implementation/mutations/index.d.ts b/dist/server/implementation/mutations/index.d.ts
+index 7aa2173..cfc7f7d 100644
+--- a/dist/server/implementation/mutations/index.d.ts
++++ b/dist/server/implementation/mutations/index.d.ts
+@@ -26,6 +26,7 @@ export declare const storeArgs: import("convex/values").VObject<{
+         refreshToken: string;
+     } | {
+         provider?: string | undefined;
++        accountId?: import("convex/values").GenericId<"authAccounts"> | undefined;
+         verifier?: string | undefined;
+         type: "verifyCodeAndSignIn";
+         generateTokens: boolean;
+@@ -94,6 +95,7 @@ export declare const storeArgs: import("convex/values").VObject<{
+         refreshToken: string;
+     } | {
+         provider?: string | undefined;
++        accountId?: import("convex/values").GenericId<"authAccounts"> | undefined;
+         verifier?: string | undefined;
+         type: "verifyCodeAndSignIn";
+         generateTokens: boolean;
+@@ -170,6 +172,7 @@ export declare const storeArgs: import("convex/values").VObject<{
+         type: import("convex/values").VLiteral<"refreshSession", "required">;
+     }, "required", "type" | "refreshToken">, import("convex/values").VObject<{
+         provider?: string | undefined;
++        accountId?: import("convex/values").GenericId<"authAccounts"> | undefined;
+         verifier?: string | undefined;
+         type: "verifyCodeAndSignIn";
+         generateTokens: boolean;
+@@ -179,10 +182,11 @@ export declare const storeArgs: import("convex/values").VObject<{
+         params: import("convex/values").VAny<any, "required", string>;
+         provider: import("convex/values").VString<string | undefined, "optional">;
+         verifier: import("convex/values").VString<string | undefined, "optional">;
++        accountId: import("convex/values").VId<import("convex/values").GenericId<"authAccounts"> | undefined, "optional">;
+         generateTokens: import("convex/values").VBoolean<boolean, "required">;
+         allowExtraProviders: import("convex/values").VBoolean<boolean, "required">;
+         type: import("convex/values").VLiteral<"verifyCodeAndSignIn", "required">;
+-    }, "required", "type" | "provider" | "verifier" | "generateTokens" | "params" | "allowExtraProviders" | `params.${string}`>, import("convex/values").VObject<{
++    }, "required", "type" | "provider" | "accountId" | "verifier" | "generateTokens" | "params" | "allowExtraProviders" | `params.${string}`>, import("convex/values").VObject<{
+         type: "verifier";
+     }, {
+         type: import("convex/values").VLiteral<"verifier", "required">;
+diff --git a/dist/server/implementation/mutations/refreshSession.js b/dist/server/implementation/mutations/refreshSession.js
+index a4e850f..116c251 100644
+--- a/dist/server/implementation/mutations/refreshSession.js
++++ b/dist/server/implementation/mutations/refreshSession.js
+@@ -7,8 +7,14 @@ export const refreshSessionArgs = v.object({
+ });
+ export async function refreshSessionImpl(ctx, args, getProviderOrThrow, config) {
+     const { refreshToken } = args;
+-    const { refreshTokenId, sessionId: tokenSessionId } = parseRefreshToken(refreshToken);
+-    logWithLevel("DEBUG", `refreshSessionImpl args: Token ID: ${maybeRedact(refreshTokenId)} Session ID: ${maybeRedact(tokenSessionId)}`);
++    const { refreshTokenId: parsedRefreshTokenId, sessionId: parsedSessionId } = parseRefreshToken(refreshToken);
++    logWithLevel("DEBUG", `refreshSessionImpl args: Token ID: ${maybeRedact(parsedRefreshTokenId)} Session ID: ${maybeRedact(parsedSessionId)}`);
++    const refreshTokenId = ctx.db.normalizeId("authRefreshTokens", parsedRefreshTokenId);
++    const tokenSessionId = ctx.db.normalizeId("authSessions", parsedSessionId);
++    if (refreshTokenId === null || tokenSessionId === null) {
++        logWithLevel("INFO", "Invalid refresh token");
++        return null;
++    }
+     const validationResult = await refreshTokenIfValid(ctx, refreshTokenId, tokenSessionId);
+     if (validationResult === null) {
+         // Replicating `deleteSession` but ensuring that we delete both the session
+diff --git a/dist/server/implementation/mutations/verifierSignature.js b/dist/server/implementation/mutations/verifierSignature.js
+index 95e96c3..9a644d9 100644
+--- a/dist/server/implementation/mutations/verifierSignature.js
++++ b/dist/server/implementation/mutations/verifierSignature.js
+@@ -5,7 +5,8 @@ export const verifierSignatureArgs = v.object({
+ });
+ export async function verifierSignatureImpl(ctx, args) {
+     const { verifier, signature } = args;
+-    const verifierDoc = await ctx.db.get(verifier);
++    const verifierId = ctx.db.normalizeId("authVerifiers", verifier);
++    const verifierDoc = verifierId === null ? null : await ctx.db.get(verifierId);
+     if (verifierDoc === null) {
+         throw new Error("Invalid verifier");
+     }
+diff --git a/dist/server/implementation/mutations/verifyCodeAndSignIn.d.ts b/dist/server/implementation/mutations/verifyCodeAndSignIn.d.ts
+index dae2e59..fb2e0a5 100644
+--- a/dist/server/implementation/mutations/verifyCodeAndSignIn.d.ts
++++ b/dist/server/implementation/mutations/verifyCodeAndSignIn.d.ts
+@@ -1,8 +1,9 @@
+-import { Infer } from "convex/values";
++import { GenericId, Infer } from "convex/values";
+ import { ActionCtx, MutationCtx, SessionInfo } from "../types.js";
+ import * as Provider from "../provider.js";
+ export declare const verifyCodeAndSignInArgs: import("convex/values").VObject<{
+     provider?: string | undefined;
++    accountId?: GenericId<"authAccounts"> | undefined;
+     verifier?: string | undefined;
+     generateTokens: boolean;
+     params: any;
+@@ -11,9 +12,10 @@ export declare const verifyCodeAndSignInArgs: import("convex/values").VObject<{
+     params: import("convex/values").VAny<any, "required", string>;
+     provider: import("convex/values").VString<string | undefined, "optional">;
+     verifier: import("convex/values").VString<string | undefined, "optional">;
++    accountId: import("convex/values").VId<GenericId<"authAccounts"> | undefined, "optional">;
+     generateTokens: import("convex/values").VBoolean<boolean, "required">;
+     allowExtraProviders: import("convex/values").VBoolean<boolean, "required">;
+-}, "required", "provider" | "verifier" | "generateTokens" | "params" | "allowExtraProviders" | `params.${string}`>;
++}, "required", "provider" | "accountId" | "verifier" | "generateTokens" | "params" | "allowExtraProviders" | `params.${string}`>;
+ type ReturnType = null | SessionInfo;
+ export declare function verifyCodeAndSignInImpl(ctx: MutationCtx, args: Infer<typeof verifyCodeAndSignInArgs>, getProviderOrThrow: Provider.GetProviderOrThrowFunc, config: Provider.Config): Promise<ReturnType>;
+ export declare const callVerifyCodeAndSignIn: (ctx: ActionCtx, args: Infer<typeof verifyCodeAndSignInArgs>) => Promise<ReturnType>;
+diff --git a/dist/server/implementation/mutations/verifyCodeAndSignIn.js b/dist/server/implementation/mutations/verifyCodeAndSignIn.js
+index 7fe5cfa..39f4cd2 100644
+--- a/dist/server/implementation/mutations/verifyCodeAndSignIn.js
++++ b/dist/server/implementation/mutations/verifyCodeAndSignIn.js
+@@ -8,9 +8,11 @@ export const verifyCodeAndSignInArgs = v.object({
+     params: v.any(),
+     provider: v.optional(v.string()),
+     verifier: v.optional(v.string()),
++    accountId: v.optional(v.id("authAccounts")),
+     generateTokens: v.boolean(),
+     allowExtraProviders: v.boolean(),
+ });
++const MIN_HIGH_ENTROPY_CODE_LENGTH = 20;
+ export async function verifyCodeAndSignInImpl(ctx, args, getProviderOrThrow, config) {
+     logWithLevel(LOG_LEVELS.DEBUG, "verifyCodeAndSignInImpl args:", {
+         params: { email: args.params.email, phone: args.params.phone },
+@@ -62,6 +64,7 @@ async function verifyCodeOnly(ctx, args,
+  */
+ methodProviderId, getProviderOrThrow, allowExtraProviders, config, sessionId) {
+     const { params, verifier } = args;
++    const identifier = params.email ?? params.phone;
+     const codeHash = await sha256(params.code);
+     const verificationCode = await ctx.db
+         .query("authVerificationCodes")
+@@ -85,6 +88,14 @@ methodProviderId, getProviderOrThrow, allowExtraProviders, config, sessionId) {
+         await ctx.db.delete(verificationCode._id);
+         return null;
+     }
++    if (args.accountId === undefined &&
++        identifier === undefined &&
++        verificationCode.verifier === undefined &&
++        params.code.length < MIN_HIGH_ENTROPY_CODE_LENGTH) {
++        logWithLevel(LOG_LEVELS.ERROR, `Low-entropy verification code used for provider "${verificationCode.provider}". ` +
++            "Modify its `generateVerificationToken` to generate codes with more entropy.");
++        return null;
++    }
+     const { accountId, emailVerified, phoneVerified } = verificationCode;
+     const account = await ctx.db.get(accountId);
+     if (account === null) {
+@@ -92,6 +103,14 @@ methodProviderId, getProviderOrThrow, allowExtraProviders, config, sessionId) {
+         logWithLevel(LOG_LEVELS.WARN, "Account associated with this email has been deleted");
+         return null;
+     }
++    if (args.accountId !== undefined && args.accountId !== accountId) {
++        return null;
++    }
++    if (args.accountId === undefined &&
++        identifier !== undefined &&
++        account.providerAccountId !== identifier) {
++        return null;
++    }
+     if (methodProviderId !== null &&
+         verificationCode.provider !== methodProviderId) {
+         // Unusual: client redeemed a code against a different provider than issued it.
+diff --git a/dist/server/implementation/refreshTokens.d.ts b/dist/server/implementation/refreshTokens.d.ts
+index de0ed05..c86cb72 100644
+--- a/dist/server/implementation/refreshTokens.d.ts
++++ b/dist/server/implementation/refreshTokens.d.ts
+@@ -5,8 +5,8 @@ export declare const REFRESH_TOKEN_REUSE_WINDOW_MS: number;
+ export declare function createRefreshToken(ctx: MutationCtx, config: ConvexAuthConfig, sessionId: GenericId<"authSessions">, parentRefreshTokenId: GenericId<"authRefreshTokens"> | null): Promise<GenericId<"authRefreshTokens">>;
+ export declare const formatRefreshToken: (refreshTokenId: GenericId<"authRefreshTokens">, sessionId: GenericId<"authSessions">) => string;
+ export declare const parseRefreshToken: (refreshToken: string) => {
+-    refreshTokenId: GenericId<"authRefreshTokens">;
+-    sessionId: GenericId<"authSessions">;
++    refreshTokenId: string;
++    sessionId: string;
+ };
+ /**
+  * Mark all refresh tokens descending from the given refresh token as invalid immediately.
+@@ -18,7 +18,7 @@ export declare const parseRefreshToken: (refreshToken: string) => {
+  */
+ export declare function invalidateRefreshTokensInSubtree(ctx: MutationCtx, refreshToken: Doc<"authRefreshTokens">): Promise<Doc<"authRefreshTokens">[]>;
+ export declare function deleteAllRefreshTokens(ctx: MutationCtx, sessionId: GenericId<"authSessions">): Promise<void>;
+-export declare function refreshTokenIfValid(ctx: MutationCtx, refreshTokenId: string, tokenSessionId: string): Promise<{
++export declare function refreshTokenIfValid(ctx: MutationCtx, refreshTokenId: GenericId<"authRefreshTokens">, tokenSessionId: GenericId<"authSessions">): Promise<{
+     session: {
+         _id: GenericId<"authSessions">;
+         _creationTime: number;
+diff --git a/dist/server/implementation/refreshTokens.js b/dist/server/implementation/refreshTokens.js
+index eaef8bd..cc9b8ff 100644
+--- a/dist/server/implementation/refreshTokens.js
++++ b/dist/server/implementation/refreshTokens.js
+@@ -21,10 +21,7 @@ export const parseRefreshToken = (refreshToken) => {
+     if (!refreshTokenId || !sessionId) {
+         throw new Error(`Can't parse refresh token: ${maybeRedact(refreshToken)}`);
+     }
+-    return {
+-        refreshTokenId: refreshTokenId,
+-        sessionId: sessionId,
+-    };
++    return { refreshTokenId, sessionId };
+ };
+ /**
+  * Mark all refresh tokens descending from the given refresh token as invalid immediately.
+diff --git a/dist/server/implementation/signIn.js b/dist/server/implementation/signIn.js
+index 9b76310..804444a 100644
+--- a/dist/server/implementation/signIn.js
++++ b/dist/server/implementation/signIn.js
+@@ -42,6 +42,7 @@ async function handleEmailAndPhoneProvider(ctx, provider, args, options) {
+         const result = await callVerifyCodeAndSignIn(ctx, {
+             params: args.params,
+             provider: provider.id,
++            accountId: args.accountId,
+             generateTokens: options.generateTokens,
+             allowExtraProviders: options.allowExtraProviders,
+         });
+diff --git a/src/server/implementation/mutations/refreshSession.ts b/src/server/implementation/mutations/refreshSession.ts
+index 42f5057..38c79bc 100644
+--- a/src/server/implementation/mutations/refreshSession.ts
++++ b/src/server/implementation/mutations/refreshSession.ts
+@@ -28,14 +28,23 @@ export async function refreshSessionImpl(
+   config: Provider.Config,
+ ): Promise<ReturnType> {
+   const { refreshToken } = args;
+-  const { refreshTokenId, sessionId: tokenSessionId } =
++  const { refreshTokenId: parsedRefreshTokenId, sessionId: parsedSessionId } =
+     parseRefreshToken(refreshToken);
+   logWithLevel(
+     "DEBUG",
+-    `refreshSessionImpl args: Token ID: ${maybeRedact(refreshTokenId)} Session ID: ${maybeRedact(
+-      tokenSessionId,
++    `refreshSessionImpl args: Token ID: ${maybeRedact(parsedRefreshTokenId)} Session ID: ${maybeRedact(
++      parsedSessionId,
+     )}`,
+   );
++  const refreshTokenId = ctx.db.normalizeId(
++    "authRefreshTokens",
++    parsedRefreshTokenId,
++  );
++  const tokenSessionId = ctx.db.normalizeId("authSessions", parsedSessionId);
++  if (refreshTokenId === null || tokenSessionId === null) {
++    logWithLevel("INFO", "Invalid refresh token");
++    return null;
++  }
+   const validationResult = await refreshTokenIfValid(
+     ctx,
+     refreshTokenId,
+diff --git a/src/server/implementation/mutations/verifierSignature.ts b/src/server/implementation/mutations/verifierSignature.ts
+index 9bd5eb5..39ec878 100644
+--- a/src/server/implementation/mutations/verifierSignature.ts
++++ b/src/server/implementation/mutations/verifierSignature.ts
+@@ -1,4 +1,4 @@
+-import { GenericId, Infer, v } from "convex/values";
++import { Infer, v } from "convex/values";
+ import { ActionCtx, MutationCtx } from "../types.js";
+ 
+ export const verifierSignatureArgs = v.object({
+@@ -13,7 +13,8 @@ export async function verifierSignatureImpl(
+   args: Infer<typeof verifierSignatureArgs>,
+ ): Promise<ReturnType> {
+   const { verifier, signature } = args;
+-  const verifierDoc = await ctx.db.get(verifier as GenericId<"authVerifiers">);
++  const verifierId = ctx.db.normalizeId("authVerifiers", verifier);
++  const verifierDoc = verifierId === null ? null : await ctx.db.get(verifierId);
+   if (verifierDoc === null) {
+     throw new Error("Invalid verifier");
+   }
+diff --git a/src/server/implementation/mutations/verifyCodeAndSignIn.ts b/src/server/implementation/mutations/verifyCodeAndSignIn.ts
+index 9117b80..089d10b 100644
+--- a/src/server/implementation/mutations/verifyCodeAndSignIn.ts
++++ b/src/server/implementation/mutations/verifyCodeAndSignIn.ts
+@@ -19,12 +19,15 @@ export const verifyCodeAndSignInArgs = v.object({
+   params: v.any(),
+   provider: v.optional(v.string()),
+   verifier: v.optional(v.string()),
++  accountId: v.optional(v.id("authAccounts")),
+   generateTokens: v.boolean(),
+   allowExtraProviders: v.boolean(),
+ });
+ 
+ type ReturnType = null | SessionInfo;
+ 
++const MIN_HIGH_ENTROPY_CODE_LENGTH = 20;
++
+ export async function verifyCodeAndSignInImpl(
+   ctx: MutationCtx,
+   args: Infer<typeof verifyCodeAndSignInArgs>,
+@@ -102,6 +105,7 @@ async function verifyCodeOnly(
+     params: any;
+     verifier?: string;
+     identifier?: string;
++    accountId?: GenericId<"authAccounts">;
+   },
+   /**
+    * There are two providers at play:
+@@ -118,6 +122,7 @@ async function verifyCodeOnly(
+   sessionId: GenericId<"authSessions"> | null,
+ ) {
+   const { params, verifier } = args;
++  const identifier = params.email ?? params.phone;
+   const codeHash = await sha256(params.code);
+   const verificationCode = await ctx.db
+     .query("authVerificationCodes")
+@@ -141,6 +146,19 @@ async function verifyCodeOnly(
+     await ctx.db.delete(verificationCode._id);
+     return null;
+   }
++  if (
++    args.accountId === undefined &&
++    identifier === undefined &&
++    verificationCode.verifier === undefined &&
++    params.code.length < MIN_HIGH_ENTROPY_CODE_LENGTH
++  ) {
++    logWithLevel(
++      LOG_LEVELS.ERROR,
++      `Low-entropy verification code used for provider "${verificationCode.provider}". ` +
++        "Modify its `generateVerificationToken` to generate codes with more entropy.",
++    );
++    return null;
++  }
+   const { accountId, emailVerified, phoneVerified } = verificationCode;
+   const account = await ctx.db.get(accountId);
+   if (account === null) {
+@@ -151,6 +169,16 @@ async function verifyCodeOnly(
+     );
+     return null;
+   }
++  if (args.accountId !== undefined && args.accountId !== accountId) {
++    return null;
++  }
++  if (
++    args.accountId === undefined &&
++    identifier !== undefined &&
++    account.providerAccountId !== identifier
++  ) {
++    return null;
++  }
+   if (
+     methodProviderId !== null &&
+     verificationCode.provider !== methodProviderId
+diff --git a/src/server/implementation/refreshTokens.ts b/src/server/implementation/refreshTokens.ts
+index 81e05e2..5e68d18 100644
+--- a/src/server/implementation/refreshTokens.ts
++++ b/src/server/implementation/refreshTokens.ts
+@@ -40,17 +40,14 @@ export const formatRefreshToken = (
+ export const parseRefreshToken = (
+   refreshToken: string,
+ ): {
+-  refreshTokenId: GenericId<"authRefreshTokens">;
+-  sessionId: GenericId<"authSessions">;
++  refreshTokenId: string;
++  sessionId: string;
+ } => {
+   const [refreshTokenId, sessionId] = refreshToken.split(REFRESH_TOKEN_DIVIDER);
+   if (!refreshTokenId || !sessionId) {
+     throw new Error(`Can't parse refresh token: ${maybeRedact(refreshToken)}`);
+   }
+-  return {
+-    refreshTokenId: refreshTokenId as GenericId<"authRefreshTokens">,
+-    sessionId: sessionId as GenericId<"authSessions">,
+-  };
++  return { refreshTokenId, sessionId };
+ };
+ 
+ /**
+@@ -114,12 +111,10 @@ export async function deleteAllRefreshTokens(
+ 
+ export async function refreshTokenIfValid(
+   ctx: MutationCtx,
+-  refreshTokenId: string,
+-  tokenSessionId: string,
++  refreshTokenId: GenericId<"authRefreshTokens">,
++  tokenSessionId: GenericId<"authSessions">,
+ ) {
+-  const refreshTokenDoc = await ctx.db.get(
+-    refreshTokenId as GenericId<"authRefreshTokens">,
+-  );
++  const refreshTokenDoc = await ctx.db.get(refreshTokenId);
+ 
+   if (refreshTokenDoc === null) {
+     // Expected: the token was already deleted (e.g. after sign out or session cleanup)
+diff --git a/src/server/implementation/signIn.ts b/src/server/implementation/signIn.ts
+index ea0b45c..a7ec58e 100644
+--- a/src/server/implementation/signIn.ts
++++ b/src/server/implementation/signIn.ts
+@@ -109,6 +109,7 @@ async function handleEmailAndPhoneProvider(
+     const result = await callVerifyCodeAndSignIn(ctx, {
+       params: args.params,
+       provider: provider.id,
++      accountId: args.accountId,
+       generateTokens: options.generateTokens,
+       allowExtraProviders: options.allowExtraProviders,
+     });
