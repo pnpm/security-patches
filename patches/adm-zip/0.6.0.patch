@@ -1,7 +1,43 @@
 diff --git a/adm-zip.js b/adm-zip.js
-index d62438b..9f823b9 100644
+index d62438b..3741e5d 100644
 --- a/adm-zip.js
 +++ b/adm-zip.js
+@@ -693,7 +693,7 @@ module.exports = function (/**String*/ input, /** object */ options) {
+ 
+             var entryName = canonical(item.entryName);
+ 
+-            var target = sanitize(targetPath, outFileName && !item.isDirectory ? canonical(outFileName) : maintainEntryPath ? entryName : pth.basename(entryName));
++            var target = sanitize(targetPath, outFileName && !item.isDirectory ? canonical(outFileName) : maintainEntryPath ? entryName : pth.basename(entryName), filetools.fs);
+ 
+             if (item.isDirectory) {
+                 var children = _zip.getEntryChildren(item);
+@@ -708,7 +708,7 @@ module.exports = function (/**String*/ input, /** object */ options) {
+                     // prefix) instead of flattening every file to its basename, which
+                     // collapsed subdirectories together (issue #306).
+                     var name = canonical(maintainEntryPath ? child.entryName : child.entryName.substring(item.entryName.length));
+-                    var childName = sanitize(targetPath, name);
++                    var childName = sanitize(targetPath, name, filetools.fs);
+                     // The reverse operation for attr depend on method addFile()
+                     const fileAttr = keepOriginalPermission ? child.header.fileAttr : undefined;
+                     filetools.writeFileTo(childName, content, overwrite, fileAttr);
+@@ -774,7 +774,7 @@ module.exports = function (/**String*/ input, /** object */ options) {
+ 
+             const dirEntries = [];
+             _zip.entries.forEach(function (entry) {
+-                var entryName = sanitize(targetPath, canonical(entry.entryName));
++                var entryName = sanitize(targetPath, canonical(entry.entryName), filetools.fs);
+                 if (entry.isDirectory) {
+                     filetools.makeDir(entryName);
+                     // defer restoring the directory permission until its files are written
+@@ -832,7 +832,7 @@ module.exports = function (/**String*/ input, /** object */ options) {
+ 
+             targetPath = pth.resolve(targetPath);
+             // convert entryName to
+-            const getPath = (entry) => sanitize(targetPath, pth.normalize(canonical(entry.entryName)));
++            const getPath = (entry) => sanitize(targetPath, pth.normalize(canonical(entry.entryName)), filetools.fs);
+             const getError = (msg, file) => new Error(msg + ': "' + file + '"');
+ 
+             // separate directories from files
 @@ -850,7 +850,13 @@ module.exports = function (/**String*/ input, /** object */ options) {
              // this prevents race condition and assures folders are there before writing files
              const deferredDirAttr = [];
@@ -17,17 +53,19 @@ index d62438b..9f823b9 100644
                  // The reverse operation for attr depend on method addFile()
                  const dirAttr = keepOriginalPermission ? entry.header.fileAttr : undefined;
                  try {
-@@ -889,7 +895,13 @@ module.exports = function (/**String*/ input, /** object */ options) {
+@@ -889,7 +895,15 @@ module.exports = function (/**String*/ input, /** object */ options) {
                          next(err);
                      } else {
                          const entryName = pth.normalize(canonical(entry.entryName));
 -                        const filePath = sanitize(targetPath, entryName);
 +                        let filePath;
 +                        try {
-+                            filePath = sanitize(targetPath, entryName);
++                            filePath = sanitize(targetPath, entryName, filetools.fs);
 +                        } catch (er) {
-+                            // sanitize() refuses a destination redirected by a symbolic link
-+                            return next(er);
++                            // sanitize() refuses a destination redirected by a symbolic link.
++                            // done() reports it once; next() would unwind through every
++                            // remaining entry on the stack.
++                            return done(er);
 +                        }
                          entry.getDataAsync(function (content, err_1) {
                              if (err_1) {
@@ -61,21 +99,21 @@ index ad594ed..fe58a50 100644
  }
  
 diff --git a/util/utils.js b/util/utils.js
-index 8b8efae..a904941 100644
+index 8b8efae..4024847 100644
 --- a/util/utils.js
 +++ b/util/utils.js
-@@ -337,6 +337,51 @@ Utils.findLast = function (arr, callback) {
+@@ -337,17 +337,65 @@ Utils.findLast = function (arr, callback) {
      return void 0;
  };
  
 +// Resolve the deepest already-existing ancestor of `target`, following symlinks, and
 +// re-append the part that does not exist yet. Extraction creates directories as it
 +// goes, so the destination is usually only partly present when this runs.
-+const realpathOfNearestExisting = function (/*string*/ target) {
++const realpathOfNearestExisting = function (/*object*/ fs, /*string*/ target) {
 +    let current = target;
 +    for (;;) {
 +        try {
-+            return pth.join(fsystem.realpathSync(current), pth.relative(current, target));
++            return pth.join(fs.realpathSync(current), pth.relative(current, target));
 +        } catch (err) {
 +            if (err.code !== "ENOENT" && err.code !== "ENOTDIR") throw err;
 +            const parent = pth.dirname(current);
@@ -90,15 +128,18 @@ index 8b8efae..a904941 100644
 +// redirecting the write, because writeFileTo opens with fs.openSync(path, "w"), which
 +// resolves symlinks (GHSA-vwc7-r8mq-g2x9). Re-check containment against the resolved
 +// path, which catches a link at any component of the destination.
-+const assertNoSymlinkEscape = function (/*string*/ prefix, /*string*/ path) {
-+    const realRoot = realpathOfNearestExisting(prefix);
++const assertNoSymlinkEscape = function (/*string*/ prefix, /*string*/ path, /*object*/ fs) {
++    // Resolve through the filesystem that extraction writes to (the `fs` option). A custom
++    // one that cannot resolve links falls back to the host filesystem.
++    if (!fs || typeof fs.realpathSync !== "function" || typeof fs.lstatSync !== "function") fs = fsystem;
++    const realRoot = realpathOfNearestExisting(fs, prefix);
 +    // The final component is resolved separately from its parents: it is the one
 +    // writeFileTo opens, and a link there points at the file to be overwritten rather
 +    // than at a directory that would move `real` out of the root on its own.
-+    const real = pth.join(realpathOfNearestExisting(pth.dirname(path)), pth.basename(path));
++    const real = pth.join(realpathOfNearestExisting(fs, pth.dirname(path)), pth.basename(path));
 +    let linkStat = null;
 +    try {
-+        linkStat = fsystem.lstatSync(real);
++        linkStat = fs.lstatSync(real);
 +    } catch (err) {
 +        if (err.code !== "ENOENT" && err.code !== "ENOTDIR") throw err;
 +    }
@@ -114,18 +155,19 @@ index 8b8efae..a904941 100644
 +};
 +
  // make absolute paths taking prefix as root folder
- Utils.sanitize = function (/*string*/ prefix, /*string*/ name) {
+-Utils.sanitize = function (/*string*/ prefix, /*string*/ name) {
++Utils.sanitize = function (/*string*/ prefix, /*string*/ name, /*object*/ fs) {
      prefix = pth.resolve(pth.normalize(prefix));
-@@ -344,10 +389,10 @@ Utils.sanitize = function (/*string*/ prefix, /*string*/ name) {
+     var parts = name.split("/");
      for (var i = 0, l = parts.length; i < l; i++) {
          var path = pth.normalize(pth.join(prefix, parts.slice(i, l).join(pth.sep)));
          if (path === prefix || path.startsWith(prefix + pth.sep)) {
 -            return path;
-+            return assertNoSymlinkEscape(prefix, path);
++            return assertNoSymlinkEscape(prefix, path, fs);
          }
      }
 -    return pth.normalize(pth.join(prefix, pth.basename(name)));
-+    return assertNoSymlinkEscape(prefix, pth.normalize(pth.join(prefix, pth.basename(name))));
++    return assertNoSymlinkEscape(prefix, pth.normalize(pth.join(prefix, pth.basename(name))), fs);
  };
  
  // converts buffer, Uint8Array, string types to buffer
