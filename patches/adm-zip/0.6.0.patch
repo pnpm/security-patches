@@ -1,5 +1,39 @@
+diff --git a/adm-zip.js b/adm-zip.js
+index d62438b..9f823b9 100644
+--- a/adm-zip.js
++++ b/adm-zip.js
+@@ -850,7 +850,13 @@ module.exports = function (/**String*/ input, /** object */ options) {
+             // this prevents race condition and assures folders are there before writing files
+             const deferredDirAttr = [];
+             for (const entry of dirEntries) {
+-                const dirPath = getPath(entry);
++                let dirPath;
++                try {
++                    dirPath = getPath(entry);
++                } catch (er) {
++                    // sanitize() refuses a destination redirected by a symbolic link
++                    return callback(er);
++                }
+                 // The reverse operation for attr depend on method addFile()
+                 const dirAttr = keepOriginalPermission ? entry.header.fileAttr : undefined;
+                 try {
+@@ -889,7 +895,13 @@ module.exports = function (/**String*/ input, /** object */ options) {
+                         next(err);
+                     } else {
+                         const entryName = pth.normalize(canonical(entry.entryName));
+-                        const filePath = sanitize(targetPath, entryName);
++                        let filePath;
++                        try {
++                            filePath = sanitize(targetPath, entryName);
++                        } catch (er) {
++                            // sanitize() refuses a destination redirected by a symbolic link
++                            return next(er);
++                        }
+                         entry.getDataAsync(function (content, err_1) {
+                             if (err_1) {
+                                 next(err_1);
 diff --git a/util/errors.js b/util/errors.js
-index ad594ed6289e44f1cf8b058ff09834ee4f64ed5a..e1ab082d0aa320a8ec4e0f8191bea99fa514c665 100644
+index ad594ed..fe58a50 100644
 --- a/util/errors.js
 +++ b/util/errors.js
 @@ -30,6 +30,7 @@ const errors = {
@@ -10,11 +44,27 @@ index ad594ed6289e44f1cf8b058ff09834ee4f64ed5a..e1ab082d0aa320a8ec4e0f8191bea99f
      DISK_ENTRY_TOO_LARGE: "Number of disk entries is too large",
      NO_ZIP: "No zip file was loaded",
      NO_ENTRY: "Entry doesn't exist",
+@@ -49,11 +50,13 @@ const errors = {
+ // template
+ function E(message) {
+     return function (...args) {
++        // Format a copy, so the template keeps its placeholders for the next call.
++        let text = message;
+         if (args.length) { // Allow {0} .. {9} arguments in error message, based on argument number
+-            message = message.replace(/\{(\d)\}/g, (_, n) => args[n] || '');
++            text = text.replace(/\{(\d)\}/g, (_, n) => args[n] || '');
+         }
+ 
+-        return new Error('ADM-ZIP: ' + message);
++        return new Error('ADM-ZIP: ' + text);
+     };
+ }
+ 
 diff --git a/util/utils.js b/util/utils.js
-index 8b8efaed31d64a4aa456d4b0905fac2599805ffe..84980cb4e7505f3ee485f85a2e33642569f2b255 100644
+index 8b8efae..a904941 100644
 --- a/util/utils.js
 +++ b/util/utils.js
-@@ -337,6 +337,49 @@ Utils.findLast = function (arr, callback) {
+@@ -337,6 +337,51 @@ Utils.findLast = function (arr, callback) {
      return void 0;
  };
  
@@ -55,7 +105,9 @@ index 8b8efaed31d64a4aa456d4b0905fac2599805ffe..84980cb4e7505f3ee485f85a2e336425
 +    if (linkStat !== null && linkStat.isSymbolicLink()) {
 +        throw Errors.SYMLINK_ESCAPE(path);
 +    }
-+    if (real !== realRoot && !real.startsWith(realRoot + pth.sep)) {
++    // A relative path also handles a root that ends with a separator, such as "/" or "C:\\".
++    const rel = pth.relative(realRoot, real);
++    if (rel === ".." || rel.startsWith(".." + pth.sep) || pth.isAbsolute(rel)) {
 +        throw Errors.SYMLINK_ESCAPE(path);
 +    }
 +    return path;
@@ -64,7 +116,7 @@ index 8b8efaed31d64a4aa456d4b0905fac2599805ffe..84980cb4e7505f3ee485f85a2e336425
  // make absolute paths taking prefix as root folder
  Utils.sanitize = function (/*string*/ prefix, /*string*/ name) {
      prefix = pth.resolve(pth.normalize(prefix));
-@@ -344,10 +387,10 @@ Utils.sanitize = function (/*string*/ prefix, /*string*/ name) {
+@@ -344,10 +389,10 @@ Utils.sanitize = function (/*string*/ prefix, /*string*/ name) {
      for (var i = 0, l = parts.length; i < l; i++) {
          var path = pth.normalize(pth.join(prefix, parts.slice(i, l).join(pth.sep)));
          if (path === prefix || path.startsWith(prefix + pth.sep)) {
