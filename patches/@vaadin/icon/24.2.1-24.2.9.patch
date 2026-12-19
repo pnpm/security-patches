@@ -1,0 +1,259 @@
+diff --git a/src/vaadin-icon-helpers.js b/src/vaadin-icon-helpers.js
+index fbba5f0..55aeca8 100644
+--- a/src/vaadin-icon-helpers.js
++++ b/src/vaadin-icon-helpers.js
+@@ -3,9 +3,120 @@
+  * Copyright (c) 2016 - 2023 Vaadin Ltd.
+  * This program is available under Apache License Version 2.0, available at https://vaadin.com/license/
+  */
+-
++import { svg } from 'lit';
++import { templateContent } from 'lit/directives/template-content.js';
+ import { isSafari } from '@vaadin/component-base/src/browser-utils.js';
+ 
++const SVG_NS = 'http://www.w3.org/2000/svg';
++
++const SUPPORTED_ELEMENTS = new Set([
++  'svg',
++  'g',
++  'defs',
++  'symbol',
++  'use',
++  'switch',
++  'title',
++  'desc',
++  'path',
++  'rect',
++  'circle',
++  'ellipse',
++  'line',
++  'polyline',
++  'polygon',
++  'text',
++  'tspan',
++  'textPath',
++  'linearGradient',
++  'radialGradient',
++  'stop',
++  'clipPath',
++  'mask',
++  'pattern',
++  'marker',
++  'filter',
++  'feBlend',
++  'feColorMatrix',
++  'feComponentTransfer',
++  'feComposite',
++  'feConvolveMatrix',
++  'feDiffuseLighting',
++  'feDisplacementMap',
++  'feDistantLight',
++  'feDropShadow',
++  'feFlood',
++  'feFuncA',
++  'feFuncB',
++  'feFuncG',
++  'feFuncR',
++  'feGaussianBlur',
++  'feMerge',
++  'feMergeNode',
++  'feMorphology',
++  'feOffset',
++  'fePointLight',
++  'feSpecularLighting',
++  'feSpotLight',
++  'feTile',
++  'feTurbulence',
++  'animate',
++  'animateTransform',
++]);
++
++const ANIMATED_ATTRIBUTES = new Set([
++  'd',
++  'fill',
++  'opacity',
++  'r',
++  'stroke',
++  'stroke-dasharray',
++  'stroke-dashoffset',
++  'transform',
++]);
++
++const CSS_REFERENCE = /(?:url|src)\s*\((?!\s*['"]?#)|image-set|cross-fade|\bimage\s*\(|element\s*\(/iu;
++
++function isSupportedElement(el) {
++  if (el.namespaceURI !== SVG_NS || !SUPPORTED_ELEMENTS.has(el.localName)) {
++    return false;
++  }
++  return !el.localName.startsWith('animate') || ANIMATED_ATTRIBUTES.has(el.getAttribute('attributeName'));
++}
++
++function isSupportedAttribute({ name, value }) {
++  // Keep presentation attributes and xlink:href
++  if (name.startsWith('on') || (name.includes(':') && name !== 'xlink:href')) {
++    return false;
++  }
++  // Local references only
++  if (name === 'href' || name === 'xlink:href') {
++    return value.startsWith('#');
++  }
++  // Keep url(#id) references only
++  return !value.includes('\\') && !CSS_REFERENCE.test(value);
++}
++
++function prepareSvg(svgElement) {
++  // The root attributes are copied to the rendered <svg>, so filter them too
++  [...svgElement.attributes].forEach((attr) => {
++    if (!isSupportedAttribute(attr)) {
++      svgElement.removeAttribute(attr.name);
++    }
++  });
++  svgElement.querySelectorAll('*').forEach((el) => {
++    if (!isSupportedElement(el)) {
++      el.remove();
++      return;
++    }
++    [...el.attributes].forEach((attr) => {
++      if (!isSupportedAttribute(attr)) {
++        el.removeAttribute(attr.name);
++      }
++    });
++  });
++}
++
+ /**
+  * Checks if the current browser supports CSS Container Query units for pseudo elements.
+  * i.e. if the fix for https://bugs.webkit.org/show_bug.cgi?id=253939 is available.
+@@ -50,3 +161,22 @@ export function needsFontIconSizingFallback() {
+   // Check if the browser does not support CSS Container Query units for pseudo elements.
+   return !supportsCQUnitsForPseudoElements();
+ }
++
++/**
++ * Parse the first `<svg>` element in the source string. Returns its static
++ * content as SVG literal, and the element without children for its attributes.
++ * Returns `null` if there is no `<svg>`.
++ *
++ * @param {string} source
++ */
++export function parseSvg(source) {
++  const template = document.createElement('template');
++  template.innerHTML = source;
++  const svgElement = template.content.querySelector('svg');
++  if (!svgElement) {
++    return null;
++  }
++  prepareSvg(svgElement);
++  template.content.replaceChildren(...svgElement.childNodes);
++  return { svg: svg`${templateContent(template)}`, svgElement };
++}
+diff --git a/src/vaadin-icon.js b/src/vaadin-icon.js
+index e9968f8..e2c4a53 100644
+--- a/src/vaadin-icon.js
++++ b/src/vaadin-icon.js
+@@ -11,7 +11,8 @@ import { SlotStylesMixin } from '@vaadin/component-base/src/slot-styles-mixin.js
+ import { TooltipController } from '@vaadin/component-base/src/tooltip-controller.js';
+ import { ThemableMixin } from '@vaadin/vaadin-themable-mixin/vaadin-themable-mixin.js';
+ import { IconFontSizeMixin } from './vaadin-icon-font-size-mixin.js';
+-import { ensureSvgLiteral, renderSvg, unsafeSvgLiteral } from './vaadin-icon-svg.js';
++import { parseSvg } from './vaadin-icon-helpers.js';
++import { ensureSvgLiteral, renderSvg } from './vaadin-icon-svg.js';
+ import { Iconset } from './vaadin-iconset.js';
+ 
+ const srcCache = new Map();
+@@ -359,6 +360,7 @@ class Icon extends ThemableMixin(ElementMixin(ControllerMixin(SlotStylesMixin(Ic
+ 
+   /** @private */
+   async __srcChanged(src, symbol) {
++    this.__useRef = undefined;
+     if (!src) {
+       this.svg = null;
+       return;
+@@ -368,50 +370,54 @@ class Icon extends ThemableMixin(ElementMixin(ControllerMixin(SlotStylesMixin(Ic
+     // https://github.com/vaadin/web-components/issues/6301
+     this.icon = '';
+ 
+-    if (!src.startsWith('data:') && (symbol || src.includes('#'))) {
++    if (!/^\s*data:/iu.test(src) && (symbol || src.includes('#'))) {
+       const [path, iconId] = src.split('#');
+       this.__useRef = `${path}#${symbol || iconId}`;
+-    } else {
+-      try {
+-        if (!srcCache.has(src)) {
+-          srcCache.set(
+-            src,
+-            this.__fetch(src, { mode: 'cors' }).then((data) => {
++      return;
++    }
++    try {
++      if (!srcCache.has(src)) {
++        srcCache.set(
++          src,
++          this.__fetch(src, { mode: 'cors' })
++            .then((data) => {
+               if (!data.ok) {
+                 throw new Error('Error loading icon');
+               }
+               return data.text();
++            })
++            .then((text) => {
++              const parsed = parseSvg(text);
++              if (!parsed) {
++                throw new Error(`SVG element not found on path: ${src}`);
++              }
++              return parsed;
+             }),
+-          );
+-        }
+-        const svgData = await srcCache.get(src);
+-
+-        if (!Icon.__domParser) {
+-          Icon.__domParser = new DOMParser();
+-        }
+-        const parsedResponse = Icon.__domParser.parseFromString(svgData, 'text/html');
+-
+-        const svgElement = parsedResponse.querySelector('svg');
+-        if (!svgElement) {
+-          throw new Error(`SVG element not found on path: ${src}`);
+-        }
++        );
++      }
++      const { svg, svgElement } = await srcCache.get(src);
++      if (src !== this.src || symbol !== this.symbol) {
++        return;
++      }
+ 
+-        this.svg = unsafeSvgLiteral(svgElement.innerHTML);
++      this.svg = svg;
+ 
+-        if (symbol) {
+-          this.__useRef = `#${symbol}`;
+-        }
++      if (symbol) {
++        this.__useRef = `#${symbol}`;
++      }
+ 
+-        this.__viewBox = svgElement.getAttribute('viewBox');
+-        this.__fill = svgElement.getAttribute('fill');
+-        this.__stroke = svgElement.getAttribute('stroke');
+-        this.__strokeWidth = svgElement.getAttribute('stroke-width');
+-        this.__strokeLinecap = svgElement.getAttribute('stroke-linecap');
+-        this.__strokeLinejoin = svgElement.getAttribute('stroke-linejoin');
+-      } catch (e) {
+-        console.error(e);
+-        this.svg = null;
++      this.__viewBox = svgElement.getAttribute('viewBox');
++      this.__fill = svgElement.getAttribute('fill');
++      this.__stroke = svgElement.getAttribute('stroke');
++      this.__strokeWidth = svgElement.getAttribute('stroke-width');
++      this.__strokeLinecap = svgElement.getAttribute('stroke-linecap');
++      this.__strokeLinejoin = svgElement.getAttribute('stroke-linejoin');
++    } catch (e) {
++      if (src !== this.src || symbol !== this.symbol) {
++        return;
+       }
++      console.error(e);
++      this.svg = null;
+     }
+   }
+ 
