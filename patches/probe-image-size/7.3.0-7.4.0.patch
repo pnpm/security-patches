@@ -1,24 +1,106 @@
 diff --git a/lib/parse_stream/webp.js b/lib/parse_stream/webp.js
-index 51e648b..acc2def 100644
+index 51e648b..4a4e46f 100644
 --- a/lib/parse_stream/webp.js
 +++ b/lib/parse_stream/webp.js
-@@ -10,6 +10,10 @@ var exif = require('../exif_utils')
+@@ -4,7 +4,6 @@
+ var ParserStream = require('../common').ParserStream
+ var str2arr = require('../common').str2arr
+ var sliceEq = require('../common').sliceEq
+-var exif = require('../exif_utils')
+ 
+ 
  var SIG_RIFF = str2arr('RIFF')
- var SIG_WEBP = str2arr('WEBP')
+@@ -88,13 +87,88 @@ function parseVP8X (parser, length, sandbox) {
+ }
  
-+// Orientation is stored at the start of EXIF data, so there is no need to
-+// buffer more than that (same limit as JPEG APP1 segments)
-+var MAX_EXIF_LENGTH = 65535
+ 
++// Read EXIF orientation with bounded reads and skips. Buffering the whole
++// chunk would let a crafted file declare a huge EXIF chunk and exhaust memory.
++var EXIF_ENTRIES_PER_READ = 256
 +
- 
- function safeSkip (parser, count, callback) {
-   if (count === 0) { // parser._skipBytes throws error if count === 0
-@@ -89,7 +93,7 @@ function parseVP8X (parser, length, sandbox) {
- 
- 
++
++function finishExif (parser, sandbox, orientation) {
++  // exif is the last chunk we care about, stop after it
++  sandbox.offset = Infinity
++  sandbox.exif_orientation = orientation
++
++  getWebpSize(parser, sandbox)
++}
++
++
++function readExifEntries (parser, sandbox, big_endian, entries_left) {
++  var count = Math.min(entries_left, EXIF_ENTRIES_PER_READ)
++
++  parser._bytes(count * 12, function (data) {
++    for (var i = 0; i < count; i++) {
++      var offset = i * 12
++
++      if ((big_endian ? data.readUInt16BE(offset) : data.readUInt16LE(offset)) === 0x0112 &&
++          (big_endian ? data.readUInt16BE(offset + 2) : data.readUInt16LE(offset + 2)) === 3 &&
++          (big_endian ? data.readUInt32BE(offset + 4) : data.readUInt32LE(offset + 4)) === 1) {
++        var orientation = big_endian ? data.readUInt16BE(offset + 8) : data.readUInt16LE(offset + 8)
++
++        if (orientation >= 1 && orientation <= 8) {
++          finishExif(parser, sandbox, orientation)
++          return
++        }
++      }
++    }
++
++    if (entries_left > count) {
++      readExifEntries(parser, sandbox, big_endian, entries_left - count)
++      return
++    }
++
++    finishExif(parser, sandbox, 0)
++  })
++}
++
++
  function parseExif (parser, length, sandbox) {
 -  parser._bytes(length, function (data) {
-+  parser._bytes(Math.min(length, MAX_EXIF_LENGTH), function (data) {
-     // exif is the last chunk we care about, stop after it
-     sandbox.offset = Infinity
-     sandbox.exif_orientation = exif.get_orientation(data)
+-    // exif is the last chunk we care about, stop after it
+-    sandbox.offset = Infinity
+-    sandbox.exif_orientation = exif.get_orientation(data)
++  if (length < 8) {
++    finishExif(parser, sandbox, 0)
++    return
++  }
++
++  parser._bytes(8, function (data) {
++    var big_endian
++
++    if (data[0] === 0x49 && data[1] === 0x49 && data[2] === 0x2A && data[3] === 0) {
++      big_endian = false
++    } else if (data[0] === 0x4D && data[1] === 0x4D && data[2] === 0 && data[3] === 0x2A) {
++      big_endian = true
++    } else {
++      finishExif(parser, sandbox, -1)
++      return
++    }
+ 
+-    getWebpSize(parser, sandbox)
++    var ifd0_offset = big_endian ? data.readUInt32BE(4) : data.readUInt32LE(4)
++
++    if (ifd0_offset < 8 || ifd0_offset + 2 > length) {
++      finishExif(parser, sandbox, 0)
++      return
++    }
++
++    safeSkip(parser, ifd0_offset - 8, function () {
++      parser._bytes(2, function (data) {
++        var entry_count = big_endian ? data.readUInt16BE(0) : data.readUInt16LE(0)
++        // don't read past the end of the EXIF chunk
++        var entries = Math.min(entry_count, Math.floor((length - ifd0_offset - 2) / 12))
++
++        if (entries === 0) {
++          finishExif(parser, sandbox, 0)
++          return
++        }
++
++        readExifEntries(parser, sandbox, big_endian, entries)
++      })
++    })
+   })
+ }
+ 
