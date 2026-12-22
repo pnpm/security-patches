@@ -1,0 +1,133 @@
+diff --git a/dist/plugins/phone-number/error-codes.mjs b/dist/plugins/phone-number/error-codes.mjs
+index adbe4f8..9f525ef 100644
+--- a/dist/plugins/phone-number/error-codes.mjs
++++ b/dist/plugins/phone-number/error-codes.mjs
+@@ -10,7 +10,9 @@ const PHONE_NUMBER_ERROR_CODES = defineErrorCodes({
+ 	OTP_EXPIRED: "OTP expired",
+ 	INVALID_OTP: "Invalid OTP",
+ 	PHONE_NUMBER_NOT_VERIFIED: "Phone number not verified",
++	PHONE_NUMBER_PENDING_VERIFICATION: "Phone number requires account ownership proof",
+ 	PHONE_NUMBER_CANNOT_BE_UPDATED: "Phone number cannot be updated",
++	PHONE_NUMBER_CANNOT_BE_SET: "Phone number can only be set by verifying it",
+ 	SEND_OTP_NOT_IMPLEMENTED: "sendOTP not implemented",
+ 	TOO_MANY_ATTEMPTS: "Too many attempts"
+ });
+diff --git a/dist/plugins/phone-number/index.mjs b/dist/plugins/phone-number/index.mjs
+index 59c2328..69d7314 100644
+--- a/dist/plugins/phone-number/index.mjs
++++ b/dist/plugins/phone-number/index.mjs
+@@ -20,12 +20,28 @@ const phoneNumber = (options) => {
+ 		id: "phone-number",
+ 		version: PACKAGE_VERSION,
+ 		init() {
+-			return { options: { databaseHooks: { user: { update: { async before(data) {
+-				if (opts.phoneNumber in data && data[opts.phoneNumber] === null) return { data: {
+-					...data,
+-					[opts.phoneNumberVerified]: false
+-				} };
+-			} } } } } };
++			return { options: { databaseHooks: { user: {
++				create: { async before(data, ctx) {
++					if (!data[opts.phoneNumber] || data[opts.phoneNumberVerified] === true) return;
++					if (ctx?.body?.[opts.phoneNumber]) throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.PHONE_NUMBER_CANNOT_BE_SET);
++					return { data: {
++						...data,
++						[opts.phoneNumber]: null,
++						[opts.phoneNumberVerified]: false
++					} };
++				} },
++				update: { async before(data, ctx) {
++					if (opts.phoneNumber in data && data[opts.phoneNumber] === null) return { data: {
++						...data,
++						[opts.phoneNumberVerified]: false
++					} };
++					if (!ctx || !data[opts.phoneNumber] || data[opts.phoneNumberVerified] === true || ctx.path === "/admin/update-user") return;
++					return { data: {
++						...data,
++						[opts.phoneNumber]: void 0
++					} };
++				} }
++			} } } };
+ 		},
+ 		hooks: { before: [{
+ 			matcher: (ctx) => ctx.path === "/update-user" && "phoneNumber" in ctx.body && ctx.body.phoneNumber !== null,
+diff --git a/dist/plugins/phone-number/routes.mjs b/dist/plugins/phone-number/routes.mjs
+index 9725a4d..d8efd38 100644
+--- a/dist/plugins/phone-number/routes.mjs
++++ b/dist/plugins/phone-number/routes.mjs
+@@ -69,7 +69,7 @@ const signInPhoneNumber = (opts) => createAuthEndpoint("/sign-in/phone-number",
+ 			const otp = generateOTP(opts.otpLength);
+ 			await ctx.context.internalAdapter.createVerificationValue({
+ 				value: otp,
+-				identifier: phoneNumber,
++				identifier: phoneNumberOTPIdentifier(phoneNumber),
+ 				expiresAt: getDate(opts.expiresIn, "sec")
+ 			});
+ 			if (opts.sendOTP) await ctx.context.runInBackgroundOrAwait(opts.sendOTP({
+@@ -155,7 +155,7 @@ const sendPhoneNumberOTP = (opts) => createAuthEndpoint("/phone-number/send-otp"
+ 	const code = generateOTP(opts.otpLength);
+ 	await ctx.context.internalAdapter.createVerificationValue({
+ 		value: `${code}:0`,
+-		identifier: ctx.body.phoneNumber,
++		identifier: phoneNumberOTPIdentifier(ctx.body.phoneNumber),
+ 		expiresAt: getDate(opts.expiresIn, "sec")
+ 	});
+ 	const sendOTPResult = opts.sendOTP({
+@@ -174,11 +174,12 @@ const sendPhoneNumberOTP = (opts) => createAuthEndpoint("/phone-number/send-otp"
+ });
+ async function verifyAndConsumePhoneNumberOTP(ctx, opts, body) {
+ 	const { phoneNumber, code } = body;
++	const identifier = phoneNumberOTPIdentifier(phoneNumber);
+ 	if (opts.verifyOTP) {
+-		await verifyWithCustomVerifier(ctx, opts.verifyOTP, phoneNumber, code, phoneNumber);
++		await verifyWithCustomVerifier(ctx, opts.verifyOTP, phoneNumber, code, identifier);
+ 		return;
+ 	}
+-	await verifyPhoneNumberOTP(ctx, opts, phoneNumber, code);
++	await verifyPhoneNumberOTP(ctx, opts, identifier, code);
+ }
+ /** Checks the code with `verifyOTP`, then drops the code stored under `identifier`. */
+ async function verifyWithCustomVerifier(ctx, verifyOTP, phoneNumber, code, identifier) {
+@@ -429,10 +430,10 @@ const requestPasswordResetPhoneNumber = (opts) => createAuthEndpoint("/phone-num
+ 	const code = generateOTP(opts.otpLength);
+ 	await ctx.context.internalAdapter.createVerificationValue({
+ 		value: `${code}:0`,
+-		identifier: `${ctx.body.phoneNumber}-request-password-reset`,
++		identifier: phoneNumberResetIdentifier(ctx.body.phoneNumber),
+ 		expiresAt: getDate(opts.expiresIn, "sec")
+ 	});
+-	if (!user) return ctx.json({ status: true });
++	if (!user || opts.requireVerification && !user.phoneNumberVerified) return ctx.json({ status: true });
+ 	if (opts.sendPasswordResetOTP) await ctx.context.runInBackgroundOrAwait(opts.sendPasswordResetOTP({
+ 		phoneNumber: ctx.body.phoneNumber,
+ 		code
+@@ -463,7 +464,7 @@ const resetPasswordPhoneNumber = (opts) => createAuthEndpoint("/phone-number/res
+ 		} }
+ 	} }
+ }, async (ctx) => {
+-	const phoneResetIdentifier = `${ctx.body.phoneNumber}-request-password-reset`;
++	const phoneResetIdentifier = phoneNumberResetIdentifier(ctx.body.phoneNumber);
+ 	let otpConsumed = false;
+ 	if (opts.verifyOTP) {
+ 		assertPasswordNotTooShort(ctx, ctx.body.newPassword);
+@@ -482,6 +483,7 @@ const resetPasswordPhoneNumber = (opts) => createAuthEndpoint("/phone-number/res
+ 		}]
+ 	});
+ 	if (!user) throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.UNEXPECTED_ERROR);
++	if (opts.requireVerification && !user.phoneNumberVerified) throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.PHONE_NUMBER_PENDING_VERIFICATION);
+ 	assertPasswordNotTooShort(ctx, ctx.body.newPassword);
+ 	assertPasswordNotTooLong(ctx, ctx.body.newPassword);
+ 	const hashedPassword = await ctx.context.password.hash(ctx.body.newPassword);
+@@ -540,6 +542,12 @@ function parseVerificationAttempts(value) {
+ 	const attempts = Number(value ?? 0);
+ 	return Number.isSafeInteger(attempts) && attempts > 0 ? attempts : 0;
+ }
++function phoneNumberOTPIdentifier(phoneNumber) {
++	return `phone-number-otp-${phoneNumber}`;
++}
++function phoneNumberResetIdentifier(phoneNumber) {
++	return `phone-number-reset-${phoneNumber}`;
++}
+ function generateOTP(size) {
+ 	return generateRandomString(size, "0-9");
+ }
