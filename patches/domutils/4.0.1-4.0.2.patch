@@ -143,3 +143,199 @@ diff --git a/src/querying.ts b/src/querying.ts
          }
      }
  }
+diff --git a/dist/stringify.js b/dist/stringify.js
+index c3c9b69..d4bdfea 100644
+--- a/dist/stringify.js
++++ b/dist/stringify.js
+@@ -32,12 +32,16 @@ export function getInnerHTML(node, options) {
+  * @returns `node`'s inner text.
+  */
+ export function getText(node) {
++    return collectText(node, getTextOfNode);
++}
++
++function getTextOfNode(node) {
+     if (Array.isArray(node))
+-        return node.map(getText).join("");
++        return node;
+     if (isTag(node))
+-        return node.name === "br" ? "\n" : getText(node.children);
++        return node.name === "br" ? "\n" : node.children;
+     if (isCDATA(node))
+-        return getText(node.children);
++        return node.children;
+     if (isText(node))
+         return node.data;
+     return "";
+@@ -51,10 +55,14 @@ export function getText(node) {
+  * @see {@link https://developer.mozilla.org/en-US/docs/Web/API/Node/textContent}
+  */
+ export function textContent(node) {
++    return collectText(node, textContentOfNode);
++}
++
++function textContentOfNode(node) {
+     if (Array.isArray(node))
+-        return node.map(textContent).join("");
++        return node;
+     if (hasChildren(node) && !isComment(node)) {
+-        return textContent(node.children);
++        return node.children;
+     }
+     if (isText(node))
+         return node.data;
+@@ -69,13 +77,55 @@ export function textContent(node) {
+  * @see {@link https://developer.mozilla.org/en-US/docs/Web/API/Node/innerText}
+  */
+ export function innerText(node) {
++    return collectText(node, innerTextOfNode);
++}
++
++function innerTextOfNode(node) {
+     if (Array.isArray(node))
+-        return node.map(innerText).join("");
++        return node;
+     if (hasChildren(node) && (node.type === ElementType.Tag || isCDATA(node))) {
+-        return innerText(node.children);
++        return node.children;
+     }
+     if (isText(node))
+         return node.data;
+     return "";
+ }
++/**
++ * Concatenates the text of `node` and its descendants with an explicit stack
++ * instead of recursion, so deeply nested documents cannot overflow the call stack.
++ */
++function collectText(node, readNode) {
++    var nodes = readNode(node);
++    if (typeof nodes === "string")
++        return nodes;
++    var text = "";
++    var stack = [];
++    var index = 0;
++    // Like `Array#map`, read each list up to its length on entry and skip holes.
++    var end = nodes.length;
++    for (;;) {
++        if (index >= end) {
++            if (stack.length === 0)
++                return text;
++            end = stack.pop();
++            index = stack.pop();
++            nodes = stack.pop();
++            continue;
++        }
++        if (!(index in nodes)) {
++            index++;
++            continue;
++        }
++        var result = readNode(nodes[index++]);
++        if (typeof result === "string") {
++            text += result;
++        }
++        else if (result.length > 0) {
++            stack.push(nodes, index, end);
++            nodes = result;
++            index = 0;
++            end = nodes.length;
++        }
++    }
++}
+ //# sourceMappingURL=stringify.js.map
+\ No newline at end of file
+diff --git a/src/stringify.ts b/src/stringify.ts
+index ee1e7df..f80f396 100644
+--- a/src/stringify.ts
++++ b/src/stringify.ts
+@@ -48,9 +48,13 @@ export function getInnerHTML(
+  * @returns `node`'s inner text.
+  */
+ export function getText(node: AnyNode | AnyNode[]): string {
+-    if (Array.isArray(node)) return node.map(getText).join("");
+-    if (isTag(node)) return node.name === "br" ? "\n" : getText(node.children);
+-    if (isCDATA(node)) return getText(node.children);
++    return collectText(node, getTextOfNode);
++}
++
++function getTextOfNode(node: AnyNode | AnyNode[]): string | AnyNode[] {
++    if (Array.isArray(node)) return node;
++    if (isTag(node)) return node.name === "br" ? "\n" : node.children;
++    if (isCDATA(node)) return node.children;
+     if (isText(node)) return node.data;
+     return "";
+ }
+@@ -64,9 +68,13 @@ export function getText(node: AnyNode | AnyNode[]): string {
+  * @see {@link https://developer.mozilla.org/en-US/docs/Web/API/Node/textContent}
+  */
+ export function textContent(node: AnyNode | AnyNode[]): string {
+-    if (Array.isArray(node)) return node.map(textContent).join("");
++    return collectText(node, textContentOfNode);
++}
++
++function textContentOfNode(node: AnyNode | AnyNode[]): string | AnyNode[] {
++    if (Array.isArray(node)) return node;
+     if (hasChildren(node) && !isComment(node)) {
+-        return textContent(node.children);
++        return node.children;
+     }
+     if (isText(node)) return node.data;
+     return "";
+@@ -81,10 +89,56 @@ export function textContent(node: AnyNode | AnyNode[]): string {
+  * @see {@link https://developer.mozilla.org/en-US/docs/Web/API/Node/innerText}
+  */
+ export function innerText(node: AnyNode | AnyNode[]): string {
+-    if (Array.isArray(node)) return node.map(innerText).join("");
++    return collectText(node, innerTextOfNode);
++}
++
++function innerTextOfNode(node: AnyNode | AnyNode[]): string | AnyNode[] {
++    if (Array.isArray(node)) return node;
+     if (hasChildren(node) && (node.type === ElementType.Tag || isCDATA(node))) {
+-        return innerText(node.children);
++        return node.children;
+     }
+     if (isText(node)) return node.data;
+     return "";
+ }
++
++/**
++ * Concatenates the text of `node` and its descendants with an explicit stack
++ * instead of recursion, so deeply nested documents cannot overflow the call stack.
++ *
++ * @param node Node or nodes to read.
++ * @param readNode Returns the text of a node, or the nodes its text is made of.
++ * @returns The text of `node`.
++ */
++function collectText(
++    node: AnyNode | AnyNode[],
++    readNode: (node: AnyNode | AnyNode[]) => string | AnyNode[],
++): string {
++    let nodes = readNode(node);
++    if (typeof nodes === "string") return nodes;
++    let text = "";
++    const stack: [AnyNode[], number, number][] = [];
++    let index = 0;
++    // Like `Array#map`, read each list up to its length on entry and skip holes.
++    let end = nodes.length;
++    for (;;) {
++        if (index >= end) {
++            const parent = stack.pop();
++            if (parent === undefined) return text;
++            [nodes, index, end] = parent;
++            continue;
++        }
++        if (!(index in nodes)) {
++            index++;
++            continue;
++        }
++        const result = readNode(nodes[index++]);
++        if (typeof result === "string") {
++            text += result;
++        } else if (result.length > 0) {
++            stack.push([nodes, index, end]);
++            nodes = result;
++            index = 0;
++            end = nodes.length;
++        }
++    }
++}
