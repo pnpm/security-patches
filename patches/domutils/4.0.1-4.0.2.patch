@@ -1,3 +1,145 @@
+diff --git a/dist/feeds.js b/dist/feeds.js
+index 2fa43d6..869101d 100644
+--- a/dist/feeds.js
++++ b/dist/feeds.js
+@@ -1,3 +1,4 @@
++import { hasChildren, isTag } from "domhandler";
+ import { getElementsByTagName } from "./legacy.js";
+ import { textContent } from "./stringify.js";
+ /**
+@@ -25,7 +26,7 @@ function getAtomFeed(feedRoot) {
+     const childs = feedRoot.children;
+     const feed = {
+         type: "atom",
+-        items: getElementsByTagName("entry", childs).map((item) => {
++        items: getFeedItems("entry", childs).map((item) => {
+             const { children } = item;
+             const entry = { media: getMediaElements(children) };
+             addConditionally(entry, "id", "id", children);
+@@ -70,7 +71,7 @@ function getRssFeed(feedRoot) {
+     const feed = {
+         type: feedRoot.name.substr(0, 3),
+         id: "",
+-        items: getElementsByTagName("item", feedRoot.children).map((item) => {
++        items: getFeedItems("item", feedRoot.children).map((item) => {
+             const { children } = item;
+             const entry = { media: getMediaElements(children) };
+             addConditionally(entry, "id", "guid", children);
+@@ -93,6 +94,42 @@ function getRssFeed(feedRoot) {
+     addConditionally(feed, "author", "managingEditor", childs, true);
+     return feed;
+ }
++/**
++ * Get the outermost elements with the given name below the feed root, in
++ * document order. An item nested in another item is part of that item.
++ *
++ * @param tagName The name of the item elements.
++ * @param nodes Nodes to search in.
++ * @returns The item elements.
++ */
++function getFeedItems(tagName, nodes) {
++    const items = [];
++    const lists = [nodes];
++    const indices = [0];
++    // Lists on the current path; meeting one again means the tree has a cycle.
++    const active = new Set([nodes]);
++    while (lists.length > 0) {
++        const top = lists.length - 1;
++        if (indices[top] >= lists[top].length) {
++            active.delete(lists[top]);
++            lists.pop();
++            indices.pop();
++            continue;
++        }
++        const node = lists[top][indices[top]++];
++        if (isTag(node) && node.name === tagName) {
++            items.push(node);
++        }
++        else if (hasChildren(node)) {
++            if (active.has(node.children))
++                throw new RangeError("Maximum call stack size exceeded");
++            active.add(node.children);
++            lists.push(node.children);
++            indices.push(0);
++        }
++    }
++    return items;
++}
+ const MEDIA_KEYS_STRING = ["url", "type", "lang"];
+ const MEDIA_KEYS_INT = [
+     "fileSize",
+diff --git a/src/feeds.ts b/src/feeds.ts
+index 4d0ae80..6144cce 100644
+--- a/src/feeds.ts
++++ b/src/feeds.ts
+@@ -1,4 +1,4 @@
+-import type { AnyNode, Element } from "domhandler";
++import { type AnyNode, type Element, hasChildren, isTag } from "domhandler";
+ import { getElementsByTagName } from "./legacy.js";
+ import { textContent } from "./stringify.js";
+ 
+@@ -101,7 +101,7 @@ function getAtomFeed(feedRoot: Element) {
+ 
+     const feed: Feed = {
+         type: "atom",
+-        items: getElementsByTagName("entry", childs).map((item) => {
++        items: getFeedItems("entry", childs).map((item) => {
+             const { children } = item;
+             const entry: FeedItem = { media: getMediaElements(children) };
+ 
+@@ -158,7 +158,7 @@ function getRssFeed(feedRoot: Element) {
+     const feed: Feed = {
+         type: feedRoot.name.substr(0, 3),
+         id: "",
+-        items: getElementsByTagName("item", feedRoot.children).map(
++        items: getFeedItems("item", feedRoot.children).map(
+             (item: Element) => {
+                 const { children } = item;
+                 const entry: FeedItem = { media: getMediaElements(children) };
+@@ -189,6 +189,43 @@ function getRssFeed(feedRoot: Element) {
+     return feed;
+ }
+ 
++/**
++ * Get the outermost elements with the given name below the feed root, in
++ * document order. An item nested in another item is part of that item.
++ *
++ * @param tagName The name of the item elements.
++ * @param nodes Nodes to search in.
++ * @returns The item elements.
++ */
++function getFeedItems(tagName: string, nodes: AnyNode[]): Element[] {
++    const items: Element[] = [];
++    const lists: AnyNode[][] = [nodes];
++    const indices = [0];
++    // Lists on the current path; meeting one again means the tree has a cycle.
++    const active = new Set<AnyNode[]>([nodes]);
++    while (lists.length > 0) {
++        const top = lists.length - 1;
++        if (indices[top] >= lists[top].length) {
++            active.delete(lists[top]);
++            lists.pop();
++            indices.pop();
++            continue;
++        }
++        const node = lists[top][indices[top]++];
++        if (isTag(node) && node.name === tagName) {
++            items.push(node);
++        } else if (hasChildren(node)) {
++            if (active.has(node.children)) {
++                throw new RangeError("Maximum call stack size exceeded");
++            }
++            active.add(node.children);
++            lists.push(node.children);
++            indices.push(0);
++        }
++    }
++    return items;
++}
++
+ const MEDIA_KEYS_STRING = ["url", "type", "lang"] as const;
+ const MEDIA_KEYS_INT = [
+     "fileSize",
 diff --git a/dist/helpers.js b/dist/helpers.js
 index 08061bd..e03b55d 100644
 --- a/dist/helpers.js
