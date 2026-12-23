@@ -1,0 +1,87 @@
+diff --git a/dist/lib/authentication/auth_workload_identity/auth_workload_identity.js b/dist/lib/authentication/auth_workload_identity/auth_workload_identity.js
+--- a/dist/lib/authentication/auth_workload_identity/auth_workload_identity.js
++++ b/dist/lib/authentication/auth_workload_identity/auth_workload_identity.js
+@@ -10,6 +10,7 @@ const logger_1 = __importDefault(require("../../logger"));
+ const attestation_azure_1 = require("./attestation_azure");
+ const attestation_gcp_1 = require("./attestation_gcp");
+ const authentication_types_1 = __importDefault(require("../authentication_types"));
++const host_allowlist_1 = require("./host_allowlist");
+ class AuthWorkloadIdentity {
+     connectionConfig;
+     tokenProvider;
+@@ -23,8 +24,9 @@ class AuthWorkloadIdentity {
+         body.data['TOKEN'] = this.token;
+     }
+     async authenticate() {
+-        const { workloadIdentityProvider: provider, workloadIdentityImpersonationPath: impersonationPath, } = this.connectionConfig;
++        const { workloadIdentityProvider: provider, workloadIdentityImpersonationPath: impersonationPath, accessUrl, } = this.connectionConfig;
+         let token;
++        (0, host_allowlist_1.validateAccessUrl)(accessUrl);
+         if (impersonationPath &&
+             provider !== types_1.WorkloadIdentityProvider.AWS &&
+             provider !== types_1.WorkloadIdentityProvider.GCP) {
+diff --git a/dist/lib/authentication/auth_workload_identity/host_allowlist.js b/dist/lib/authentication/auth_workload_identity/host_allowlist.js
+new file mode 100644
+--- /dev/null
++++ b/dist/lib/authentication/auth_workload_identity/host_allowlist.js
+@@ -0,0 +1,60 @@
++"use strict";
++var __importDefault = (this && this.__importDefault) || function (mod) {
++    return (mod && mod.__esModule) ? mod : { "default": mod };
++};
++Object.defineProperty(exports, "__esModule", { value: true });
++exports.SNOWFLAKE_WIF_ALLOWED_HOST_SUFFIXES_ENV_VAR = void 0;
++exports.validateAccessUrl = validateAccessUrl;
++exports.resetAllowedHostSuffixesCache = resetAllowedHostSuffixesCache;
++const logger_1 = __importDefault(require("../../logger"));
++exports.SNOWFLAKE_WIF_ALLOWED_HOST_SUFFIXES_ENV_VAR = 'SNOWFLAKE_WIF_ALLOWED_HOST_SUFFIXES';
++const DEFAULT_ALLOWED_HOST_SUFFIXES = [
++    'snowflakecomputing.com',
++    'snowflakecomputing.cn',
++    'snowflakecomputing.mil',
++];
++function validateAccessUrl(accessUrl) {
++    const allowedSuffixes = getAllowedHostSuffixes();
++    const host = normalizeHost(new URL(accessUrl).hostname);
++    const isAllowed = allowedSuffixes.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
++    if (!isAllowed) {
++        throw new Error(`WORKLOAD_IDENTITY requires a recognized Snowflake host (one of: ${allowedSuffixes.join(', ')}). Got: ${host}. This allowlist can be extended via the ${exports.SNOWFLAKE_WIF_ALLOWED_HOST_SUFFIXES_ENV_VAR} environment variable.`);
++    }
++}
++/**
++ * Only for testing. Reset the allowlist cache.
++ */
++function resetAllowedHostSuffixesCache() {
++    cachedAllowedHostSuffixes = undefined;
++}
++let cachedAllowedHostSuffixes;
++function getAllowedHostSuffixes() {
++    if (!cachedAllowedHostSuffixes) {
++        cachedAllowedHostSuffixes = [
++            ...DEFAULT_ALLOWED_HOST_SUFFIXES,
++            ...getExtraAllowedSuffixesFromEnv(),
++        ];
++    }
++    return cachedAllowedHostSuffixes;
++}
++function getExtraAllowedSuffixesFromEnv() {
++    const raw = process.env[exports.SNOWFLAKE_WIF_ALLOWED_HOST_SUFFIXES_ENV_VAR];
++    if (!raw) {
++        return [];
++    }
++    const extraSuffixes = raw
++        .split(',')
++        .map(normalizeHost)
++        .filter((suffix) => suffix.length > 0);
++    if (extraSuffixes.length > 0) {
++        (0, logger_1.default)().info(`WORKLOAD_IDENTITY host allowlist extended via ${exports.SNOWFLAKE_WIF_ALLOWED_HOST_SUFFIXES_ENV_VAR} with additional suffixes: ${extraSuffixes.join(', ')}`);
++    }
++    return extraSuffixes;
++}
++function normalizeHost(value) {
++    let normalized = value.trim().toLowerCase();
++    if (normalized.endsWith('.')) {
++        normalized = normalized.slice(0, -1);
++    }
++    return normalized;
++}
