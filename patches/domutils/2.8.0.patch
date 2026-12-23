@@ -1,3 +1,76 @@
+diff --git a/lib/feeds.js b/lib/feeds.js
+index 7e5775a..a864c86 100644
+--- a/lib/feeds.js
++++ b/lib/feeds.js
+@@ -3,6 +3,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.getFeed = void 0;
+ var stringify_1 = require("./stringify");
+ var legacy_1 = require("./legacy");
++var domhandler_1 = require("domhandler");
+ /**
+  * Get the feed object from the root of a DOM tree.
+  *
+@@ -29,7 +30,7 @@ function getAtomFeed(feedRoot) {
+     var childs = feedRoot.children;
+     var feed = {
+         type: "atom",
+-        items: (0, legacy_1.getElementsByTagName)("entry", childs).map(function (item) {
++        items: getFeedItems("entry", childs).map(function (item) {
+             var _a;
+             var children = item.children;
+             var entry = { media: getMediaElements(children) };
+@@ -76,7 +77,7 @@ function getRssFeed(feedRoot) {
+     var feed = {
+         type: feedRoot.name.substr(0, 3),
+         id: "",
+-        items: (0, legacy_1.getElementsByTagName)("item", feedRoot.children).map(function (item) {
++        items: getFeedItems("item", feedRoot.children).map(function (item) {
+             var children = item.children;
+             var entry = { media: getMediaElements(children) };
+             addConditionally(entry, "id", "guid", children);
+@@ -99,6 +100,42 @@ function getRssFeed(feedRoot) {
+     addConditionally(feed, "author", "managingEditor", childs, true);
+     return feed;
+ }
++/**
++ * Get the outermost elements with the given name below the feed root, in
++ * document order. An item nested in another item is part of that item.
++ *
++ * @param tagName The name of the item elements.
++ * @param nodes Nodes to search in.
++ * @returns The item elements.
++ */
++function getFeedItems(tagName, nodes) {
++    var items = [];
++    var lists = [nodes];
++    var indices = [0];
++    // Lists on the current path; meeting one again means the tree has a cycle.
++    var active = new Set([nodes]);
++    while (lists.length > 0) {
++        var top = lists.length - 1;
++        if (indices[top] >= lists[top].length) {
++            active.delete(lists[top]);
++            lists.pop();
++            indices.pop();
++            continue;
++        }
++        var node = lists[top][indices[top]++];
++        if ((0, domhandler_1.isTag)(node) && node.name === tagName) {
++            items.push(node);
++        }
++        else if ((0, domhandler_1.hasChildren)(node)) {
++            if (active.has(node.children))
++                throw new RangeError("Maximum call stack size exceeded");
++            active.add(node.children);
++            lists.push(node.children);
++            indices.push(0);
++        }
++    }
++    return items;
++}
+ var MEDIA_KEYS_STRING = ["url", "type", "lang"];
+ var MEDIA_KEYS_INT = [
+     "fileSize",
 diff --git a/lib/helpers.js b/lib/helpers.js
 index e823a92..9ce7051 100644
 --- a/lib/helpers.js
