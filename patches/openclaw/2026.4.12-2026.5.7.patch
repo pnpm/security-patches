@@ -1,0 +1,287 @@
+diff --git a/dist/extensions/openshell/index.js b/dist/extensions/openshell/index.js
+index 60c7581..560b43c 100644
+--- a/dist/extensions/openshell/index.js
++++ b/dist/extensions/openshell/index.js
+@@ -16,6 +16,7 @@ import { createRequire } from "node:module";
+ import fs from "node:fs";
+ import path from "node:path";
+ import fs$1 from "node:fs/promises";
++import { spawn } from "node:child_process";
+ //#region extensions/openshell/src/cli.ts
+ const require = createRequire(import.meta.url);
+ let cachedBundledOpenShellCommand;
+@@ -253,25 +254,228 @@ async function stageDirectoryContents(params) {
+ 		});
+ 	}
+ }
+-async function movePathWithCopyFallback(params) {
+-	try {
+-		await fs$1.rename(params.from, params.to);
++//#endregion
++//#region extensions/openshell/src/fs-bridge.ts
++const LOCAL_MUTATION_PYTHON = [
++	"import errno, os, stat, sys",
++	"",
++	"DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW",
++	"",
++	"def split_path(value):",
++	"    segments = [part for part in value.split('/') if part and part != '.']",
++	"    if '..' in segments:",
++	"        raise OSError(errno.EPERM, 'path traversal is not allowed')",
++	"    return segments",
++	"",
++	"def split_entry(value):",
++	"    segments = split_path(value)",
++	"    if not segments:",
++	"        raise OSError(errno.EPERM, 'refusing to replace the mount root')",
++	"    return segments[:-1], segments[-1]",
++	"",
++	"def walk(root, segments, create=False):",
++	"    fd = os.open(root, DIR_FLAGS)",
++	"    try:",
++	"        for segment in segments:",
++	"            try:",
++	"                next_fd = os.open(segment, DIR_FLAGS, dir_fd=fd)",
++	"            except FileNotFoundError:",
++	"                if not create:",
++	"                    raise",
++	"                try:",
++	"                    os.mkdir(segment, 0o777, dir_fd=fd)",
++	"                except FileExistsError:",
++	"                    pass",
++	"                next_fd = os.open(segment, DIR_FLAGS, dir_fd=fd)",
++	"            os.close(fd)",
++	"            fd = next_fd",
++	"        return fd",
++	"    except BaseException:",
++	"        os.close(fd)",
++	"        raise",
++	"",
++	"def empty_dir(fd):",
++	"    for name in os.listdir(fd):",
++	"        try:",
++	"            remove_entry(fd, name, True)",
++	"        except FileNotFoundError:",
++	"            pass",
++	"",
++	"def remove_entry(parent_fd, name, recursive):",
++	"    if not stat.S_ISDIR(os.lstat(name, dir_fd=parent_fd).st_mode):",
++	"        os.unlink(name, dir_fd=parent_fd)",
++	"        return",
++	"    if not recursive:",
++	"        raise OSError(errno.EISDIR, os.strerror(errno.EISDIR))",
++	"    fd = os.open(name, DIR_FLAGS, dir_fd=parent_fd)",
++	"    try:",
++	"        empty_dir(fd)",
++	"    finally:",
++	"        os.close(fd)",
++	"    os.rmdir(name, dir_fd=parent_fd)",
++	"",
++	"def main(operation, root, target, *rest):",
++	"    if operation == 'mkdirp':",
++	"        os.close(walk(root, split_path(target), True))",
++	"    elif operation == 'remove':",
++	"        recursive = rest[0] == '1'",
++	"        if recursive and not split_path(target):",
++	"            empty_dir(walk(root, []))",
++	"            return",
++	"        parents, name = split_entry(target)",
++	"        remove_entry(walk(root, parents), name, recursive)",
++	"    elif operation == 'rename':",
++	"        parents, name = split_entry(target)",
++	"        to_parents, to_name = split_entry(rest[1])",
++	"        from_fd = walk(root, parents)",
++	"        os.lstat(name, dir_fd=from_fd)",
++	"        to_fd = walk(rest[0], to_parents, True)",
++	"        os.rename(name, to_name, src_dir_fd=from_fd, dst_dir_fd=to_fd)",
++	"    else:",
++	"        raise RuntimeError('unknown operation')",
++	"",
++	"try:",
++	"    main(*sys.argv[1:])",
++	"except OSError as error:",
++	"    sys.stderr.write('%s: %s' % (errno.errorcode.get(error.errno, 'EIO'), error.strerror))",
++	"    sys.exit(1)"
++].join("\n");
++const LOCAL_MUTATION_PYTHON_CANDIDATES = [
++	process.env.OPENCLAW_PINNED_PYTHON,
++	process.env.OPENCLAW_PINNED_WRITE_PYTHON,
++	"/usr/bin/python3",
++	"/opt/homebrew/bin/python3",
++	"/usr/local/bin/python3",
++	"python3"
++].filter((value) => Boolean(value));
++function createLocalMutationError(code, message) {
++	return Object.assign(new Error(`Sandbox local mutation failed: ${message}`), { code });
++}
++/**
++* Runs the mutation relative to directory descriptors opened without following
++* symlinks. Returns false when no Python interpreter could be started.
++*/
++async function runPinnedLocalMutation(args) {
++	if (process.platform === "win32") return false;
++	for (const python of LOCAL_MUTATION_PYTHON_CANDIDATES) {
++		const child = spawn(python, [
++			"-I",
++			"-c",
++			LOCAL_MUTATION_PYTHON,
++			...args
++		], { stdio: [
++			"ignore",
++			"ignore",
++			"pipe"
++		] });
++		let stderr = "";
++		child.stderr?.setEncoding("utf8");
++		child.stderr?.on("data", (chunk) => {
++			stderr += chunk;
++		});
++		const code = await new Promise((resolve, reject) => {
++			child.once("error", (error) => {
++				if ([
++					"EACCES",
++					"ENOENT",
++					"ENOEXEC"
++				].includes(error.code ?? "")) resolve("unavailable");
++				else reject(error);
++			});
++			child.once("close", (exitCode) => resolve(exitCode));
++		});
++		if (code === "unavailable") continue;
++		if (code === 0) return true;
++		throw createLocalMutationError(/^(E[A-Z0-9]+): /.exec(stderr)?.[1], stderr.trim() || `helper exited with code ${code}`);
++	}
++	return false;
++}
++function splitLocalPath(relativePath) {
++	return relativePath.split(path.sep).filter(Boolean);
++}
++/** Fallback check, repeated right before every path-based mutation. */
++async function assertPlainDirectoryChain(root, segments) {
++	let cursor = root;
++	for (const segment of ["", ...segments]) {
++		cursor = path.join(cursor, segment);
++		if (!(await fs$1.lstat(cursor)).isDirectory()) throw createLocalMutationError("ENOTDIR", "ENOTDIR: path component is not a directory");
++	}
++	return cursor;
++}
++async function mkdirpGuarded(root, segments) {
++	for (let index = 0; index < segments.length; index += 1) {
++		const parent = await assertPlainDirectoryChain(root, segments.slice(0, index));
++		await fs$1.mkdir(path.join(parent, segments[index])).catch((error) => {
++			if (error?.code !== "EEXIST") throw error;
++		});
++	}
++	await assertPlainDirectoryChain(root, segments);
++}
++async function removeGuarded(root, segments, recursive) {
++	const parents = segments.slice(0, -1);
++	const targetPath = path.join(await assertPlainDirectoryChain(root, parents), segments.at(-1) ?? "");
++	if (!(await fs$1.lstat(targetPath)).isDirectory()) {
++		await fs$1.unlink(targetPath);
+ 		return;
++	}
++	if (!recursive) throw createLocalMutationError("EISDIR", "EISDIR: path is a directory");
++	for (const entry of await fs$1.readdir(targetPath)) await removeGuarded(root, [...segments, entry], true).catch(ignoreMissingPath);
++	if (segments.length === 0) return;
++	await assertPlainDirectoryChain(root, segments);
++	await fs$1.rmdir(targetPath);
++}
++function ignoreMissingPath(error) {
++	if (error?.code !== "ENOENT") throw error;
++}
++async function resolveLocalMutationPath(target, hostPath) {
++	return {
++		root: await fs$1.realpath(target.mountHostRoot),
++		relativePath: path.relative(target.mountHostRoot, hostPath)
++	};
++}
++async function mkdirpLocalPath(target, hostPath) {
++	const { root, relativePath } = await resolveLocalMutationPath(target, hostPath);
++	if (await runPinnedLocalMutation([
++		"mkdirp",
++		root,
++		relativePath
++	])) return;
++	await mkdirpGuarded(root, splitLocalPath(relativePath));
++}
++async function removeLocalPath(target, hostPath, options) {
++	try {
++		const { root, relativePath } = await resolveLocalMutationPath(target, hostPath);
++		if (await runPinnedLocalMutation([
++			"remove",
++			root,
++			relativePath,
++			options.recursive ? "1" : "0"
++		])) return;
++		await removeGuarded(root, splitLocalPath(relativePath), options.recursive);
+ 	} catch (error) {
+-		if (error?.code !== "EXDEV") throw error;
++		if (!options.force) throw error;
++		ignoreMissingPath(error);
+ 	}
+-	await fs$1.cp(params.from, params.to, {
+-		recursive: true,
+-		force: true,
+-		dereference: false
+-	});
+-	await fs$1.rm(params.from, {
+-		recursive: true,
+-		force: true
+-	});
+ }
+-//#endregion
+-//#region extensions/openshell/src/fs-bridge.ts
++async function renameLocalPath(from, fromHostPath, to, toHostPath) {
++	const source = await resolveLocalMutationPath(from, fromHostPath);
++	const destination = await resolveLocalMutationPath(to, toHostPath);
++	if (await runPinnedLocalMutation([
++		"rename",
++		source.root,
++		source.relativePath,
++		destination.root,
++		destination.relativePath
++	])) return;
++	const sourceSegments = splitLocalPath(source.relativePath);
++	const destinationSegments = splitLocalPath(destination.relativePath);
++	if (sourceSegments.length === 0 || destinationSegments.length === 0) throw createLocalMutationError("EPERM", "EPERM: refusing to replace the mount root");
++	await fs$1.lstat(path.join(source.root, source.relativePath));
++	await mkdirpGuarded(destination.root, destinationSegments.slice(0, -1));
++	const sourceParent = await assertPlainDirectoryChain(source.root, sourceSegments.slice(0, -1));
++	const destinationParent = await assertPlainDirectoryChain(destination.root, destinationSegments.slice(0, -1));
++	await fs$1.rename(path.join(sourceParent, sourceSegments.at(-1)), path.join(destinationParent, destinationSegments.at(-1)));
++}
+ function createOpenShellFsBridge(params) {
+ 	return new OpenShellFsBridge(params.sandbox, params.backend);
+ }
+@@ -331,7 +535,7 @@ var OpenShellFsBridge = class {
+ 			allowMissingLeaf: true,
+ 			allowFinalSymlinkForUnlink: false
+ 		});
+-		await fs$1.mkdir(hostPath, { recursive: true });
++		await mkdirpLocalPath(target, hostPath);
+ 		await this.backend.runRemoteShellScript({
+ 			script: "mkdir -p -- \"$1\"",
+ 			args: [target.containerPath],
+@@ -348,7 +552,7 @@ var OpenShellFsBridge = class {
+ 			allowMissingLeaf: params.force !== false,
+ 			allowFinalSymlinkForUnlink: true
+ 		});
+-		await fs$1.rm(hostPath, {
++		await removeLocalPath(target, hostPath, {
+ 			recursive: params.recursive ?? false,
+ 			force: params.force !== false
+ 		});
+@@ -375,11 +579,7 @@ var OpenShellFsBridge = class {
+ 			allowMissingLeaf: true,
+ 			allowFinalSymlinkForUnlink: false
+ 		});
+-		await fs$1.mkdir(path.dirname(toHostPath), { recursive: true });
+-		await movePathWithCopyFallback({
+-			from: fromHostPath,
+-			to: toHostPath
+-		});
++		await renameLocalPath(from, fromHostPath, to, toHostPath);
+ 		await this.backend.runRemoteShellScript({
+ 			script: "mkdir -p -- \"$(dirname -- \"$2\")\" && mv -- \"$1\" \"$2\"",
+ 			args: [from.containerPath, to.containerPath],
