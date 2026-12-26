@@ -1,5 +1,5 @@
 diff --git a/dist/extensions/openshell/index.js b/dist/extensions/openshell/index.js
-index 60c7581..5444e61 100644
+index 60c7581..5048f33 100644
 --- a/dist/extensions/openshell/index.js
 +++ b/dist/extensions/openshell/index.js
 @@ -16,6 +16,7 @@ import { createRequire } from "node:module";
@@ -10,7 +10,7 @@ index 60c7581..5444e61 100644
  //#region extensions/openshell/src/cli.ts
  const require = createRequire(import.meta.url);
  let cachedBundledOpenShellCommand;
-@@ -253,25 +254,264 @@ async function stageDirectoryContents(params) {
+@@ -253,25 +254,280 @@ async function stageDirectoryContents(params) {
  		});
  	}
  }
@@ -64,6 +64,15 @@ index 60c7581..5444e61 100644
 +	"    info = os.fstat(fd)",
 +	"    return info.st_dev, info.st_ino",
 +	"",
++	"def remove_if_empty(parent_fd, name):",
++	"    try:",
++	"        os.rmdir(name, dir_fd=parent_fd)",
++	"        return True",
++	"    except OSError as error:",
++	"        if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):",
++	"            raise",
++	"        return False",
++	"",
 +	"def empty_dir(fd):",
 +	"    # Iterative, with one open descriptor, so depth is not limited. The way back",
 +	"    # up is only taken when '..' is still the directory we came from.",
@@ -75,6 +84,8 @@ index 60c7581..5444e61 100644
 +	"                try:",
 +	"                    if not stat.S_ISDIR(os.lstat(name, dir_fd=fd).st_mode):",
 +	"                        os.unlink(name, dir_fd=fd)",
++	"                        continue",
++	"                    if remove_if_empty(fd, name):",
 +	"                        continue",
 +	"                    next_fd = os.open(name, DIR_FLAGS, dir_fd=fd)",
 +	"                except FileNotFoundError:",
@@ -105,8 +116,9 @@ index 60c7581..5444e61 100644
 +	"        return",
 +	"    if not recursive:",
 +	"        raise OSError(errno.EISDIR, os.strerror(errno.EISDIR))",
-+	"    empty_dir(os.open(name, DIR_FLAGS, dir_fd=parent_fd))",
-+	"    os.rmdir(name, dir_fd=parent_fd)",
++	"    if not remove_if_empty(parent_fd, name):",
++	"        empty_dir(os.open(name, DIR_FLAGS, dir_fd=parent_fd))",
++	"        os.rmdir(name, dir_fd=parent_fd)",
 +	"",
 +	"def main(operation, root, target, *rest):",
 +	"    if operation == 'mkdirp':",
@@ -228,6 +240,10 @@ index 60c7581..5444e61 100644
 +		return;
 +	}
 +	if (!recursive) throw createLocalMutationError("EISDIR", "EISDIR: path is a directory");
++	if (segments.length > 0 && await fs$1.rmdir(targetPath).then(() => true, (error) => {
++		if (error?.code === "ENOENT") throw error;
++		return false;
++	})) return;
 +	for (const entry of await fs$1.readdir(targetPath)) await removeGuarded(root, [...segments, entry], true).catch(ignoreMissingPath);
 +	if (segments.length === 0) return;
 +	await assertPlainDirectoryChain(root, segments);
@@ -290,7 +306,7 @@ index 60c7581..5444e61 100644
  function createOpenShellFsBridge(params) {
  	return new OpenShellFsBridge(params.sandbox, params.backend);
  }
-@@ -331,7 +571,7 @@ var OpenShellFsBridge = class {
+@@ -331,7 +587,7 @@ var OpenShellFsBridge = class {
  			allowMissingLeaf: true,
  			allowFinalSymlinkForUnlink: false
  		});
@@ -299,7 +315,7 @@ index 60c7581..5444e61 100644
  		await this.backend.runRemoteShellScript({
  			script: "mkdir -p -- \"$1\"",
  			args: [target.containerPath],
-@@ -348,7 +588,7 @@ var OpenShellFsBridge = class {
+@@ -348,7 +604,7 @@ var OpenShellFsBridge = class {
  			allowMissingLeaf: params.force !== false,
  			allowFinalSymlinkForUnlink: true
  		});
@@ -308,7 +324,7 @@ index 60c7581..5444e61 100644
  			recursive: params.recursive ?? false,
  			force: params.force !== false
  		});
-@@ -375,11 +615,7 @@ var OpenShellFsBridge = class {
+@@ -375,11 +631,7 @@ var OpenShellFsBridge = class {
  			allowMissingLeaf: true,
  			allowFinalSymlinkForUnlink: false
  		});
