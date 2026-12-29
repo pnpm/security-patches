@@ -1,14 +1,35 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index 94e5304..3787475 100644
+index 94e5304..337a310 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -321,11 +321,19 @@ module.exports = warner(class Parser extends EE {
+@@ -39,6 +39,7 @@ const PROCESSENTRY = Symbol('processEntry')
+ const EX = Symbol('extendedHeader')
+ const GEX = Symbol('globalExtendedHeader')
+ const META = Symbol('meta')
++const METARAW = Symbol('metaRaw')
+ const EMITMETA = Symbol('emitMeta')
+ const BUFFER = Symbol('buffer')
+ const QUEUE = Symbol('queue')
+@@ -198,7 +199,11 @@ module.exports = warner(class Parser extends EE {
+               entry.resume()
+             } else if (entry.size > 0) {
+               this[META] = ''
+-              entry.on('data', c => this[META] += c)
++              this[METARAW] = ''
++              entry.on('data', c => {
++                this[META] += c
++                this[METARAW] += c.toString('latin1')
++              })
+               this[STATE] = 'meta'
+             }
+           } else {
+@@ -321,11 +326,19 @@ module.exports = warner(class Parser extends EE {
      switch (entry.type) {
        case 'ExtendedHeader':
        case 'OldExtendedHeader':
 -        this[EX] = Pax.parse(this[META], this[EX], false)
 +        try {
-+          this[EX] = Pax.parse(this[META], this[EX], false)
++          this[EX] = Pax.parse(this[META], this[EX], false, this[METARAW])
 +        } catch (er) {
 +          this.abort(er)
 +        }
@@ -17,14 +38,14 @@ index 94e5304..3787475 100644
        case 'GlobalExtendedHeader':
 -        this[GEX] = Pax.parse(this[META], this[GEX], true)
 +        try {
-+          this[GEX] = Pax.parse(this[META], this[GEX], true)
++          this[GEX] = Pax.parse(this[META], this[GEX], true, this[METARAW])
 +        } catch (er) {
 +          this.abort(er)
 +        }
          break
  
        case 'NextFileHasLongPath':
-@@ -470,6 +478,11 @@ module.exports = warner(class Parser extends EE {
+@@ -470,6 +483,11 @@ module.exports = warner(class Parser extends EE {
    }
  
    [CONSUMECHUNK] (chunk) {
@@ -37,22 +58,45 @@ index 94e5304..3787475 100644
        this[BUFFERCONCAT](chunk)
      } else if (!chunk && !this[BUFFER]) {
 diff --git a/lib/pax.js b/lib/pax.js
-index 4a7ca85..b9d6e85 100644
+index 4a7ca85..cbcf0cd 100644
 --- a/lib/pax.js
 +++ b/lib/pax.js
-@@ -132,6 +132,12 @@ const parseKVLine = (set, line) => {
-     return set
+@@ -112,11 +112,34 @@ class Pax {
    }
+ }
  
-+  // GNU tar skips every blank after the length and uses the record. Python
-+  // and bsdtar keep them in the key. Refuse the archive, as tar 8.1.3 does.
-+  if (/^\d+[ \t]{2}/.test(line)) {
-+    throw new Error('invalid PAX record')
+-Pax.parse = (string, ex, g) => new Pax(merge(parseKV(string), ex), g)
++Pax.parse = (string, ex, g, raw = Buffer.from(string).toString('latin1')) => {
++  checkRecords(raw)
++  return new Pax(merge(parseKV(string), ex), g)
++}
+ 
+ const merge = (a, b) =>
+   b ? Object.keys(a).reduce((s, k) => (s[k] = a[k], s), b) : a
+ 
++// GNU tar skips every blank after the length of a record and uses the
++// record. Python and bsdtar keep them in the key. Refuse the archive, as
++// tar 8.1.3 does. `raw` has one character for each byte.
++const checkRecords = raw => {
++  const re = /(\d+)[ \t]([ \t]?)/y
++  let pos = 0
++  while (pos < raw.length) {
++    re.lastIndex = pos
++    const m = re.exec(raw)
++    const end = m ? pos + Number(m[1]) : 0
++    if (!m || end <= pos + m[1].length + 1 || raw[end - 1] !== '\n') {
++      return
++    }
++    if (m[2]) {
++      throw new Error('invalid PAX record')
++    }
++    pos = end
 +  }
++}
 +
-   line = line.slice((n + ' ').length)
-   const kv = line.split('=')
-   const k = kv.shift().replace(/^SCHILY\.(dev|ino|nlink)/, '$1')
+ const parseKV = string =>
+   string
+     .replace(/\n$/, '')
 diff --git a/lib/unpack.js b/lib/unpack.js
 index 03172e2..ecd1711 100644
 --- a/lib/unpack.js
