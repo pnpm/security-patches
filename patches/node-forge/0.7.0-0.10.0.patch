@@ -7,7 +7,7 @@ deleted file mode 100644
 diff --git a/dist/forge.min.js.map b/dist/forge.min.js.map
 deleted file mode 100644
 diff --git a/lib/asn1.js b/lib/asn1.js
-index e0fea0e..e2c7ea3 100644
+index af9fe52..abb0144 100644
 --- a/lib/asn1.js
 +++ b/lib/asn1.js
 @@ -462,6 +462,9 @@ function _fromDer(bytes, remaining, depth, options) {
@@ -46,8 +46,22 @@ index e0fea0e..e2c7ea3 100644
  }
  
  /**
+diff --git a/lib/util.js b/lib/util.js
+index 3e31690..3ab1d80 100644
+--- a/lib/util.js
++++ b/lib/util.js
+@@ -1613,7 +1613,8 @@ util.decode64 = function(input) {
+     enc3 = _base64Idx[input.charCodeAt(i++) - 43];
+     enc4 = _base64Idx[input.charCodeAt(i++) - 43];
+ 
+-    output += String.fromCharCode((enc1 << 2) | (enc2 >> 4));
++    // a misplaced '=' has index 64, so keep the result within a byte
++    output += String.fromCharCode(((enc1 << 2) | (enc2 >> 4)) & 0xFF);
+     if(enc3 !== 64) {
+       // decoded at least 2 bytes
+       output += String.fromCharCode(((enc2 & 15) << 4) | (enc3 >> 2));
 diff --git a/lib/x509.js b/lib/x509.js
-index 95dbc29..7ef1281 100644
+index 0f9ff66..6811b8b 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -183,6 +183,7 @@ var x509CertificateValidator = {
@@ -58,7 +72,7 @@ index 95dbc29..7ef1281 100644
        value: [{
          name: 'Certificate.TBSCertificate.signature.algorithm',
          tagClass: asn1.Class.UNIVERSAL,
-@@ -689,6 +690,29 @@ var _readSignatureParameters = function(oid, obj, fillDefaults) {
+@@ -688,6 +689,29 @@ var _readSignatureParameters = function(oid, obj, fillDefaults) {
    return params;
  };
  
@@ -88,7 +102,7 @@ index 95dbc29..7ef1281 100644
  /**
   * Converts an X.509 certificate from PEM format.
   *
-@@ -918,6 +942,9 @@ pki.createCertificate = function() {
+@@ -915,6 +939,9 @@ pki.createCertificate = function() {
    cert.signature = null;
    cert.siginfo = {};
    cert.siginfo.algorithmOid = null;
@@ -98,7 +112,7 @@ index 95dbc29..7ef1281 100644
    cert.validity = {};
    cert.validity.notBefore = new Date();
    cert.validity.notAfter = new Date();
-@@ -1041,6 +1068,7 @@ pki.createCertificate = function() {
+@@ -1038,6 +1065,7 @@ pki.createCertificate = function() {
        throw error;
      }
      cert.signatureOid = cert.siginfo.algorithmOid = algorithmOid;
@@ -106,7 +120,7 @@ index 95dbc29..7ef1281 100644
  
      // get TBSCertificate, convert to DER
      cert.tbsCertificate = pki.getTBSCertificate(cert);
-@@ -1074,6 +1102,10 @@ pki.createCertificate = function() {
+@@ -1070,6 +1098,10 @@ pki.createCertificate = function() {
        throw error;
      }
  
@@ -117,7 +131,7 @@ index 95dbc29..7ef1281 100644
      var md = child.md;
      if(md === null) {
        // check signature OID for supported signature types
-@@ -1107,10 +1139,9 @@ pki.createCertificate = function() {
+@@ -1103,10 +1135,9 @@ pki.createCertificate = function() {
          throw error;
        }
  
@@ -130,7 +144,7 @@ index 95dbc29..7ef1281 100644
      }
  
      if(md !== null) {
-@@ -1301,6 +1332,11 @@ pki.certificateFromAsn1 = function(obj, computeHash) {
+@@ -1297,6 +1328,11 @@ pki.certificateFromAsn1 = function(obj, computeHash) {
    cert.siginfo.algorithmOid = forge.asn1.derToOid(capture.certinfoSignatureOid);
    cert.siginfo.parameters = _readSignatureParameters(cert.siginfo.algorithmOid,
      capture.certinfoSignatureParams, false);
@@ -142,7 +156,7 @@ index 95dbc29..7ef1281 100644
    cert.signature = capture.certSignature;
  
    var validity = [];
-@@ -1365,9 +1401,8 @@ pki.certificateFromAsn1 = function(obj, computeHash) {
+@@ -1361,9 +1397,8 @@ pki.certificateFromAsn1 = function(obj, computeHash) {
        throw error;
      }
  
@@ -154,7 +168,7 @@ index 95dbc29..7ef1281 100644
    }
  
    // handle issuer, build issuer message digest
-@@ -1709,9 +1744,8 @@ pki.certificationRequestFromAsn1 = function(obj, computeHash) {
+@@ -1705,9 +1740,8 @@ pki.certificationRequestFromAsn1 = function(obj, computeHash) {
        throw error;
      }
  
@@ -166,7 +180,7 @@ index 95dbc29..7ef1281 100644
    }
  
    // handle subject, build subject message digest
-@@ -1880,11 +1914,11 @@ pki.createCertificationRequest = function() {
+@@ -1875,11 +1909,11 @@ pki.createCertificationRequest = function() {
          throw error;
        }
  
@@ -181,3 +195,53 @@ index 95dbc29..7ef1281 100644
      }
  
      if(md !== null) {
+@@ -1936,6 +1970,19 @@ pki.createCertificationRequest = function() {
+   return csr;
+ };
+ 
++/**
++ * Returns true if a name has a character above 0xFF. Only the low byte of such
++ * a character is written to DER, which can turn a name into another one, so
++ * the name must be encoded first.
++ *
++ * @param value the name.
++ *
++ * @return true if a character is above 0xFF, false if not.
++ */
++function _hasWideCharacter(value) {
++  return typeof value === 'string' && /[\u0100-\uffff]/.test(value);
++}
++
+ /**
+  * Converts an X.509 subject or issuer to an ASN.1 RDNSequence.
+  *
+@@ -1965,6 +2012,11 @@ function _dnToAsn1(obj) {
+       }
+       // FIXME: handle more encodings
+     }
++    // other types have one byte per character
++    if(valueTagClass !== asn1.Type.BMPSTRING && _hasWideCharacter(value)) {
++      valueTagClass = asn1.Type.UTF8;
++      value = forge.util.encodeUtf8(value);
++    }
+ 
+     // create a RelativeDistinguishedName set
+     // each value in the set is an AttributeTypeAndValue first
+@@ -2267,6 +2319,8 @@ function _fillMissingExtensionFields(e, options) {
+           // deprecated ... convert value to OID
+           value = asn1.oidToDer(value);
+         }
++      } else if(_hasWideCharacter(value)) {
++        value = forge.util.encodeUtf8(value);
+       }
+       e.value.value.push(asn1.create(
+         asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
+@@ -2338,6 +2392,8 @@ function _fillMissingExtensionFields(e, options) {
+           // deprecated ... convert value to OID
+           value = asn1.oidToDer(value);
+         }
++      } else if(_hasWideCharacter(value)) {
++        value = forge.util.encodeUtf8(value);
+       }
+       fullNameGeneralNames.value.push(asn1.create(
+         asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
