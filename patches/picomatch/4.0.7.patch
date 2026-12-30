@@ -1,8 +1,8 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..57472e06c920c22d55786d33f20fbc7907b9583c 100644
+index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..63bbcf72c89c0e2f62e09c0c41ff7ad3ba96c78e 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -346,6 +346,161 @@ const analyzeRepeatedExtglob = (body, options) => {
+@@ -346,6 +346,178 @@ const analyzeRepeatedExtglob = (body, options) => {
    return { risky: false };
  };
  
@@ -40,9 +40,15 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..57472e06c920c22d55786d33f20fbc79
 +    risky: true,
 +    safeOutput: '(?:' + source + ')' + (optional ? '?' : '')
 +  });
++  // A nested rewrite can still contain an unbounded star, even though
++  // its source tokens have been replaced with a single text token.
++  if (bodyTokens.some(tok => tok.repeatedWildcard)) return { risky: true };
 +  if (bodyTokens.some(tok => tok.type === 'globstar')) {
-+    return bodyTokens.length === 1 ? { risky: false, collapse: true } : { risky: true };
++    // At either end of a path the globstar can absorb the other copies.
++    const edge = /^(?:\*\*\/[a-zA-Z0-9_./-]+|[a-zA-Z0-9_./-]+\/\*\*)$/.test(body);
++    return bodyTokens.length === 1 || edge ? { risky: false, collapse: true } : { risky: true };
 +  }
++  const capturedStar = opts.capture ? '(' + chars.STAR + ')' : chars.STAR;
 +
 +  const opensExtglob = index => {
 +    const next = bodyTokens[index + 1];
@@ -77,12 +83,22 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..57472e06c920c22d55786d33f20fbc79
 +      const word = '(?:' + [...new Set(fixed.map(utils.escapeRegex))].join('|') + ')';
 +      const text = value => value.split('?').map(utils.escapeRegex).join(chars.QMARK);
 +      if (wild.every(branch => /^\*[a-zA-Z0-9_.?-]+$/.test(branch))) {
-+        const ends = wild.map(branch => text(branch.slice(1))).join('|');
-+        return bounded(word + '+|' + chars.STAR + '(?:' + ends + ')' + word + '*');
++        const ends = wild.map(branch => capturedStar + text(branch.slice(1))).join('|');
++        return bounded(word + '+|(?:' + ends + ')' + word + '*');
 +      }
 +      if (wild.every(branch => /^[a-zA-Z0-9_.?-]+\*$/.test(branch))) {
-+        const starts = wild.map(branch => text(branch.slice(0, -1))).join('|');
-+        return bounded(word + '+|' + word + '*(?:' + starts + ')' + chars.STAR);
++        // Use the parser's dot guards and wildcard captures verbatim.
++        const tails = [];
++        bodyTokens.forEach((tok, i) => {
++          if (tok.type !== 'star') return;
++          const prev = bodyTokens[i - 1];
++          const prefix = wild[tails.length].slice(0, -1);
++          const start = prev && prev.type === 'dot' && prefix.endsWith('.')
++            ? text(prefix.slice(0, -1)) + prev.output
++            : text(prefix);
++          tails.push(start + tok.output);
++        });
++        return bounded(word + '+|' + word + '*(?:' + tails.join('|') + ')');
 +      }
 +
 +      // Each further directory prefix consumes a mandatory separator.
@@ -91,7 +107,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..57472e06c920c22d55786d33f20fbc79
 +        const slash = bodyTokens.find(tok => tok.type === 'slash');
 +        if (slash) {
 +          const dir = text(wild[0].slice(0, -2)) + (slash.output || slash.value);
-+          return bounded(word + '+|' + word + '*' + dir + '(?:' + chars.STAR + dir + ')*' + chars.STAR);
++          return bounded(word + '+|' + word + '*' + dir + '(?:' + chars.STAR + dir + ')*' + capturedStar);
 +        }
 +      }
 +    }
@@ -129,8 +145,9 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..57472e06c920c22d55786d33f20fbc79
 +    !staysInSegment(bodyTokens[0], windows, flags)) {
 +    const bracket = bodyTokens[0].output || bodyTokens[0].value;
 +    if (bracket[0] === '[') {
-+      const unit = bracket + star + bodyTokens.slice(2).map(tok => tok.value).join('');
-+      return bounded(unit + '(?:(?=' + chars.SLASH_LITERAL + ')' + unit + ')*');
++      const suffix = bodyTokens.slice(2).map(tok => tok.value).join('');
++      const earlier = bracket + star + suffix + '(?=' + chars.SLASH_LITERAL + ')';
++      return bounded('(?:' + earlier + ')*' + bracket + capturedStar + suffix);
 +    }
 +  }
 +
@@ -164,7 +181,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..57472e06c920c22d55786d33f20fbc79
  /**
   * Parse the given input string.
   * @param {String} input
-@@ -510,7 +665,8 @@ const parse = (input, options) => {
+@@ -510,7 +682,8 @@ const parse = (input, options) => {
  
      if (tok.value || tok.output) append(tok);
      if (prev && prev.type === 'text' && tok.type === 'text') {
@@ -174,7 +191,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..57472e06c920c22d55786d33f20fbc79
        prev.value += tok.value;
        return;
      }
-@@ -539,7 +695,15 @@ const parse = (input, options) => {
+@@ -539,7 +712,15 @@ const parse = (input, options) => {
    const extglobClose = token => {
      const literal = input.slice(token.startIndex, state.index + 1);
      const body = input.slice(token.startIndex + 2, state.index);
@@ -191,7 +208,15 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..57472e06c920c22d55786d33f20fbc79
  
      if ((token.type === 'plus' || token.type === 'star') && analysis.risky) {
        const safeOutput = analysis.safeOutput
-@@ -565,6 +729,10 @@ const parse = (input, options) => {
+@@ -548,6 +729,7 @@ const parse = (input, options) => {
+       const open = tokens[token.tokensIndex];
+ 
+       open.type = 'text';
++      open.repeatedWildcard = !!analysis.safeOutput;
+       open.value = literal;
+       open.output = safeOutput || utils.escapeRegex(literal);
+ 
+@@ -565,6 +747,10 @@ const parse = (input, options) => {
        return;
      }
  
