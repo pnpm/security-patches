@@ -167,7 +167,7 @@ index 4d11e89..f5e624b 100644
    // increment last 32 bits of block only
    block[block.length - 1] = (block[block.length - 1] + 1) & 0xFFFFFFFF;
 diff --git a/lib/x509.js b/lib/x509.js
-index 11f22e2..00550bc 100644
+index 11f22e2..d4b26da 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -1959,6 +1959,19 @@ pki.createCertificationRequest = function() {
@@ -306,7 +306,27 @@ index 11f22e2..00550bc 100644
        value = value.replace(/[ \t\n\v\f\r]+/g, ' ');
        if(value.charAt(0) === ' ') {
          value = value.substr(1);
-@@ -3147,10 +3224,11 @@ function _isHostName(value) {
+@@ -3112,7 +3189,8 @@ function _canonicalAttributes(attrs) {
+ /**
+  * Returns true if a commonName value looks like a host name: letters,
+  * digits, '_', and '-' and '.' only inside labels, with at least two
+- * labels (as OpenSSL's cn2dnsid()).
++ * labels (as OpenSSL's cn2dnsid()), and optionally one trailing '.' (a
++ * fully qualified name, which host name matching accepts).
+  *
+  * @param value the commonName value.
+  *
+@@ -3122,6 +3200,9 @@ function _isHostName(value) {
+   if(typeof value !== 'string') {
+     return false;
+   }
++  if(value.charAt(value.length - 1) === '.') {
++    value = value.substr(0, value.length - 1);
++  }
+   var labels = false;
+   for(var i = 0; i < value.length; ++i) {
+     var c = value.charAt(i);
+@@ -3147,10 +3228,11 @@ function _isHostName(value) {
  /**
   * Gets the names of a certificate's subject that name constraints apply to:
   * the subject DN, any emailAddress attributes in the subject DN (as
@@ -322,7 +342,7 @@ index 11f22e2..00550bc 100644
   *
   * @param cert the certificate.
   * @param leaf true if cert is the end-entity certificate.
-@@ -3176,14 +3254,16 @@ function _getConstrainedNames(cert, leaf) {
+@@ -3176,14 +3258,16 @@ function _getConstrainedNames(cert, leaf) {
    var hasDnsName = false;
    for(i = 0; i < cert.extensions.length; ++i) {
      var san = cert.extensions[i];
@@ -341,7 +361,7 @@ index 11f22e2..00550bc 100644
          hasDnsName = true;
        }
        switch(altName.type) {
-@@ -3207,8 +3287,13 @@ function _getConstrainedNames(cert, leaf) {
+@@ -3207,8 +3291,13 @@ function _getConstrainedNames(cert, leaf) {
    }
    if(leaf && !hasDnsName) {
      for(i = 0; i < attrs.length; ++i) {
@@ -357,7 +377,7 @@ index 11f22e2..00550bc 100644
        }
      }
    }
-@@ -3244,15 +3329,21 @@ function _addConstrainedName(names, type, value) {
+@@ -3244,15 +3333,21 @@ function _addConstrainedName(names, type, value) {
        }
        break;
      case 4:
@@ -382,7 +402,7 @@ index 11f22e2..00550bc 100644
        if(m) {
          var host = m[1].substr(m[1].lastIndexOf('@') + 1);
          if(host.charAt(0) === '[') {
-@@ -3265,7 +3356,7 @@ function _addConstrainedName(names, type, value) {
+@@ -3265,7 +3360,7 @@ function _addConstrainedName(names, type, value) {
            }
            name.host = host.toLowerCase();
          }
@@ -391,7 +411,89 @@ index 11f22e2..00550bc 100644
        }
        break;
      case 7:
-@@ -3690,13 +3781,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3280,6 +3375,35 @@ function _addConstrainedName(names, type, value) {
+   }
+ }
+ 
++/**
++ * Removes the trailing '.' of a fully qualified host name ("example.com."),
++ * which host name matching ignores, so that names and name constraint bases
++ * are compared in the same form.
++ *
++ * @param host the host name, or another value to return as is.
++ *
++ * @return the host name without one trailing '.'.
++ */
++function _trimHost(host) {
++  if(typeof host === 'string' && host.charAt(host.length - 1) === '.') {
++    return host.substr(0, host.length - 1);
++  }
++  return host;
++}
++
++/**
++ * Returns true if a host name can't be compared with name constraints even
++ * without a trailing '.': it is '.' or ends with '..'.
++ *
++ * @param host the host name, or another value.
++ *
++ * @return true if the host name can't be compared.
++ */
++function _isMalformedHost(host) {
++  return typeof host === 'string' &&
++    (host === '.' || host.substr(host.length - 2) === '..');
++}
++
+ /**
+  * Returns true if a host name is within a host constraint, as used for
+  * rfc822Name and uniformResourceIdentifier: a base that starts with a period
+@@ -3299,7 +3423,8 @@ function _hostMatchesConstraint(host, base) {
+ 
+ /**
+  * Returns true if a name is within the given name constraint subtree. The
+- * subtree must be of the same type as the name and be supported.
++ * subtree must be of the same type as the name and be supported. Host names
++ * are compared without a trailing '.'.
+  *
+  * @param name the name from _getConstrainedNames.
+  * @param subtree the subtree from _prepareSubtrees.
+@@ -3307,8 +3432,8 @@ function _hostMatchesConstraint(host, base) {
+  * @return true if the name is within the subtree, false if not.
+  */
+ function _nameMatchesConstraint(name, subtree) {
+-  var value = name.host;
+-  var base = subtree.host;
++  var value = _trimHost(name.host);
++  var base = _trimHost(subtree.host);
+   var i;
+   switch(name.type) {
+     case 1:
+@@ -3411,6 +3536,14 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+   var subtree;
+   var typeName;
+ 
++  // host names that can't be compared even without a trailing '.' fail
++  // closed below, like other names that can't be checked
++  for(k = 0; k < names.length; ++k) {
++    if(_isMalformedHost(names[k].host)) {
++      subject.unsupported[names[k].type] = true;
++    }
++  }
++
+   for(i = 0; i < count && work.checks <= _maxNameConstraintChecks; ++i) {
+     nc = constraints[i];
+     work.checks += (names.length + 1) *
+@@ -3437,7 +3570,8 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+     for(n = 0; n < all.length; ++n) {
+       subtree = all[n];
+       if((subtree.type in subject.unsupported) ||
+-        (!subtree.supported && subtree.type in subject.types)) {
++        ((!subtree.supported || _isMalformedHost(subtree.host)) &&
++        subtree.type in subject.types)) {
+         typeName = _generalNameTypes[subtree.type] || String(subtree.type);
+         return {
+           message: 'Certificate name constraint of type ' + typeName +
+@@ -3690,13 +3824,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
    var ncCount = [];
    var ncWork = {checks: 0};
    var last = certs[certs.length - 1];
