@@ -1,5 +1,5 @@
 diff --git a/src/htmlminifier.js b/src/htmlminifier.js
-index f59851c..1f77537 100644
+index f59851c..fab95a1 100644
 --- a/src/htmlminifier.js
 +++ b/src/htmlminifier.js
 @@ -9,14 +9,90 @@ var TokenChain = require('./tokenchain');
@@ -731,24 +731,29 @@ index f59851c..1f77537 100644
          // Escape any `&` symbols that start either:
          // 1) a legacy named character reference (i.e. one that doesn't end with `;`)
          // 2) or any other character reference (i.e. one that does end with `;`)
-@@ -1296,8 +1727,14 @@ async function minify(value, options, partialMarkup) {
+@@ -1296,8 +1727,20 @@ async function minify(value, options, partialMarkup) {
      squashTrailingWhitespace('br');
    }
  
--  return joinResultSegments(buffer, options, uidPattern ? function(str) {
--    return str.replace(uidPattern, function(match, prefix, index, suffix) {
 +  separateDelimiters(buffer, options, function(str) {
 +    return uidIgnore ? str.replace(new RegExp('<!--' + uidIgnore + '([0-9]+)-->', 'g'), function(match, index) {
 +      return ignoredMarkupChunks[+index];
 +    }) : str;
 +  });
 +
-+  return joinResultSegments(buffer, options, uidPattern ? function(str, context, position) {
++  // The line wrapper supplies one segment at a time, omitting its newline.
++  const context = uidPattern && options.maxLineLength && buffer.join('');
++  let cursor = 0;
+   return joinResultSegments(buffer, options, uidPattern ? function(str) {
+-    return str.replace(uidPattern, function(match, prefix, index, suffix) {
++    const position = cursor;
++    cursor += str.length;
++    if (context && context[cursor] === '\n') cursor++;
 +    return str.replace(uidPattern, function(match, prefix, index, suffix, offset, text) {
        var chunk = ignoredCustomMarkupChunks[+index][0];
        if (options.collapseWhitespace) {
          if (prefix !== '\t') {
-@@ -1306,10 +1743,11 @@ async function minify(value, options, partialMarkup) {
+@@ -1306,10 +1749,11 @@ async function minify(value, options, partialMarkup) {
          if (suffix !== '\t') {
            chunk += suffix;
          }
@@ -761,32 +766,6 @@ index f59851c..1f77537 100644
        }
        return chunk;
      });
-@@ -1326,19 +1764,23 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
-   var noNewlinesBeforeTagClose = options.noNewlinesBeforeTagClose;
- 
-   if (maxLineLength) {
-+    const context = results.join('');
-+    let position = 0;
-     var line = '', lines = [];
-     while (results.length) {
-       var len = line.length;
-       var end = results[0].indexOf('\n');
-+      const segmentLength = end < 0 ? results[0].length : end + 1;
-       var isClosingTag = Boolean(results[0].match(endTag));
-       var shouldKeepSameLine = noNewlinesBeforeTagClose && isClosingTag;
-       if (end < 0) {
--        line += restoreIgnore(restoreCustom(results.shift()));
-+        line += restoreIgnore(restoreCustom(results.shift(), context, position));
-       }
-       else {
--        line += restoreIgnore(restoreCustom(results[0].slice(0, end)));
-+        line += restoreIgnore(restoreCustom(results[0].slice(0, end), context, position));
-         results[0] = results[0].slice(end + 1);
-       }
-+      position += segmentLength;
-       if (len > 0 && line.length > maxLineLength && !shouldKeepSameLine) {
-         lines.push(line.slice(0, len));
-         line = line.slice(len);
 diff --git a/src/htmlparser.js b/src/htmlparser.js
 --- a/src/htmlparser.js
 +++ b/src/htmlparser.js
