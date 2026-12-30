@@ -123,7 +123,7 @@ index 5d88f6c..07aaa88 100644
  
  const decSmallNumber = (buf, off, size) =>
 diff --git a/lib/parse.js b/lib/parse.js
-index d9a49ad..d5292a5 100644
+index d9a49ad..9a6822c 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
 @@ -26,6 +26,8 @@ const Header = require('./header.js')
@@ -135,7 +135,69 @@ index d9a49ad..d5292a5 100644
  const Entry = require('./read-entry.js')
  const Pax = require('./pax.js')
  const zlib = require('minizlib')
-@@ -145,7 +147,13 @@ module.exports = warner(class Parser extends EE {
+@@ -39,6 +41,8 @@ const PROCESSENTRY = Symbol('processEntry')
+ const EX = Symbol('extendedHeader')
+ const GEX = Symbol('globalExtendedHeader')
+ const META = Symbol('meta')
++const METARAW = Symbol('metaRaw')
++const GNUNAMES = Symbol('gnuNames')
+ const EMITMETA = Symbol('emitMeta')
+ const BUFFER = Symbol('buffer')
+ const QUEUE = Symbol('queue')
+@@ -61,6 +65,43 @@ const SAW_VALID_ENTRY = Symbol('sawValidEntry')
+ const SAW_NULL_BLOCK = Symbol('sawNullBlock')
+ const SAW_EOF = Symbol('sawEOF')
+ 
++// The field that each GNU long name entry gives to the next entry.
++const gnuNameFields = new Map([
++  ['NextFileHasLongPath', 'path'],
++  ['OldGnuLongPath', 'path'],
++  ['NextFileHasLongLinkpath', 'linkpath']
++])
++// True if a PAX header has a record for `field`. `raw` has one character
++// for each byte of the header.
++const hasPaxRecord = (meta, raw, field) => {
++  const key = `${field}=`
++  // `Pax.parse` reads each line as a record, also in a value that has more
++  // than one line.
++  const used = meta.split('\n').some(line => {
++    const n = parseInt(line, 10)
++    return n === Buffer.byteLength(line) + 1 &&
++      line.slice(String(n).length + 1).startsWith(key)
++  })
++  if (used) {
++    return true
++  }
++  // Other programs read the records by their length in bytes.
++  let pos = 0
++  while (pos < raw.length) {
++    const rest = raw.slice(pos)
++    const m = /^(\d+)[ \t]+/.exec(rest)
++    const len = m ? Number(m[1]) : 0
++    if (!m || len <= m[0].length || rest[len - 1] !== '\n') {
++      // The length is not valid, so look at each line of the rest.
++      return new RegExp(`(?:^|\\n)\\d+[ \\t]+${key}`).test(rest)
++    }
++    if (rest.startsWith(key, m[0].length)) {
++      return true
++    }
++    pos += len
++  }
++  return false
++}
+ const noop = _ => true
+ 
+ module.exports = warner(class Parser extends EE {
+@@ -107,6 +148,8 @@ module.exports = warner(class Parser extends EE {
+     this[WRITEENTRY] = null
+     this[STATE] = 'begin'
+     this[META] = ''
++    this[METARAW] = ''
++    this[GNUNAMES] = new Set()
+     this[EX] = null
+     this[GEX] = null
+     this[ENDED] = false
+@@ -145,7 +188,13 @@ module.exports = warner(class Parser extends EE {
        this[SAW_NULL_BLOCK] = false
        if (!header.cksumValid)
          this.warn('TAR_ENTRY_INVALID', 'checksum failure', {header})
@@ -150,9 +212,13 @@ index d9a49ad..d5292a5 100644
          this.warn('TAR_ENTRY_INVALID', 'path is required', {header})
        else {
          const type = header.type
-@@ -173,10 +181,9 @@ module.exports = warner(class Parser extends EE {
+@@ -172,18 +221,25 @@ module.exports = warner(class Parser extends EE {
+           }
  
            if (entry.meta) {
++            const gnuField = gnuNameFields.get(entry.type)
++            if (gnuField && entry.size > 0)
++              this[GNUNAMES].add(gnuField)
              if (entry.size > this.maxMetaEntrySize) {
 -              entry.ignore = true
 -              this[EMIT]('ignoredEntry', entry)
@@ -163,7 +229,35 @@ index d9a49ad..d5292a5 100644
 +              this.abort(new Error(`${entry.type} entry larger than maxMetaEntrySize`))
              } else if (entry.size > 0) {
                this[META] = ''
-               entry.on('data', c => this[META] += c)
+-              entry.on('data', c => this[META] += c)
++              this[METARAW] = ''
++              entry.on('data', c => {
++                this[META] += c
++                this[METARAW] += c.toString('binary')
++              })
+               this[STATE] = 'meta'
+             }
+           } else {
+             this[EX] = null
++            this[GNUNAMES].clear()
+             entry.ignore = entry.ignore || !this.filter(entry.path, entry)
+ 
+             if (entry.ignore) {
+@@ -293,6 +349,14 @@ module.exports = warner(class Parser extends EE {
+     switch (entry.type) {
+       case 'ExtendedHeader':
+       case 'OldExtendedHeader':
++        // GNU tar uses the PAX name. bsdtar and Python use the GNU long
++        // name.
++        for (const field of this[GNUNAMES]) {
++          if (hasPaxRecord(this[META], this[METARAW], field)) {
++            this.abort(new Error('PAX name after a GNU long name'))
++            return
++          }
++        }
+         this[EX] = Pax.parse(this[META], this[EX], false)
+         break
+ 
 diff --git a/lib/replace.js b/lib/replace.js
 index 84525fb..339cd52 100644
 --- a/lib/replace.js
