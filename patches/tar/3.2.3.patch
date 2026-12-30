@@ -1,5 +1,26 @@
+diff --git a/lib/create.js b/lib/create.js
+index 5d46b3b..f17fa4c 100644
+--- a/lib/create.js
++++ b/lib/create.js
+@@ -59,6 +59,7 @@ const createFile = (opt, files, cb) => {
+   const promise = new Promise((res, rej) => {
+     stream.on('error', rej)
+     stream.on('close', res)
++    p.once('error', _ => stream.end())
+     p.on('error', rej)
+   })
+ 
+@@ -90,7 +91,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.substr(1)),
+         noResume: true,
+         onentry: entry => p.add(entry)
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     else
+       p.add(file)
+   }
 diff --git a/lib/extract.js b/lib/extract.js
-index 53ecf67..b3a0605 100644
+index 53ecf67..7b0f46b 100644
 --- a/lib/extract.js
 +++ b/lib/extract.js
 @@ -112,6 +112,8 @@ const extractFile = (opt, cb) => {
@@ -7,12 +28,105 @@ index 53ecf67..b3a0605 100644
          stream.on('error', reject)
          stream.pipe(u)
 +        // The parser stops reading when it aborts, so close the file.
-+        u.on('abort', () => stream.destroy())
++        u.on('abort', _ => stream.destroy())
        }
      })
    })
+diff --git a/lib/header.js b/lib/header.js
+index db002e8..c4fdb83 100644
+--- a/lib/header.js
++++ b/lib/header.js
+@@ -11,7 +11,7 @@ const large = require('./large-numbers.js')
+ const TYPE = Symbol('type')
+ 
+ class Header {
+-  constructor (data, off) {
++  constructor (data, off, ex) {
+     this.cksumValid = false
+     this.needPax = false
+     this.nullBlock = false
+@@ -34,12 +34,12 @@ class Header {
+     this.ctime = null
+ 
+     if (Buffer.isBuffer(data)) {
+-      this.decode(data, off || 0)
++      this.decode(data, off || 0, ex)
+     } else if (data)
+       this.set(data)
+   }
+ 
+-  decode (buf, off) {
++  decode (buf, off, ex) {
+     if (!off)
+       off = 0
+ 
+@@ -52,14 +52,12 @@ class Header {
+     this.gid = decNumber(buf, off + 116, 8)
+     this.size = decNumber(buf, off + 124, 12)
+     this.mtime = decDate(buf, off + 136, 12)
+-    this.cksum = decNumber(buf, off + 148, 12)
++    this.cksum = decCksum(buf, off + 148)
+ 
+     // old tar versions marked dirs as a file with a trailing /
+     this[TYPE] = decString(buf, off + 156, 1)
+     if (this[TYPE] === '')
+       this[TYPE] = '0'
+-    if (this[TYPE] === '0' && this.path.substr(-1) === '/')
+-      this[TYPE] = '5'
+ 
+     // tar implementations sometimes incorrectly put the stat(dir).size
+     // as the size in the tarball, even though Directory entries are
+@@ -69,8 +67,15 @@ class Header {
+     if (this[TYPE] === '5')
+       this.size = 0
+ 
++    // GNU tar and Python read the body of a file with a name that
++    // ends with a slash. bsdtar does not. The size stays, so that the
++    // parser can stop at a size that is not 0.
++    if (this[TYPE] === '0' && String(ex && ex.path || this.path).substr(-1) === '/')
++      this[TYPE] = '5'
++
+     this.linkpath = decString(buf, off + 157, 100)
+-    if (buf.slice(off + 257, off + 265).toString() === 'ustar\u000000') {
++    // Other tar programs do not check the version after the magic.
++    if (buf.slice(off + 257, off + 263).toString() === 'ustar\0') {
+       this.uname = decString(buf, off + 265, 32)
+       this.gname = decString(buf, off + 297, 32)
+       this.devmaj = decNumber(buf, off + 329, 8)
+@@ -228,6 +233,31 @@ const decNumber = (buf, off, size) =>
+   buf[off] & 0x80 ? large.parse(buf.slice(off, off + size))
+     : decSmallNumber(buf, off, size)
+ 
++// The checksum field is 8 bytes: spaces, octal digits, then the end
++// of the field, a NUL, or a space. No byte after that has a value.
++// A field with any other byte after the digits has no value.
++const decCksum = (buf, off) => {
++  const end = Math.min(off + 8, buf.length)
++  let i = off
++  while (i < end && isSpace(buf[i])) {
++    i++
++  }
++  const start = i
++  let v = 0
++  let d = 0
++  while (i < end && (d = buf[i] - 0x30) >= 0 && d < 8) {
++    v = v * 8 + d
++    i++
++  }
++  if (i === start) {
++    return null
++  }
++  return i === end || buf[i] === 0 || isSpace(buf[i]) ? v : null
++}
++
++// The bytes that `isspace` of C gives as a space.
++const isSpace = c => c === 0x20 || (c >= 0x09 && c <= 0x0d)
++
+ const nanNull = value => isNaN(value) ? null : value
+ 
+ const decSmallNumber = (buf, off, size) =>
 diff --git a/lib/list.js b/lib/list.js
-index 1f5e70b..b63b2a5 100644
+index 1f5e70b..2cdfc58 100644
 --- a/lib/list.js
 +++ b/lib/list.js
 @@ -123,6 +123,8 @@ const listFile = (opt, cb) => {
@@ -20,24 +134,34 @@ index 1f5e70b..b63b2a5 100644
          stream.on('error', reject)
          stream.pipe(parse)
 +        // The parser stops reading when it aborts, so close the file.
-+        parse.on('abort', () => stream.destroy())
++        parse.on('abort', _ => stream.destroy())
        }
      })
    })
 diff --git a/lib/parse.js b/lib/parse.js
-index 63c7ee9..6432da5 100644
+index 63c7ee9..fbdca81 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -39,6 +39,8 @@ const PROCESSENTRY = Symbol('processEntry')
+@@ -26,6 +26,8 @@ const Header = require('./header.js')
+ const EE = require('events')
+ const Yallist = require('yallist')
+ const maxMetaEntrySize = 1024 * 1024
++// PAX and GNU meta entries, and GNU dump directories.
++const BODY_WITH_DIR_NAME = /ExtendedHeader$|^NextFileHas|^OldGnuLongPath$|^GNUDumpDir$/
+ const Entry = require('./read-entry.js')
+ const Pax = require('./pax.js')
+ const zlib = require('minizlib')
+@@ -39,6 +41,9 @@ const PROCESSENTRY = Symbol('processEntry')
  const EX = Symbol('extendedHeader')
  const GEX = Symbol('globalExtendedHeader')
  const META = Symbol('meta')
 +const METARAW = Symbol('metaRaw')
 +const GNUNAMES = Symbol('gnuNames')
++const SCANPAX = Symbol('scanPax')
  const EMITMETA = Symbol('emitMeta')
  const BUFFER = Symbol('buffer')
  const QUEUE = Symbol('queue')
-@@ -58,6 +60,43 @@ const WRITING = Symbol('writing')
+@@ -58,6 +63,84 @@ const WRITING = Symbol('writing')
  const ABORTED = Symbol('aborted')
  const DONE = Symbol('onDone')
  
@@ -78,10 +202,51 @@ index 63c7ee9..6432da5 100644
 +  }
 +  return false
 +}
++// Oversized headers are skipped. Check their record keys without buffering
++// their values or treating a newline inside a value as a record boundary.
++const scanPaxNames = fields => {
++  let length = 0
++  let digits = 0
++  let remaining = 0
++  let key = ''
++  return (chunk, size, last) => {
++    for (let i = 0; i < size; i++) {
++      const c = chunk[i]
++      if (!remaining) {
++        if (c >= 48 && c <= 57) {
++          length = length * 10 + c - 48
++          if (!Number.isSafeInteger(length))
++            return false
++          digits++
++          continue
++        }
++        if (c !== 32 || length <= digits + 2)
++          return false
++        remaining = length - digits - 1
++        length = digits = 0
++        key = ''
++      } else if (--remaining === 0) {
++        if (c !== 10)
++          return false
++      } else if (key !== null) {
++        if (c === 61) {
++          if (fields.has(key))
++            return false
++          key = null
++        } else if (key.length >= 8)
++          key = null
++        else if (key || (c !== 32 && c !== 9))
++          key += String.fromCharCode(c)
++      }
++    }
++    return !last || (!digits && !remaining)
++  }
++}
++
  const noop = _ => true
  
  module.exports = warner(class Parser extends EE {
-@@ -89,6 +128,8 @@ module.exports = warner(class Parser extends EE {
+@@ -89,6 +172,8 @@ module.exports = warner(class Parser extends EE {
      this[WRITEENTRY] = null
      this[STATE] = 'begin'
      this[META] = ''
@@ -90,7 +255,39 @@ index 63c7ee9..6432da5 100644
      this[EX] = null
      this[GEX] = null
      this[ENDED] = false
-@@ -119,18 +160,26 @@ module.exports = warner(class Parser extends EE {
+@@ -101,13 +186,29 @@ module.exports = warner(class Parser extends EE {
+   }
+ 
+   [CONSUMEHEADER] (chunk, position) {
+-    const header = new Header(chunk, position)
++    const ex = this[EX]
++    const gex = this[GEX]
++    const header = new Header(chunk, position, ex)
++    const path = ex && ex.path || header.path
++    // A PAX size is not used for an entry of the directory type.
++    const size = header.size || chunk[position + 156] !== 0x35 &&
++      (ex && ex.size || gex && gex.size)
+ 
+     if (header.nullBlock)
+       this[EMIT]('nullBlock')
+     else if (!header.cksumValid)
+       this.warn('invalid entry', header)
+-    else if (!header.path)
++    else if (size && String(path).endsWith('/') &&
++        !BODY_WITH_DIR_NAME.test(header.type)) {
++      // bsdtar reads an entry with a name that ends with a slash as a
++      // directory with no body. GNU tar and Python read the body. All
++      // of them read the body of a GNU dump directory.
++      const er = new Error('entry with a body and a directory name')
++      this.abort(er.message, er)
++      // in strict mode, abort() emits the error
++      if (!this.strict)
++        this.emit('error', er)
++    } else if (!header.path)
+       this.warn('invalid: path is required', header)
+     else {
+       const type = header.type
+@@ -119,18 +220,29 @@ module.exports = warner(class Parser extends EE {
          const entry = this[WRITEENTRY] = new Entry(header, this[EX], this[GEX])
  
          if (entry.meta) {
@@ -98,6 +295,9 @@ index 63c7ee9..6432da5 100644
 +          if (gnuField && entry.size > 0)
 +            this[GNUNAMES].add(gnuField)
            if (entry.size > this.maxMetaEntrySize) {
++            if (this[GNUNAMES].size && (entry.type === 'ExtendedHeader' ||
++                entry.type === 'OldExtendedHeader'))
++              entry[SCANPAX] = scanPaxNames(this[GNUNAMES])
              entry.ignore = true
              this[EMIT]('ignoredEntry', entry)
              this[STATE] = 'ignore'
@@ -118,7 +318,22 @@ index 63c7ee9..6432da5 100644
            entry.ignore = entry.ignore || !this.filter(entry.path, entry)
            if (entry.ignore) {
              this[EMIT]('ignoredEntry', entry)
-@@ -236,6 +285,17 @@ module.exports = warner(class Parser extends EE {
+@@ -202,6 +314,14 @@ module.exports = warner(class Parser extends EE {
+     const c = (br >= chunk.length && position === 0) ? chunk
+       : chunk.slice(position, position + br)
+ 
++    if (entry[SCANPAX] && !entry[SCANPAX](c, Math.min(entry.remain, c.length),
++        entry.remain <= c.length)) {
++      const er = new Error('Invalid or conflicting PAX name after a GNU long name')
++      this[ABORTED] = true
++      this.emit('abort', er)
++      this.emit('error', er)
++      return c.length
++    }
+     entry.write(c)
+ 
+     if (!entry.blockRemain) {
+@@ -236,6 +356,17 @@ module.exports = warner(class Parser extends EE {
      switch (entry.type) {
        case 'ExtendedHeader':
        case 'OldExtendedHeader':
@@ -136,3 +351,24 @@ index 63c7ee9..6432da5 100644
          this[EX] = Pax.parse(this[META], this[EX], false)
          break
  
+diff --git a/lib/replace.js b/lib/replace.js
+index aac6b57..cc950d8 100644
+--- a/lib/replace.js
++++ b/lib/replace.js
+@@ -170,6 +170,7 @@ const replace = (opt, files, cb) => {
+           p.pipe(stream)
+           stream.on('error', reject)
+           stream.on('close', resolve)
++          p.once('error', _ => stream.end())
+           addFilesAsync(p, files)
+         })
+       })
+@@ -203,7 +204,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.substr(1)),
+         noResume: true,
+         onentry: entry => p.add(entry)
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     else
+       p.add(file)
+   }

@@ -1,0 +1,1406 @@
+diff --git a/lib/pem.js b/lib/pem.js
+index f61ceda..f009127 100644
+--- a/lib/pem.js
++++ b/lib/pem.js
+@@ -85,6 +85,26 @@ pem.encode = function(msg, options) {
+   return rval;
+ };
+ 
++// Keep header values out of all boundary searches, including the check
++// for nested BEGIN lines. Preserve offsets to read the original values.
++function _maskHeaderEnds(str) {
++  var headers = false;
++  var folding = false;
++  return str.replace(/[^\n]*\n|[^\n]+$/g, function(line) {
++    if(/^\s*-----BEGIN /.test(line)) {
++      headers = true;
++      folding = false;
++    } else if(headers) {
++      if(/^[!-9;-~]+:/.test(line) || (folding && /^[ \t]/.test(line))) {
++        folding = true;
++        return line.replace(/-----END /g, '!!!!!END ');
++      }
++      headers = false;
++    }
++    return line;
++  });
++}
++
+ /**
+  * Decodes (deserializes) all PEM messages found in the given string.
+  *
+@@ -96,10 +116,11 @@ pem.decode = function(str) {
+   var rval = [];
+ 
+   // convert non-strings like a Buffer as the previous regex search did
+-  str = String(str);
++  var original = String(str);
++  str = _maskHeaderEnds(original);
+ 
+   // split string into PEM messages (be lenient w/EOF on BEGIN line)
+-  var messages = _pemMessageScanner(str);
++  var messages = _pemMessageScanner(str, original);
+   // the name must start at the beginning of a run of printable chars, which
+   // gives the same match as an unanchored search without quadratic retries
+   var rHeader = /(?:^|[^\x21-\x7e])([\x21-\x7e]+):\s*([\x21-\x7e\s^:]+)/;
+@@ -253,7 +274,10 @@ function rtrim(str) {
+ /**
+  * Creates a scanner for the PEM messages in a string. It finds the same
+  * matches as this regular expression, except that only the shortest label
+- * followed by '-----' is tried (RFC 7468 labels can't contain '--'):
++ * followed by '-----' is tried (RFC 7468 labels can't contain '--') and
++ * that a message ends at its first matching END line (the headers group
++ * can't contain one). It throws if a BEGIN line follows another one with no
++ * END line between them, or if a message with an END line doesn't match:
+  *
+  * /\s*-----BEGIN ([A-Z0-9- ]+)-----\r?\n?([\x21-\x7e\s]+?(?:\r?\n\r?\n))?
+  *   ([:A-Za-z0-9+\/=\s]+?)-----END \1-----/g
+@@ -267,7 +291,7 @@ function rtrim(str) {
+  * @return an object whose next() returns the next match as
+  *   [match, label, headers, body] (headers may be undefined), or null.
+  */
+-function _pemMessageScanner(str) {
++function _pemMessageScanner(str, original) {
+   var rBody = /[:A-Za-z0-9+\/=\s]/;
+   var rNotBody = /[^:A-Za-z0-9+\/=\s]/g;
+   var rNotHeader = /[^\x21-\x7e\s]/g;
+@@ -317,7 +341,7 @@ function _pemMessageScanner(str) {
+ 
+   // the headers group ends at a blank line inside the run of body chars
+   // before an END line; index END lines by label, with the first such
+-  // blank line
++  // blank line (or -1)
+   var ends = {};
+   for(var end = str.indexOf('-----END '); end !== -1;
+     end = str.indexOf('-----END ', end + 1)) {
+@@ -327,14 +351,21 @@ function _pemMessageScanner(str) {
+       --start;
+     }
+     var blank = firstBlankLine(start, end);
+-    if(endLabel !== null && blank !== -1) {
++    // ignore a marker inside of a header value, but not one after base64 text,
++    // as OpenSSL splits long lines and can read it as an END line
++    var run = str.substring(start, end);
++    var line = run.lastIndexOf('\n') + 1;
++    if(endLabel !== null && (blank !== -1 ||
++      ((line > 0 || start === 0) && run.indexOf(':', line) === -1))) {
+       var key = '$' + endLabel;
+-      (ends[key] = ends[key] || []).push({end: end, blank: blank});
++      (ends[key] = ends[key] || []).push(
++        {end: end, blank: blank});
+     }
+   }
+ 
+   var pos = 0;
+   var headerEnd = -1;
++  var lastEnd = str.lastIndexOf('-----END ');
+   return {
+     next: function() {
+       var begin;
+@@ -346,6 +377,16 @@ function _pemMessageScanner(str) {
+         }
+         var q = begin + 16 + label.length;
+ 
++        // a message can't contain another BEGIN line; other parsers read the
++        // first message, so don't skip an unclosed one
++        if((begin === 0 || str.charAt(begin - 1) === '\n') &&
++          begin < lastEnd) {
++          var nextBegin = str.indexOf('\n-----BEGIN ', q);
++          if(nextBegin !== -1 && nextBegin < str.indexOf('-----END ', q)) {
++            throw new Error('Invalid PEM formatted message.');
++          }
++        }
++
+         // the body is the run of body chars that ends at a matching END line
+         var bodyEnd = indexOfRegex(rNotBody, q);
+         var bodyEndOk = str.substr(bodyEnd, 9) === '-----END ' &&
+@@ -354,7 +395,8 @@ function _pemMessageScanner(str) {
+         if(q > headerEnd) {
+           headerEnd = indexOfRegex(rNotHeader, q);
+         }
+-        // first later matching END line with a blank line before it
++        // first matching END line after the body chars; a message ends
++        // at its first matching END line, so headers never span one
+         var later = null;
+         var list = ends['$' + label];
+         if(list) {
+@@ -389,7 +431,7 @@ function _pemMessageScanner(str) {
+           // body and the END line follow
+           var blank = bodyEndOk ? firstBlankLine(t + 1, bodyEnd) : -1;
+           var end = bodyEnd;
+-          if(blank === -1 && later) {
++          if(!bodyEndOk && later) {
+             blank = later.blank;
+             end = later.end;
+           }
+@@ -397,7 +439,7 @@ function _pemMessageScanner(str) {
+             var v = blankLineEnd(blank);
+             pos = end + 14 + label.length;
+             return [str.substring(begin, pos), label,
+-              str.substring(t, v), str.substring(v, end)];
++              original.substring(t, v), str.substring(v, end)];
+           }
+           // no headers
+           if(bodyEndOk && t < bodyEnd) {
+@@ -406,6 +448,13 @@ function _pemMessageScanner(str) {
+               undefined, str.substring(t, bodyEnd)];
+           }
+         }
++
++        // the message has an END line, but is malformed; other parsers may
++        // still read it, so don't skip it
++        if(list && list[list.length - 1].end > begin &&
++          (begin === 0 || str.charAt(begin - 1) === '\n')) {
++          throw new Error('Invalid PEM formatted message.');
++        }
+       }
+       return null;
+     }
+diff --git a/dist/forge.all.min.js b/dist/forge.all.min.js
+deleted file mode 100644
+diff --git a/dist/forge.all.min.js.map b/dist/forge.all.min.js.map
+deleted file mode 100644
+diff --git a/dist/forge.min.js b/dist/forge.min.js
+deleted file mode 100644
+diff --git a/dist/forge.min.js.map b/dist/forge.min.js.map
+deleted file mode 100644
+diff --git a/lib/asn1.js b/lib/asn1.js
+--- a/lib/asn1.js
++++ b/lib/asn1.js
+@@ -605,7 +605,10 @@ function _fromDer(bytes, remaining, depth, options) {
+           decodeBitStrings: false,
+           maxDepth: options.maxDepth
+         };
+-        var composed = _fromDer(bytes, remaining, depth + 1, subOptions);
++        // bound the child by the BIT STRING's contents (after the unused
++        // bits octet); bounding it by the parent's remaining bytes let every
++        // BIT STRING scan all of its siblings, at quadratic cost
++        var composed = _fromDer(bytes, length - 1, depth + 1, subOptions);
+         var used = start - bytes.length();
+         remaining -= used;
+         if(type == asn1.Type.BITSTRING) {
+@@ -777,6 +780,13 @@ asn1.toDer = function(obj) {
+  * @return the byte buffer.
+  */
+ asn1.oidToDer = function(oid) {
++  // every arc must be a decimal number with no sign, other characters or
++  // leading zeros; parseInt() would read other strings as a different OID
++  if(!/^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))+$/.test(oid)) {
++    throw new Error(
++      'Invalid OID; expected two or more decimal arcs separated by dots.');
++  }
++
+   // split OID into individual values
+   var values = oid.split('.');
+   var bytes = forge.util.createBuffer();
+diff --git a/lib/aesCipherSuites.js b/lib/aesCipherSuites.js
+index fed60f3..b71b81f 100644
+--- a/lib/aesCipherSuites.js
++++ b/lib/aesCipherSuites.js
+@@ -210,6 +210,10 @@ function decrypt_aes_cbc_sha1(record, s) {
+   } else {
+     // TLS 1.1+ use an explicit IV every time to protect against CBC attacks
+     // that is appended to the record fragment
++    if(record.fragment.length() < 16) {
++      // too short to hold the IV, fail like any other bad record
++      return false;
++    }
+     iv = record.fragment.getBytes(16);
+   }
+ 
+diff --git a/lib/form.js b/lib/form.js
+index 4d7843a..325c036 100644
+--- a/lib/form.js
++++ b/lib/form.js
+@@ -46,6 +46,19 @@ var _parseName = function(name) {
+   return rval;
+ };
+ 
++/**
++ * Checks for an own property, so field names can't reach properties
++ * inherited from Object.prototype.
++ *
++ * @param obj the object.
++ * @param key the property name.
++ *
++ * @return true if obj has its own property key.
++ */
++var _hasOwn = function(obj, key) {
++  return Object.prototype.hasOwnProperty.call(obj, key);
++};
++
+ /**
+  * Adds a field from the given form to the given object.
+  *
+@@ -80,10 +93,16 @@ var _addField = function(obj, names, value, dict) {
+   // iterate over object property names until value is set
+   $.each(names, function(n, name) {
+     // do dictionary name replacement
+-    if(dict && name.length !== 0 && name in dict) {
++    if(dict && name.length !== 0 && _hasOwn(dict, name)) {
+        name = dict[name];
+     }
+ 
++    // ignore the rest of a field that would reach Object.prototype, or
++    // properties inherited by a value that was already set, such as a string
++    if(name === '__proto__' || typeof obj !== 'object') {
++      return false;
++    }
++
+     // blank name indicates appending to an array, set name to
+     // new last index of array
+     if(name.length === 0) {
+@@ -91,7 +110,7 @@ var _addField = function(obj, names, value, dict) {
+     }
+ 
+     // value already exists, append value
+-    if(obj[name]) {
++    if(_hasOwn(obj, name) && obj[name]) {
+       // last name in the field
+       if(n == names.length - 1) {
+         // more than one value, so convert into an array
+diff --git a/lib/tls.js b/lib/tls.js
+index f305999..a14d96c 100644
+--- a/lib/tls.js
++++ b/lib/tls.js
+@@ -1067,9 +1067,10 @@ tls.handleClientHello = function(c, record, length) {
+   // get the session ID from the message
+   var sessionId = msg.session_id.bytes();
+ 
+-  // see if the given session ID is in the cache
++  // see if the given session ID is in the cache; an empty session ID asks
++  // for a new session (RFC 5246 7.4.1.2)
+   var session = null;
+-  if(c.sessionCache) {
++  if(c.sessionCache && sessionId.length > 0) {
+     session = c.sessionCache.getSession(sessionId);
+     if(session === null) {
+       // session ID not found
+@@ -1079,6 +1080,12 @@ tls.handleClientHello = function(c, record, length) {
+       // if session version is incompatible with client version, do not resume
+       session = null;
+       sessionId = '';
++    } else if(c.verifyClient === true && session.clientVerified !== true) {
++      // this server requires a client certificate, but the session was
++      // established without one; keep it for servers that don't
++      c.sessionCache.setSession(session.id, session);
++      session = null;
++      sessionId = '';
+     }
+   }
+ 
+@@ -1095,6 +1102,7 @@ tls.handleClientHello = function(c, record, length) {
+     // use version and security parameters from resumed session
+     c.version = c.session.version = session.version;
+     c.session.sp = session.sp;
++    c.session.clientVerified = session.clientVerified;
+   } else {
+     // use highest compatible minor version
+     var version;
+@@ -1669,10 +1677,26 @@ tls.handleServerHelloDone = function(c, record, length) {
+     tls.queue(c, record);
+   }
+ 
+-  // create client key exchange message
++  // create client key exchange message; encrypting the premaster secret
++  // throws if the server certificate's RSA key is rejected
++  var clientKeyExchange;
++  try {
++    clientKeyExchange = tls.createClientKeyExchange(c);
++  } catch(ex) {
++    return c.error(c, {
++      message: 'Could not encrypt the premaster secret with the server ' +
++        'certificate\'s public key.',
++      cause: ex,
++      send: true,
++      alert: {
++        level: tls.Alert.Level.fatal,
++        description: tls.Alert.Description.bad_certificate
++      }
++    });
++  }
+   record = tls.createRecord(c, {
+      type: tls.ContentType.handshake,
+-     data: tls.createClientKeyExchange(c)
++     data: clientKeyExchange
+   });
+   tls.queue(c, record);
+ 
+@@ -3674,13 +3698,18 @@ tls.createSessionCache = function(cache, capacity) {
+ 
+     // set a session in the cache
+     rval.setSession = function(sessionId, session) {
++      var key = forge.util.bytesToHex(sessionId);
++      // replace a session with the same ID; a connection that is closed by
++      // both sides sets its session twice
++      var index = rval.order.indexOf(key);
++      if(index !== -1) {
++        rval.order.splice(index, 1);
++      }
+       // remove session from cache if at capacity
+       if(rval.order.length === rval.capacity) {
+-        var key = rval.order.shift();
+-        delete rval.cache[key];
++        delete rval.cache[rval.order.shift()];
+       }
+       // add session to cache
+-      var key = forge.util.bytesToHex(sessionId);
+       rval.order.push(key);
+       rval.cache[key] = session;
+     };
+@@ -3757,25 +3786,32 @@ tls.createConnection = function(options) {
+       ex.origin = ex.origin ||
+         ((c.entity === tls.ConnectionEnd.client) ? 'client' : 'server');
+ 
+-      // send TLS alert
++      // queue TLS alert (nothing is queued once the fail flag is set)
+       if(ex.send) {
+         tls.queue(c, tls.createAlert(c, ex.alert));
+-        tls.flush(c);
+       }
+ 
+       // error is fatal by default
+       var fatal = (ex.fatal !== false);
+       if(fatal) {
+-        // set fail flag
++        // set fail flag before sending the alert; tlsDataReady may pass the
++        // peer's reply to c.process(), which must not continue
+         c.fail = true;
+       }
+ 
+-      // call error handler first
+-      options.error(c, ex);
++      try {
++        // send TLS alert
++        if(ex.send) {
++          tls.flush(c);
++        }
++      } finally {
++        // call error handler first
++        options.error(c, ex);
+ 
+-      if(fatal) {
+-        // fatal error, close connection, do not clear fail
+-        c.close(false);
++        if(fatal) {
++          // fatal error, close connection, do not clear fail
++          c.close(false);
++        }
+       }
+     },
+     deflate: options.deflate || null,
+@@ -3945,6 +3981,28 @@ tls.createConnection = function(options) {
+     return rval;
+   };
+ 
++  /**
++   * Takes the first session that was established with the virtualHost of this
++   * client from the session cache.
++   *
++   * @return the session or null if there is none.
++   */
++  var _findSession = function() {
++    // getSession() removes the first session and setSession() appends it
++    var count = Math.max(c.sessionCache.order.length || 0, 1);
++    for(var i = 0; i < count; ++i) {
++      var session = c.sessionCache.getSession();
++      if(!session) {
++        break;
++      }
++      if(session.virtualHost === c.virtualHost) {
++        return session;
++      }
++      c.sessionCache.setSession(session.id, session);
++    }
++    return null;
++  };
++
+   /**
+    * Performs a handshake using the TLS Handshake Protocol, as a client.
+    *
+@@ -3985,15 +4043,24 @@ tls.createConnection = function(options) {
+           session = c.sessionCache.getSession(sessionId);
+         }
+ 
++        // the server certificate is not verified for a resumed session, so
++        // only resume a session with the host it was established with
++        if(session && (session.virtualHost || null) !== c.virtualHost) {
++          c.sessionCache.setSession(sessionId, session);
++          session = null;
++        }
++
+         // matching session not found in cache, clear session ID
+-        if(session === null) {
++        if(!session) {
++          session = null;
+           sessionId = '';
+         }
+       }
+ 
+-      // no session given, grab a session from the cache, if available
+-      if(sessionId.length === 0 && c.sessionCache) {
+-        session = c.sessionCache.getSession();
++      // no session given, grab a session for the same host from the cache, if
++      // available; without a virtualHost, the host is not known
++      if(sessionId.length === 0 && c.sessionCache && c.virtualHost) {
++        session = _findSession();
+         if(session !== null) {
+           sessionId = session.id;
+         }
+@@ -4184,13 +4251,24 @@ tls.createConnection = function(options) {
+    * @param clearFail true to clear the fail flag (default: true).
+    */
+   c.close = function(clearFail) {
+-    // save session if connection didn't fail
+-    if(!c.fail && c.sessionCache && c.session) {
+-      // only need to preserve session ID, version, and security params
++    // save session if connection didn't fail and its handshake completed
++    // (RFC 5246 7.4.1.2)
++    if(!c.fail && c.sessionCache && c.session &&
++      !c.handshaking && c.handshakes > 0) {
++      // a resumed session has no peer certificate
++      var clientVerified = c.session.resuming ?
++        c.session.clientVerified === true : !!c.peerCertificate;
++      if(c.entity !== tls.ConnectionEnd.server) {
++        clientVerified = false;
++      }
++      // only need to preserve session ID, version, security params, and what
++      // is checked before the session is resumed
+       var session = {
+         id: c.session.id,
+         version: c.session.version,
+-        sp: c.session.sp
++        sp: c.session.sp,
++        virtualHost: c.virtualHost,
++        clientVerified: clientVerified
+       };
+       session.sp.keys = null;
+       c.sessionCache.setSession(session.id, session);
+diff --git a/lib/util.js b/lib/util.js
+index fdb2b7e..f248c45 100644
+--- a/lib/util.js
++++ b/lib/util.js
+@@ -1633,7 +1633,8 @@ util.decode64 = function(input) {
+     enc3 = _base64Idx[input.charCodeAt(i++) - 43];
+     enc4 = _base64Idx[input.charCodeAt(i++) - 43];
+ 
+-    output += String.fromCharCode((enc1 << 2) | (enc2 >> 4));
++    // a misplaced '=' has index 64, so keep the result within a byte
++    output += String.fromCharCode(((enc1 << 2) | (enc2 >> 4)) & 0xFF);
+     if(enc3 !== 64) {
+       // decoded at least 2 bytes
+       output += String.fromCharCode(((enc2 & 15) << 4) | (enc3 >> 2));
+diff --git a/lib/cipherModes.js b/lib/cipherModes.js
+index 4d11e89..f5e624b 100644
+--- a/lib/cipherModes.js
++++ b/lib/cipherModes.js
+@@ -550,21 +550,24 @@ modes.gcm = function(options) {
+ };
+ 
+ modes.gcm.prototype.start = function(options) {
+-  if(!('iv' in options)) {
++  // ensure IV is a byte buffer; NIST SP-800-38D 5.2.1.1 requires at least
++  // one bit, and an empty IV reveals the hash subkey
++  var iv = toGcmBuffer(options.iv);
++  if(iv === null || iv.length() === 0) {
+     throw new Error('Invalid IV parameter.');
+   }
+-  // ensure IV is a byte buffer
+-  var iv = forge.util.createBuffer(options.iv);
+ 
+   // no ciphered data processed yet
+   this._cipherLength = 0;
+ 
+   // default additional data is none
+-  var additionalData;
+-  if('additionalData' in options) {
+-    additionalData = forge.util.createBuffer(options.additionalData);
+-  } else {
+-    additionalData = forge.util.createBuffer();
++  var additionalData = forge.util.createBuffer();
++  if(options.additionalData !== undefined &&
++    options.additionalData !== null) {
++    additionalData = toGcmBuffer(options.additionalData);
++    if(additionalData === null) {
++      throw new Error('Invalid additional data parameter.');
++    }
+   }
+ 
+   // default tag length is 128 bits
+@@ -1016,6 +1019,25 @@ function transformIV(iv, blockSize) {
+   return iv;
+ }
+ 
++/**
++ * Converts a GCM IV or additional data value into a byte buffer.
++ *
++ * @param value a binary-encoded string, an ArrayBuffer, a typed array or
++ *          Buffer, or a byte buffer.
++ *
++ * @return the byte buffer, or null if the value has another type (which
++ *           createBuffer() would read as empty).
++ */
++function toGcmBuffer(value) {
++  if(typeof value === 'string' || forge.util.isArrayBuffer(value) ||
++    forge.util.isArrayBufferView(value) ||
++    (typeof value === 'object' && value !== null &&
++    typeof value.data === 'string' && typeof value.read === 'number')) {
++    return forge.util.createBuffer(value);
++  }
++  return null;
++}
++
+ function inc32(block) {
+   // increment last 32 bits of block only
+   block[block.length - 1] = (block[block.length - 1] + 1) & 0xFFFFFFFF;
+diff --git a/lib/rsa.js b/lib/rsa.js
+index 6f07306..a9c4dd9 100644
+--- a/lib/rsa.js
++++ b/lib/rsa.js
+@@ -389,6 +389,20 @@ var emsaPkcs1v15encode = function(md) {
+  */
+ var _modPow = function(x, key, pub) {
+   if(pub) {
++    // the cost grows with the sizes of n and e, which often come from an
++    // untrusted certificate or key; use OpenSSL's limits for public-key
++    // operations: n at most 16384 bits, e less than n, and e at most 64
++    // bits when n is larger than 3072 bits
++    var nBits = key.n.bitLength();
++    if(nBits > 16384) {
++      throw new Error(
++        'Invalid RSA public key; the modulus is larger than 16384 bits.');
++    }
++    if(key.e.compareTo(key.n) >= 0 ||
++      (nBits > 3072 && key.e.bitLength() > 64)) {
++      throw new Error('Invalid RSA public key; the public exponent is ' +
++        'too large for the modulus.');
++    }
+     return x.modPow(key.e, key.n);
+   }
+ 
+@@ -666,6 +680,20 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+     bits = parseInt(bits, 10);
+   }
+   bits = bits || 2048;
++  // small or non-integer sizes can loop forever looking for primes
++  if(typeof bits !== 'number' || !isFinite(bits) || bits < 256 ||
++    Math.floor(bits) !== bits) {
++    throw new Error('Invalid RSA modulus size; it must be an integer of ' +
++      'at least 256 bits.');
++  }
++
++  // RFC 8017 3.1: e is an odd integer >= 3; an even e never yields a key
++  // (key generation loops forever), other values yield invalid keys
++  e = e || 65537;
++  if(typeof e !== 'number' || e < 3 || e > 0xffffffff || e % 2 !== 1) {
++    throw new Error('Invalid RSA public exponent; it must be an odd ' +
++      'integer from 3 to 2^32 - 1.');
++  }
+ 
+   // create prng with api that matches BigInteger secure random
+   options = options || {};
+@@ -690,7 +718,7 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+       state: 0,
+       bits: bits,
+       rng: rng,
+-      eInt: e || 65537,
++      eInt: e,
+       e: new BigInteger(null),
+       p: null,
+       q: null,
+@@ -700,7 +728,8 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+       num: null,
+       keys: null
+     };
+-    rval.e.fromInt(rval.eInt);
++    // fromInt() is only correct for values below one digit (DV, >= 2^26)
++    rval.e.fromString(e.toString(16), 16);
+   } else {
+     throw new Error('Invalid key generation algorithm: ' + algorithm);
+   }
+diff --git a/lib/x509.js b/lib/x509.js
+index 11f22e2..1f24e04 100644
+--- a/lib/x509.js
++++ b/lib/x509.js
+@@ -334,7 +334,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.hashAlgorithm.AlgorithmIdentifier',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.SEQUENCE,
++      type: asn1.Type.SEQUENCE,
+       constructed: true,
+       optional: true,
+       value: [{
+@@ -354,7 +354,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.maskGenAlgorithm.AlgorithmIdentifier',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.SEQUENCE,
++      type: asn1.Type.SEQUENCE,
+       constructed: true,
+       optional: true,
+       value: [{
+@@ -386,7 +386,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.saltLength.saltLength',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.INTEGER,
++      type: asn1.Type.INTEGER,
+       constructed: false,
+       capture: 'saltLength'
+     }]
+@@ -398,7 +398,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.trailer.trailer',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.INTEGER,
++      type: asn1.Type.INTEGER,
+       constructed: false,
+       capture: 'trailer'
+     }]
+@@ -1507,12 +1507,16 @@ pki.certificateExtensionFromAsn1 = function(ext) {
+   var e = {};
+   e.id = asn1.derToOid(ext.value[0].value);
+   e.critical = false;
++  var extnValue = ext.value[1];
+   if(ext.value[1].type === asn1.Type.BOOLEAN) {
+     e.critical = (ext.value[1].value.charCodeAt(0) !== 0x00);
+-    e.value = ext.value[2].value;
+-  } else {
+-    e.value = ext.value[1].value;
++    extnValue = ext.value[2];
++  }
++  if(!extnValue || extnValue.tagClass !== asn1.Class.UNIVERSAL ||
++    extnValue.type !== asn1.Type.OCTETSTRING || extnValue.constructed) {
++    throw new Error('Extension value is not an OCTET STRING.');
+   }
++  e.value = extnValue.value;
+   // if the oid is known, get its name
+   if(e.id in oids) {
+     e.name = oids[e.id];
+@@ -1959,6 +1963,19 @@ pki.createCertificationRequest = function() {
+   return csr;
+ };
+ 
++/**
++ * Returns true if a name has a character above 0xFF. Only the low byte of such
++ * a character is written to DER, which can turn a name into another one, so
++ * the name must be encoded first.
++ *
++ * @param value the name.
++ *
++ * @return true if a character is above 0xFF, false if not.
++ */
++function _hasWideCharacter(value) {
++  return typeof value === 'string' && /[\u0100-\uffff]/.test(value);
++}
++
+ /**
+  * Converts an X.509 subject or issuer to an ASN.1 RDNSequence.
+  *
+@@ -1988,6 +2005,11 @@ function _dnToAsn1(obj) {
+       }
+       // FIXME: handle more encodings
+     }
++    // other types have one byte per character
++    if(valueTagClass !== asn1.Type.BMPSTRING && _hasWideCharacter(value)) {
++      valueTagClass = asn1.Type.UTF8;
++      value = forge.util.encodeUtf8(value);
++    }
+ 
+     // create a RelativeDistinguishedName set
+     // each value in the set is an AttributeTypeAndValue first
+@@ -2290,6 +2312,8 @@ function _fillMissingExtensionFields(e, options) {
+           // deprecated ... convert value to OID
+           value = asn1.oidToDer(value);
+         }
++      } else if(_hasWideCharacter(value)) {
++        value = forge.util.encodeUtf8(value);
+       }
+       e.value.value.push(asn1.create(
+         asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
+@@ -2372,6 +2396,8 @@ function _fillMissingExtensionFields(e, options) {
+           // deprecated ... convert value to OID
+           value = asn1.oidToDer(value);
+         }
++      } else if(_hasWideCharacter(value)) {
++        value = forge.util.encodeUtf8(value);
+       }
+       fullNameGeneralNames.value.push(asn1.create(
+         asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
+@@ -2977,6 +3003,30 @@ var _generalNameTypes = {
+ // trusted (OpenSSL limits names * subtrees to 2^20 too, NAME_CHECK_MAX)
+ var _maxNameConstraintChecks = 1 << 20;
+ 
++// the most work done to verify signatures with keys from one chain, which
++// bounds the work an attacker's certificates can cause before the chain is
++// known to be trusted, in the units of _getVerifyWork(); enough for about 480
++// checks with a 2048-bit key and the usual exponent 65537
++var _maxChainVerifyWork = Math.pow(2, 35);
++
++/**
++ * Estimates the work to verify a signature with an RSA public key, which grows
++ * with the square of the size of the modulus and the size of the exponent.
++ *
++ * @param key the public key.
++ *
++ * @return the work.
++ */
++function _getVerifyWork(key) {
++  if(!key || !key.n || !key.e) {
++    return 0;
++  }
++  var eBits = key.e.bitLength();
++  // the exponent of a valid key is smaller than the modulus
++  var bits = Math.max(key.n.bitLength(), eBits);
++  return bits * bits * eBits;
++}
++
+ /**
+  * Gets the name constraints from each id-ce-nameConstraints extension of a
+  * certificate, prepared for checking. The extension value is always parsed
+@@ -2985,8 +3035,9 @@ var _maxNameConstraintChecks = 1 << 20;
+  *
+  * @param cert the certificate.
+  *
+- * @return an array of objects with permitted and excluded subtrees or, if
+- *           the extension could not be parsed, invalid set to true.
++ * @return an array of objects with permitted and excluded subtrees and the
++ *           number of attributes in their directory names or, if the extension
++ *           could not be parsed, invalid set to true.
+  */
+ function _getNameConstraints(cert) {
+   var rval = [];
+@@ -3006,10 +3057,17 @@ function _getNameConstraints(cert) {
+       rval.push({invalid: true});
+       continue;
+     }
+-    rval.push({
++    var prepared = {
+       permitted: _prepareSubtrees(nc.permittedSubtrees),
+-      excluded: _prepareSubtrees(nc.excludedSubtrees)
+-    });
++      excluded: _prepareSubtrees(nc.excludedSubtrees),
++      // number of attributes in directoryName subtrees
++      attributes: 0
++    };
++    var all = prepared.permitted.concat(prepared.excluded);
++    for(var n = 0; n < all.length; ++n) {
++      prepared.attributes += (all[n].attributes || []).length;
++    }
++    rval.push(prepared);
+   }
+   return rval;
+ }
+@@ -3037,11 +3095,15 @@ function _prepareSubtrees(subtrees) {
+           st.host = subtree.value.substr(at + 1).toLowerCase();
+           break;
+         case 2:
++          st.host = subtree.value.toLowerCase();
++          st.parent = _parentDomain(st.host);
++          break;
+         case 6:
+           st.host = subtree.value.toLowerCase();
+           break;
+         case 4:
+           st.attributes = _canonicalAttributes(subtree.attributes);
++          st.supported = (st.attributes !== null);
+           break;
+         case 7:
+           st.value = subtree.value;
+@@ -3079,20 +3141,74 @@ function _isSupportedSubtree(subtree) {
+   return false;
+ }
+ 
++/**
++ * Decodes a string attribute value by its ASN.1 type, as OpenSSL does
++ * before comparing names: UTF8String (stored as UTF-8 bytes when parsed),
++ * BMPString (already decoded when parsed) and UniversalString (UCS-4) to
++ * characters; other string types are one byte per character.
++ *
++ * @param value the value.
++ * @param type the ASN.1 type (valueTagClass) of the value.
++ *
++ * @return the decoded value or null if it is not valid for its type.
++ */
++function _decodeAttributeValue(value, type) {
++  if(type === asn1.Type.UTF8) {
++    try {
++      return forge.util.decodeUtf8(value);
++    } catch(ex) {
++      return null;
++    }
++  }
++  if(type === asn1.Type.BMPSTRING) {
++    return /[\ud800-\udfff]/.test(value) ? null : value;
++  }
++  if(type === 28) {
++    // UniversalString
++    if(value.length % 4 !== 0) {
++      return null;
++    }
++    var rval = '';
++    for(var i = 0; i < value.length; i += 4) {
++      if(value.charCodeAt(i) !== 0 || value.charCodeAt(i + 1) > 0x10) {
++        return null;
++      }
++      var c = (value.charCodeAt(i + 1) << 16) |
++        (value.charCodeAt(i + 2) << 8) | value.charCodeAt(i + 3);
++      if(c >= 0xd800 && c <= 0xdfff) {
++        return null;
++      }
++      if(c > 0xffff) {
++        c -= 0x10000;
++        rval += String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff));
++      } else {
++        rval += String.fromCharCode(c);
++      }
++    }
++    return rval;
++  }
++  return value;
++}
++
+ /**
+  * Canonicalizes the attribute values of a distinguished name for comparison
+- * (RFC 5280 7.1; like OpenSSL): leading and trailing whitespace is removed,
+- * other runs of whitespace become one space and ASCII letters are lowercased.
++ * (RFC 5280 7.1; like OpenSSL): string values are decoded by their type,
++ * leading and trailing whitespace is removed, other runs of whitespace
++ * become one space and ASCII letters are lowercased.
+  *
+  * @param attrs the attributes.
+  *
+- * @return an array of {type, value}.
++ * @return an array of {type, value} or null if a value can't be decoded.
+  */
+ function _canonicalAttributes(attrs) {
+   var rval = [];
+   for(var i = 0; i < attrs.length; ++i) {
+     var value = attrs[i].value;
+     if(typeof value === 'string') {
++      value = _decodeAttributeValue(value, attrs[i].valueTagClass);
++      if(value === null) {
++        return null;
++      }
+       value = value.replace(/[ \t\n\v\f\r]+/g, ' ');
+       if(value.charAt(0) === ' ') {
+         value = value.substr(1);
+@@ -3112,7 +3228,8 @@ function _canonicalAttributes(attrs) {
+ /**
+  * Returns true if a commonName value looks like a host name: letters,
+  * digits, '_', and '-' and '.' only inside labels, with at least two
+- * labels (as OpenSSL's cn2dnsid()).
++ * labels (as OpenSSL's cn2dnsid()), and optionally one trailing '.' (a
++ * fully qualified name, which host name matching accepts).
+  *
+  * @param value the commonName value.
+  *
+@@ -3122,10 +3239,16 @@ function _isHostName(value) {
+   if(typeof value !== 'string') {
+     return false;
+   }
++  if(value.charAt(value.length - 1) === '.') {
++    value = value.substr(0, value.length - 1);
++  }
+   var labels = false;
++  var firstDot = value.indexOf('.');
+   for(var i = 0; i < value.length; ++i) {
+     var c = value.charAt(i);
+-    if(/[a-zA-Z0-9_]/.test(c)) {
++    // '*' only in the left-most label (a wildcard, which host name matching
++    // may apply to a commonName)
++    if(/[a-zA-Z0-9_]/.test(c) || (c === '*' && firstDot > i)) {
+       continue;
+     }
+     if(i > 0 && i < value.length - 1) {
+@@ -3147,10 +3270,11 @@ function _isHostName(value) {
+ /**
+  * Gets the names of a certificate's subject that name constraints apply to:
+  * the subject DN, any emailAddress attributes in the subject DN (as
+- * rfc822Name) and the subjectAltName entries. For an end-entity certificate
+- * without a dNSName subjectAltName, commonName values that look like host
+- * names are included as dNSNames, as OpenSSL does, because applications
+- * may match a host name against them.
++ * rfc822Name) and the subjectAltName entries, also those of the deprecated
++ * 2.5.29.7 extension. For an end-entity certificate without a dNSName in a
++ * 2.5.29.17 subjectAltName, commonName values that look like host names are
++ * included as dNSNames, as OpenSSL does, because applications may match a
++ * host name against them.
+  *
+  * @param cert the certificate.
+  * @param leaf true if cert is the end-entity certificate.
+@@ -3176,14 +3300,16 @@ function _getConstrainedNames(cert, leaf) {
+   var hasDnsName = false;
+   for(i = 0; i < cert.extensions.length; ++i) {
+     var san = cert.extensions[i];
+-    if(san.id !== '2.5.29.17') {
++    // the deprecated 2.5.29.7 is also parsed as subjectAltName, and
++    // getExtension('subjectAltName') may return it, so check its names too
++    if(san.id !== '2.5.29.17' && san.id !== '2.5.29.7') {
+       continue;
+     }
+     var altNames = san.altNames || [];
+     for(var n = 0; n < altNames.length; ++n) {
+       var altName = altNames[n];
+       var value = altName.value;
+-      if(altName.type === 2) {
++      if(altName.type === 2 && san.id === '2.5.29.17') {
+         hasDnsName = true;
+       }
+       switch(altName.type) {
+@@ -3207,8 +3333,13 @@ function _getConstrainedNames(cert, leaf) {
+   }
+   if(leaf && !hasDnsName) {
+     for(i = 0; i < attrs.length; ++i) {
+-      if(attrs[i].type === oids.commonName && _isHostName(attrs[i].value)) {
+-        _addConstrainedName(rval, 2, attrs[i].value);
++      if(attrs[i].type !== oids.commonName ||
++        typeof attrs[i].value !== 'string') {
++        continue;
++      }
++      var cn = _decodeAttributeValue(attrs[i].value, attrs[i].valueTagClass);
++      if(_isHostName(cn)) {
++        _addConstrainedName(rval, 2, cn);
+       }
+     }
+   }
+@@ -3241,18 +3372,30 @@ function _addConstrainedName(names, type, value) {
+       ok = (typeof value === 'string');
+       if(ok) {
+         name.host = value.toLowerCase();
++        // set for a wildcard only, see _wildcardMatchesConstraint
++        var star = name.host.indexOf('*');
++        var dot = name.host.indexOf('.');
++        if(star !== -1 && (dot === -1 || star < dot)) {
++          name.wildcardParent = _parentDomain(name.host);
++        }
+       }
+       break;
+     case 4:
+-      ok = forge.util.isArray(value);
+-      if(ok) {
++      if(forge.util.isArray(value)) {
+         name.attributes = _canonicalAttributes(value);
++        ok = (name.attributes !== null);
+       }
+       break;
+     case 6:
+-      // constraint applies to the host part, which must be present
++      // constraint applies to the host part, which must be present; URL
++      // parsers may read authorities with '\', spaces, control or non-ASCII
++      // characters, or hosts with '%', differently (WHATWG URL reads '\' as
++      // '/' and removes tabs and newlines), so they are not supported
+       var m = (typeof value === 'string') &&
+         /^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\/([^\/?#]*)/.exec(value);
++      if(m && /[^\x21-\x7e]|\\/.test(m[1])) {
++        m = null;
++      }
+       if(m) {
+         var host = m[1].substr(m[1].lastIndexOf('@') + 1);
+         if(host.charAt(0) === '[') {
+@@ -3265,7 +3408,7 @@ function _addConstrainedName(names, type, value) {
+           }
+           name.host = host.toLowerCase();
+         }
+-        ok = (host.length > 0);
++        ok = (host.length > 0 && host.indexOf('%') === -1);
+       }
+       break;
+     case 7:
+@@ -3280,6 +3423,48 @@ function _addConstrainedName(names, type, value) {
+   }
+ }
+ 
++/**
++ * Removes the trailing '.' of a fully qualified host name ("example.com."),
++ * which host name matching ignores, so that names and name constraint bases
++ * are compared in the same form.
++ *
++ * @param host the host name, or another value to return as is.
++ *
++ * @return the host name without one trailing '.'.
++ */
++function _trimHost(host) {
++  if(typeof host === 'string' && host.charAt(host.length - 1) === '.') {
++    return host.substr(0, host.length - 1);
++  }
++  return host;
++}
++
++/**
++ * Gets what follows the left-most label of a host name, with its leading '.'
++ * and without a trailing one, e.g. ".example.com" for "bank.example.com".
++ *
++ * @param host the host name.
++ *
++ * @return the parent domain, or '' if there is only one label.
++ */
++function _parentDomain(host) {
++  var dot = host.indexOf('.');
++  return (dot === -1) ? '' : _trimHost(host.substr(dot));
++}
++
++/**
++ * Returns true if a host name can't be compared with name constraints even
++ * without a trailing '.': it is '.' or ends with '..'.
++ *
++ * @param host the host name, or another value.
++ *
++ * @return true if the host name can't be compared.
++ */
++function _isMalformedHost(host) {
++  return typeof host === 'string' &&
++    (host === '.' || host.substr(host.length - 2) === '..');
++}
++
+ /**
+  * Returns true if a host name is within a host constraint, as used for
+  * rfc822Name and uniformResourceIdentifier: a base that starts with a period
+@@ -3299,7 +3484,8 @@ function _hostMatchesConstraint(host, base) {
+ 
+ /**
+  * Returns true if a name is within the given name constraint subtree. The
+- * subtree must be of the same type as the name and be supported.
++ * subtree must be of the same type as the name and be supported. Host names
++ * are compared without a trailing '.'.
+  *
+  * @param name the name from _getConstrainedNames.
+  * @param subtree the subtree from _prepareSubtrees.
+@@ -3307,8 +3493,8 @@ function _hostMatchesConstraint(host, base) {
+  * @return true if the name is within the subtree, false if not.
+  */
+ function _nameMatchesConstraint(name, subtree) {
+-  var value = name.host;
+-  var base = subtree.host;
++  var value = _trimHost(name.host);
++  var base = _trimHost(subtree.host);
+   var i;
+   switch(name.type) {
+     case 1:
+@@ -3364,6 +3550,30 @@ function _nameMatchesConstraint(name, subtree) {
+   return false;
+ }
+ 
++/**
++ * Returns true if a dNSName with a wildcard in its left-most label, such as
++ * "*.example.com" or "ba*.example.com", can match a name within an excluded
++ * subtree. Host name matching (RFC 6125 6.4.3) lets the left-most label
++ * match one label of a host name, so the wildcard can match the subtree's
++ * base if both have the same parent domain, e.g. "bank.example.com" for
++ * "*.example.com". The rest of the wildcard label is ignored, which can only
++ * exclude more names. Wildcards whose parent domain is within the subtree
++ * already match it as written.
++ *
++ * This runs for each pair of names and subtrees, so the parent domains are
++ * prepared once.
++ *
++ * @param name the name from _getConstrainedNames.
++ * @param subtree the excluded subtree from _prepareSubtrees.
++ *
++ * @return true if the wildcard can match a name within the subtree.
++ */
++function _wildcardMatchesConstraint(name, subtree) {
++  // a base that is empty or starts with '.' has no label to match
++  return name.wildcardParent !== undefined && subtree.host.length > 0 &&
++    subtree.host.charAt(0) !== '.' && name.wildcardParent === subtree.parent;
++}
++
+ /**
+  * Gets a printable form of a name for error reporting.
+  */
+@@ -3411,10 +3621,26 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+   var subtree;
+   var typeName;
+ 
++  // host names that can't be compared even without a trailing '.' fail
++  // closed below, like other names that can't be checked
++  var directoryNames = 0;
++  for(k = 0; k < names.length; ++k) {
++    if(names[k].type === 4) {
++      ++directoryNames;
++    }
++    if(_isMalformedHost(names[k].host)) {
++      subject.unsupported[names[k].type] = true;
++    }
++  }
++
+   for(i = 0; i < count && work.checks <= _maxNameConstraintChecks; ++i) {
+     nc = constraints[i];
+     work.checks += (names.length + 1) *
+       (nc.invalid ? 1 : nc.permitted.length + nc.excluded.length + 1);
++    if(!nc.invalid) {
++      // directory names are compared one attribute at a time
++      work.checks += directoryNames * nc.attributes;
++    }
+   }
+   if(work.checks > _maxNameConstraintChecks) {
+     return {
+@@ -3437,7 +3663,8 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+     for(n = 0; n < all.length; ++n) {
+       subtree = all[n];
+       if((subtree.type in subject.unsupported) ||
+-        (!subtree.supported && subtree.type in subject.types)) {
++        ((!subtree.supported || _isMalformedHost(subtree.host)) &&
++        subtree.type in subject.types)) {
+         typeName = _generalNameTypes[subtree.type] || String(subtree.type);
+         return {
+           message: 'Certificate name constraint of type ' + typeName +
+@@ -3472,11 +3699,13 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+           nameType: _generalNameTypes[name.type]
+         };
+       }
+-      // excluded: must not match any subtree of its type
++      // excluded: must not match any subtree of its type, and a wildcard
++      // must not be able to match a name in one
+       for(n = 0; n < nc.excluded.length; ++n) {
+         subtree = nc.excluded[n];
+         if(subtree.type === name.type &&
+-          _nameMatchesConstraint(name, subtree)) {
++          (_nameMatchesConstraint(name, subtree) ||
++          _wildcardMatchesConstraint(name, subtree))) {
+           return {
+             message: 'Certificate subject name is excluded by a name ' +
+               'constraint.',
+@@ -3646,7 +3875,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+     7. The other steps in the algorithm for basic path processing involve
+        handling the policy extension which is not presently supported in this
+        implementation. Instead, if a critical policy extension is found, the
+-       certificate is rejected as not supported.
++       certificate is rejected as not supported. A certificate with more than
++       one instance of an extension is rejected (RFC 5280 4.2).
+     8. If the certificate is not the first or if its the only certificate in
+        the chain (having no parent from the CA store or is self-signed) and it
+        has a critical key usage extension, verify that the keyCertSign bit is
+@@ -3690,13 +3920,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+   var ncCount = [];
+   var ncWork = {checks: 0};
+   var last = certs[certs.length - 1];
+-  if(last && !last.isIssuer(last)) {
++  if(last) {
+     var anchors = caStore.getIssuer(last);
+     anchors = anchors ?
+       (forge.util.isArray(anchors) ? anchors.slice() : [anchors]) : [];
++    // a self-issued last certificate may be the trust anchor itself, whose
++    // constraints don't apply to it, or one the anchor signed (such as for
++    // a key rollover), to which they do
++    var lastDer = last.isIssuer(last) ?
++      asn1.toDer(pki.certificateToAsn1(last)).getBytes() : null;
+     for(var ai = 0; ai < anchors.length; ++ai) {
+       var anchorNc = _getNameConstraints(anchors[ai]);
+-      if(anchorNc.length > 0) {
++      if(anchorNc.length > 0 && (lastDer === null || lastDer !==
++        asn1.toDer(pki.certificateToAsn1(anchors[ai])).getBytes())) {
+         var anchorVerified = false;
+         try {
+           anchorVerified = anchors[ai].verify(last);
+@@ -3719,6 +3955,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+ 
+   // verify each cert in the chain using its parent, where the parent
+   // is either the next in the chain or from the CA store
++  var verifyWork = 0;
+   var first = true;
+   var error = null;
+   var depth = 0;
+@@ -3767,6 +4004,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+         // certificates from the store
+         var parents = forge.util.isArray(parent) ? parent.slice() : [parent];
+ 
++        // the sender of the chain chose this key, unless it is from the CA
++        // store
++        if(chain.length > 0 || selfSigned) {
++          verifyWork += _getVerifyWork(parent.publicKey);
++        }
++        if(verifyWork > _maxChainVerifyWork) {
++          parents = [];
++          error = {
++            message: 'Certificate chain signatures require too much work.',
++            error: pki.certificateError.unsupported_certificate
++          };
++        }
++
+         // try to verify with each possible parent (typically only one)
+         var verified = false;
+         while(!verified && parents.length > 0) {
+@@ -3778,7 +4028,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+           }
+         }
+ 
+-        if(!verified) {
++        if(error === null && !verified) {
+           error = {
+             message: 'Certificate signature is invalid.',
+             error: pki.certificateError.bad_certificate
+@@ -3815,7 +4065,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+         cert, ncList, ncCount[depth], first, ncWork);
+     }
+ 
+-    // 7. check for unsupported critical extensions
++    // 7. check for duplicate and unsupported critical extensions
+     if(error === null) {
+       // supported extensions
+       var se = {
+@@ -3823,18 +4073,28 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+         basicConstraints: true,
+         nameConstraints: true
+       };
++      var seen = {};
+       for(var i = 0; error === null && i < cert.extensions.length; ++i) {
+         var ext = cert.extensions[i];
+-        // only id-ce-nameConstraints (2.5.29.30) is enforced, not the
+-        // deprecated 2.5.29.11 OID that has the same name
+-        if(ext.critical && (!(ext.name in se) ||
+-          (ext.name === 'nameConstraints' && ext.id !== '2.5.29.30'))) {
++        // RFC 5280 4.2: at most one instance of each extension, otherwise
++        // the copy checked here may not be the one an application uses;
++        // only id-ce-nameConstraints (2.5.29.30) and id-ce-basicConstraints
++        // (2.5.29.19) are enforced, not the deprecated OIDs with those names
++        if(ext.id in seen) {
++          error = {
++            message: 'Certificate has a duplicate extension.',
++            error: pki.certificateError.bad_certificate
++          };
++        } else if(ext.critical && (!(ext.name in se) ||
++          (ext.name === 'nameConstraints' && ext.id !== '2.5.29.30') ||
++          (ext.name === 'basicConstraints' && ext.id !== '2.5.29.19'))) {
+           error = {
+             message:
+               'Certificate has an unsupported critical extension.',
+             error: pki.certificateError.unsupported_certificate
+           };
+         }
++        seen[ext.id] = true;
+       }
+     }
+ 
+diff --git a/lib/pkcs12.js b/lib/pkcs12.js
+index 47f7749..d08751a 100644
+--- a/lib/pkcs12.js
++++ b/lib/pkcs12.js
+@@ -262,7 +262,7 @@ var certBagValidator = {
+     value: [{
+       name: 'CertBag.certValue[0]',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.OCTETSTRING,
++      type: asn1.Type.OCTETSTRING,
+       constructed: false,
+       capture: 'cert'
+     }]
+@@ -469,6 +469,14 @@ p12.pkcs12FromAsn1 = function(obj, strict, password) {
+     if(!(macIterations >= 1)) {
+       throw new Error('PKCS#12 MAC iteration count must be >= 1.');
+     }
++    // a long INTEGER parses as Infinity or an inexact number
++    if(macIterations > 0x1fffffffffffff) {
++      throw new Error('PKCS#12 MAC iteration count is too large.');
++    }
++    if(macIterations > pki.pbe.maxIterations) {
++      throw new Error('PKCS#12 MAC iteration count is greater than the ' +
++        'maximum of ' + pki.pbe.maxIterations + ' (pbe.maxIterations).');
++    }
+     var macKey = p12.generateKey(
+       password, macSalt, 3, macIterations, macKeyBytes, md);
+     var mac = forge.hmac.create();
+@@ -505,7 +513,13 @@ function _decodePkcs7Data(data) {
+   if(data.composed || data.constructed) {
+     var value = forge.util.createBuffer();
+     for(var i = 0; i < data.value.length; ++i) {
+-      value.putBytes(data.value[i].value);
++      // X.690 8.7.3.2: each chunk is itself an OCTET STRING
++      var chunk = data.value[i];
++      if(chunk.tagClass !== asn1.Class.UNIVERSAL ||
++        chunk.type !== asn1.Type.OCTETSTRING || chunk.constructed) {
++        throw new Error('PKCS#7 Data chunk is not an OCTET STRING.');
++      }
++      value.putBytes(chunk.value);
+     }
+     data.composed = data.constructed = false;
+     data.value = value.getBytes();
+diff --git a/lib/pbe.js b/lib/pbe.js
+index 9154a05..2cabb83 100644
+--- a/lib/pbe.js
++++ b/lib/pbe.js
+@@ -42,6 +42,30 @@ var pki = forge.pki = forge.pki || {};
+ module.exports = pki.pbe = forge.pbe = forge.pbe || {};
+ var oids = pki.oids;
+ 
++/**
++ * Sets the maximum iteration count accepted when reading password-based
++ * encryption parameters (PBES2, PKCS#12 PBE) and PKCS#12 MACs. The count
++ * comes from the data being read, and key derivation runs synchronously,
++ * so an unbounded count lets a small file block for hours. Raise it to
++ * read data that uses more iterations. Counts chosen when encrypting are
++ * not limited.
++ */
++pki.pbe.maxIterations = 1000000;
++
++/**
++ * Throws if an iteration count read from encrypted data is above
++ * pbe.maxIterations.
++ *
++ * @param count the iteration count.
++ * @param name the name of the count for the error message.
++ */
++function _checkMaxIterations(count, name) {
++  if(count > pki.pbe.maxIterations) {
++    throw new Error(name + ' iteration count is greater than the maximum ' +
++      'of ' + pki.pbe.maxIterations + ' (pbe.maxIterations).');
++  }
++}
++
+ // validator for an EncryptedPrivateKeyInfo structure
+ // Note: Currently only works w/algorithm params
+ var encryptedPrivateKeyValidator = {
+@@ -828,6 +852,7 @@ pki.pbe.getCipherForPBES2 = function(oid, params, password) {
+   var salt = capture.kdfSalt;
+   var count = forge.util.createBuffer(capture.kdfIterationCount);
+   count = count.getInt(count.length() << 3);
++  _checkMaxIterations(count, 'PBES2');
+   var dkLen;
+   var cipherFn;
+   switch(pki.oids[oid]) {
+@@ -891,6 +916,7 @@ pki.pbe.getCipherForPKCS12PBE = function(oid, params, password) {
+   var salt = forge.util.createBuffer(capture.salt);
+   var count = forge.util.createBuffer(capture.iterations);
+   count = count.getInt(count.length() << 3);
++  _checkMaxIterations(count, 'PKCS#12 PBE');
+ 
+   var dkLen, dIvLen, cipherFn;
+   switch(oid) {
+diff --git a/lib/rc2.js b/lib/rc2.js
+index fdaec1a..543af9c 100644
+--- a/lib/rc2.js
++++ b/lib/rc2.js
+@@ -316,15 +316,24 @@ var createCipher = function(key, bits, encrypt) {
+           if(pad) {
+             rval = pad(8, _output, !encrypt);
+           } else {
+-            // ensure padding byte count is valid
++            // ensure padding is valid PKCS#7 (RFC 5652 6.3), as in
++            // modes.cbc.prototype.unpad(): a count from 1 to the block
++            // size, and every padding byte equal to the count
+             var len = _output.length();
+-            var count = _output.at(len - 1);
+-
+-            if(count > len) {
+-              rval = false;
+-            } else {
+-              // trim off padding bytes
+-              _output.truncate(count);
++            if(len > 0) {
++              var count = _output.at(len - 1);
++              if(count === 0 || count > 8 || count > len) {
++                rval = false;
++              }
++              for(var i = 2; rval && i <= count; ++i) {
++                if(_output.at(len - i) !== count) {
++                  rval = false;
++                }
++              }
++              if(rval) {
++                // trim off padding bytes
++                _output.truncate(count);
++              }
+             }
+           }
+         }
