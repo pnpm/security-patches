@@ -1,3 +1,66 @@
+diff --git a/lib/pem.js b/lib/pem.js
+index 1992bc7..1d81246 100644
+--- a/lib/pem.js
++++ b/lib/pem.js
+@@ -85,6 +85,36 @@ pem.encode = function(msg, options) {
+   return rval;
+ };
+ 
++/**
++ * Throws if a BEGIN line follows another one with no END line between them, or
++ * if a message with an END line was skipped because it is malformed. Other
++ * parsers may read these messages, so they can't be ignored.
++ *
++ * @param str the PEM-formatted string.
++ * @param start the index to check from, the end of the previous message.
++ * @param match the match for the next message, null if there is none.
++ */
++function _checkBeginLines(str, start, match) {
++  var next = match ?
++    match.index + match[0].indexOf('-----BEGIN ') : str.length;
++  var rBegin = /(?:^|\n)-----BEGIN ([A-Z0-9- ]+?)-----/g;
++  rBegin.lastIndex = start;
++  var line;
++  while((line = rBegin.exec(str)) !== null) {
++    var q = rBegin.lastIndex;
++    var begin = q - line[1].length - 16;
++    if(begin > next) {
++      break;
++    }
++    var nextBegin = str.indexOf('\n-----BEGIN ', q);
++    if((nextBegin !== -1 && nextBegin < str.indexOf('-----END ', q)) ||
++      (begin < next &&
++        str.indexOf('-----END ' + line[1] + '-----', q) !== -1)) {
++      throw new Error('Invalid PEM formatted message.');
++    }
++  }
++}
++
+ /**
+  * Decodes (deserializes) all PEM messages found in the given string.
+  *
+@@ -95,13 +125,19 @@ pem.encode = function(msg, options) {
+ pem.decode = function(str) {
+   var rval = [];
+ 
+-  // split string into PEM messages (be lenient w/EOF on BEGIN line)
+-  var rMessage = /\s*-----BEGIN ([A-Z0-9- ]+)-----\r?\n?([\x21-\x7e\s]+?(?:\r?\n\r?\n))?([:A-Za-z0-9+\/=\s]+?)-----END \1-----/g;
++  // convert non-strings like a Buffer as the regex search does
++  str = String(str);
++
++  // split string into PEM messages (be lenient w/EOF on BEGIN line); a message
++  // ends at its first matching END line, so the headers can't contain one
++  var rMessage = /\s*-----BEGIN ([A-Z0-9- ]+)-----\r?\n?((?:(?!^-----END \1-----)[\x21-\x7e\s])+?(?:\r?\n\r?\n))?([:A-Za-z0-9+\/=\s]+?)-----END \1-----/gm;
+   var rHeader = /([\x21-\x7e]+):\s*([\x21-\x7e\s^:]+)/;
+   var rCRLF = /\r?\n/;
+   var match;
+   while(true) {
++    var start = rMessage.lastIndex;
+     match = rMessage.exec(str);
++    _checkBeginLines(str, start, match);
+     if(!match) {
+       break;
+     }
 diff --git a/dist/forge.all.min.js b/dist/forge.all.min.js
 deleted file mode 100644
 diff --git a/dist/forge.all.min.js.map b/dist/forge.all.min.js.map
@@ -72,69 +135,6 @@ index 4d7843a..325c036 100644
        // last name in the field
        if(n == names.length - 1) {
          // more than one value, so convert into an array
-diff --git a/lib/pem.js b/lib/pem.js
-index 1992bc7..1d81246 100644
---- a/lib/pem.js
-+++ b/lib/pem.js
-@@ -85,6 +85,36 @@ pem.encode = function(msg, options) {
-   return rval;
- };
- 
-+/**
-+ * Throws if a BEGIN line follows another one with no END line between them, or
-+ * if a message with an END line was skipped because it is malformed. Other
-+ * parsers may read these messages, so they can't be ignored.
-+ *
-+ * @param str the PEM-formatted string.
-+ * @param start the index to check from, the end of the previous message.
-+ * @param match the match for the next message, null if there is none.
-+ */
-+function _checkBeginLines(str, start, match) {
-+  var next = match ?
-+    match.index + match[0].indexOf('-----BEGIN ') : str.length;
-+  var rBegin = /(?:^|\n)-----BEGIN ([A-Z0-9- ]+?)-----/g;
-+  rBegin.lastIndex = start;
-+  var line;
-+  while((line = rBegin.exec(str)) !== null) {
-+    var q = rBegin.lastIndex;
-+    var begin = q - line[1].length - 16;
-+    if(begin > next) {
-+      break;
-+    }
-+    var nextBegin = str.indexOf('\n-----BEGIN ', q);
-+    if((nextBegin !== -1 && nextBegin < str.indexOf('-----END ', q)) ||
-+      (begin < next &&
-+        str.indexOf('-----END ' + line[1] + '-----', q) !== -1)) {
-+      throw new Error('Invalid PEM formatted message.');
-+    }
-+  }
-+}
-+
- /**
-  * Decodes (deserializes) all PEM messages found in the given string.
-  *
-@@ -95,13 +125,19 @@ pem.encode = function(msg, options) {
- pem.decode = function(str) {
-   var rval = [];
- 
--  // split string into PEM messages (be lenient w/EOF on BEGIN line)
--  var rMessage = /\s*-----BEGIN ([A-Z0-9- ]+)-----\r?\n?([\x21-\x7e\s]+?(?:\r?\n\r?\n))?([:A-Za-z0-9+\/=\s]+?)-----END \1-----/g;
-+  // convert non-strings like a Buffer as the regex search does
-+  str = String(str);
-+
-+  // split string into PEM messages (be lenient w/EOF on BEGIN line); a message
-+  // ends at its first matching END line, so the headers can't contain one
-+  var rMessage = /\s*-----BEGIN ([A-Z0-9- ]+)-----\r?\n?((?:(?!^-----END \1-----)[\x21-\x7e\s])+?(?:\r?\n\r?\n))?([:A-Za-z0-9+\/=\s]+?)-----END \1-----/gm;
-   var rHeader = /([\x21-\x7e]+):\s*([\x21-\x7e\s^:]+)/;
-   var rCRLF = /\r?\n/;
-   var match;
-   while(true) {
-+    var start = rMessage.lastIndex;
-     match = rMessage.exec(str);
-+    _checkBeginLines(str, start, match);
-     if(!match) {
-       break;
-     }
 diff --git a/lib/util.js b/lib/util.js
 index db2341a..724e4ba 100644
 --- a/lib/util.js
@@ -256,3 +256,54 @@ index 7c67917..f4a059d 100644
    } else {
      throw new Error('Invalid key generation algorithm: ' + algorithm);
    }
+diff --git a/lib/x509.js b/lib/x509.js
+index 2877810..d1bfe36 100644
+--- a/lib/x509.js
++++ b/lib/x509.js
+@@ -2995,7 +2995,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+     7. The other steps in the algorithm for basic path processing involve
+        handling the policy extension which is not presently supported in this
+        implementation. Instead, if a critical policy extension is found, the
+-       certificate is rejected as not supported.
++       certificate is rejected as not supported. A certificate with more than
++       one instance of an extension is rejected (RFC 5280 4.2).
+     8. If the certificate is not the first or if its the only certificate in
+        the chain (having no parent from the CA store or is self-signed) and it
+        has a critical key usage extension, verify that the keyCertSign bit is
+@@ -3125,22 +3126,34 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+ 
+     // 6. TODO: check names against excluded names tree
+ 
+-    // 7. check for unsupported critical extensions
++    // 7. check for duplicate and unsupported critical extensions
+     if(error === null) {
+       // supported extensions
+       var se = {
+         keyUsage: true,
+         basicConstraints: true
+       };
++      var seen = {};
+       for(var i = 0; error === null && i < cert.extensions.length; ++i) {
+         var ext = cert.extensions[i];
+-        if(ext.critical && !(ext.name in se)) {
++        // RFC 5280 4.2: at most one instance of each extension, otherwise
++        // the copy checked here may not be the one an application uses;
++        // only id-ce-basicConstraints (2.5.29.19) is enforced, not the
++        // deprecated OIDs that have the same name
++        if(ext.id in seen) {
++          error = {
++            message: 'Certificate has a duplicate extension.',
++            error: pki.certificateError.bad_certificate
++          };
++        } else if(ext.critical && (!(ext.name in se) ||
++          (ext.name === 'basicConstraints' && ext.id !== '2.5.29.19'))) {
+           error = {
+             message:
+               'Certificate has an unsupported critical extension.',
+             error: pki.certificateError.unsupported_certificate
+           };
+         }
++        seen[ext.id] = true;
+       }
+     }
+ 
