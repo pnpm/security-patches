@@ -1,7 +1,16 @@
 diff --git a/lib/header.js b/lib/header.js
-index 411d5e4..6c6853d 100644
+index 411d5e4..9d95349 100644
 --- a/lib/header.js
 +++ b/lib/header.js
+@@ -56,7 +56,7 @@ class Header {
+     this.gid = decNumber(buf, off + 116, 8)
+     this.size = decNumber(buf, off + 124, 12)
+     this.mtime = decDate(buf, off + 136, 12)
+-    this.cksum = decNumber(buf, off + 148, 12)
++    this.cksum = decCksum(buf, off + 148)
+ 
+     // if we have extended or global extended headers, apply them now
+     // See https://github.com/npm/node-tar/pull/187
 @@ -82,7 +82,8 @@ class Header {
      }
  
@@ -12,6 +21,38 @@ index 411d5e4..6c6853d 100644
        this.uname = decString(buf, off + 265, 32)
        this.gname = decString(buf, off + 297, 32)
        this.devmaj = decNumber(buf, off + 329, 8)
+@@ -260,6 +261,31 @@ const decNumber = (buf, off, size) =>
+   buf[off] & 0x80 ? large.parse(buf.slice(off, off + size))
+   : decSmallNumber(buf, off, size)
+ 
++// The checksum field is 8 bytes: spaces, octal digits, then the end
++// of the field, a NUL, or a space. No byte after that has a value.
++// A field with any other byte after the digits has no value.
++const decCksum = (buf, off) => {
++  const end = Math.min(off + 8, buf.length)
++  let i = off
++  while (i < end && isSpace(buf[i])) {
++    i++
++  }
++  const start = i
++  let v = 0
++  let d = 0
++  while (i < end && (d = buf[i] - 0x30) >= 0 && d < 8) {
++    v = v * 8 + d
++    i++
++  }
++  if (i === start) {
++    return null
++  }
++  return i === end || buf[i] === 0 || isSpace(buf[i]) ? v : null
++}
++
++// The bytes that `isspace` of C gives as a space.
++const isSpace = c => c === 0x20 || (c >= 0x09 && c <= 0x0d)
++
+ const nanNull = value => isNaN(value) ? null : value
+ 
+ const decSmallNumber = (buf, off, size) =>
 diff --git a/lib/parse.js b/lib/parse.js
 index 94e5304..43adc10 100644
 --- a/lib/parse.js
