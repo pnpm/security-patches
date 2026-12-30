@@ -1,17 +1,41 @@
 diff --git a/lib/header.js b/lib/header.js
-index 5d88f6c..bf78e6f 100644
+index 5d88f6c..0b0de10 100644
 --- a/lib/header.js
 +++ b/lib/header.js
-@@ -53,7 +53,7 @@ class Header {
+@@ -53,15 +53,16 @@ class Header {
      this.gid = decNumber(buf, off + 116, 8)
      this.size = decNumber(buf, off + 124, 12)
      this.mtime = decDate(buf, off + 136, 12)
 -    this.cksum = decNumber(buf, off + 148, 12)
 +    this.cksum = decCksum(buf, off + 148)
  
-     // if we have extended or global extended headers, apply them now
-     // See https://github.com/npm/node-tar/pull/187
-@@ -111,7 +111,7 @@ class Header {
+-    // if we have extended or global extended headers, apply them now
+-    // See https://github.com/npm/node-tar/pull/187
+-    this[SLURP](ex)
+-    this[SLURP](gex, true)
++    this[TYPE] = decString(buf, off + 156, 1)
++    // Pending PAX fields describe the next real entry, not a metadata record.
++    if (!/^[gxXKLN]$/.test(this[TYPE])) {
++      this[SLURP](ex)
++      this[SLURP](gex, true)
++    }
+ 
+     // old tar versions marked dirs as a file with a trailing /
+-    this[TYPE] = decString(buf, off + 156, 1)
+     if (this[TYPE] === '')
+       this[TYPE] = '0'
+     if (this[TYPE] === '0' && this.path.substr(-1) === '/')
+@@ -76,7 +77,8 @@ class Header {
+       this.size = 0
+ 
+     this.linkpath = decString(buf, off + 157, 100)
+-    if (buf.slice(off + 257, off + 265).toString() === 'ustar\u000000') {
++    // Other tar programs do not check the version after the magic.
++    if (buf.slice(off + 257, off + 263).toString() === 'ustar\0') {
+       this.uname = decString(buf, off + 265, 32)
+       this.gname = decString(buf, off + 297, 32)
+       this.devmaj = decNumber(buf, off + 329, 8)
+@@ -111,7 +113,7 @@ class Header {
        // we slurp in everything except for the path attribute in
        // a global extended header, because that's weird.
        if (ex[k] !== null && ex[k] !== undefined &&
@@ -20,7 +44,7 @@ index 5d88f6c..bf78e6f 100644
          this[k] = ex[k]
      }
    }
-@@ -244,6 +244,31 @@ const decNumber = (buf, off, size) =>
+@@ -244,6 +246,31 @@ const decNumber = (buf, off, size) =>
    buf[off] & 0x80 ? large.parse(buf.slice(off, off + size))
      : decSmallNumber(buf, off, size)
  
@@ -142,13 +166,17 @@ index 214a459..4fd35c6 100644
    return set
  }
 diff --git a/lib/read-entry.js b/lib/read-entry.js
-index 6ea3135..96b062b 100644
+index 6ea3135..e413412 100644
 --- a/lib/read-entry.js
 +++ b/lib/read-entry.js
-@@ -66,6 +66,23 @@ module.exports = class ReadEntry extends MiniPass {
+@@ -64,8 +64,25 @@ module.exports = class ReadEntry extends MiniPass {
+     this.uname = header.uname
+     this.gname = header.gname
  
-     if (ex) this[SLURP](ex)
-     if (gex) this[SLURP](gex, true)
+-    if (ex) this[SLURP](ex)
+-    if (gex) this[SLURP](gex, true)
++    if (!this.meta && ex) this[SLURP](ex)
++    if (!this.meta && gex) this[SLURP](gex, true)
 +
 +    // A PAX size of 0 means that there is no body. It is not for a meta entry,
 +    // and a global one is used only if the entry has no PAX size.
@@ -158,7 +186,7 @@ index 6ea3135..96b062b 100644
 +    }
 +
 +    // The linkpath of a global header does not replace that of this entry.
-+    if (ex && ex.linkpath !== null && ex.linkpath !== undefined) {
++    if (!this.meta && ex && ex.linkpath !== null && ex.linkpath !== undefined) {
 +      this.linkpath = normPath(ex.linkpath)
 +    }
 +    // Only a link has a linkpath. Other tar programs do not use the
