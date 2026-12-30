@@ -166,36 +166,8 @@ index 4d11e89..f5e624b 100644
  function inc32(block) {
    // increment last 32 bits of block only
    block[block.length - 1] = (block[block.length - 1] + 1) & 0xFFFFFFFF;
-diff --git a/lib/pkcs12.js b/lib/pkcs12.js
-index 47f7749..ddab4c9 100644
---- a/lib/pkcs12.js
-+++ b/lib/pkcs12.js
-@@ -262,7 +262,7 @@ var certBagValidator = {
-     value: [{
-       name: 'CertBag.certValue[0]',
-       tagClass: asn1.Class.UNIVERSAL,
--      type: asn1.Class.OCTETSTRING,
-+      type: asn1.Type.OCTETSTRING,
-       constructed: false,
-       capture: 'cert'
-     }]
-@@ -505,7 +505,13 @@ function _decodePkcs7Data(data) {
-   if(data.composed || data.constructed) {
-     var value = forge.util.createBuffer();
-     for(var i = 0; i < data.value.length; ++i) {
--      value.putBytes(data.value[i].value);
-+      // X.690 8.7.3.2: each chunk is itself an OCTET STRING
-+      var chunk = data.value[i];
-+      if(chunk.tagClass !== asn1.Class.UNIVERSAL ||
-+        chunk.type !== asn1.Type.OCTETSTRING || chunk.constructed) {
-+        throw new Error('PKCS#7 Data chunk is not an OCTET STRING.');
-+      }
-+      value.putBytes(chunk.value);
-     }
-     data.composed = data.constructed = false;
-     data.value = value.getBytes();
 diff --git a/lib/x509.js b/lib/x509.js
-index 11f22e2..52c9f50 100644
+index 11f22e2..a852b83 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -334,7 +334,7 @@ var rsassaPssParameterValidator = {
@@ -245,11 +217,11 @@ index 11f22e2..52c9f50 100644
 -  } else {
 -    e.value = ext.value[1].value;
 +    extnValue = ext.value[2];
-+  }
+   }
 +  if(!extnValue || extnValue.tagClass !== asn1.Class.UNIVERSAL ||
 +    extnValue.type !== asn1.Type.OCTETSTRING || extnValue.constructed) {
 +    throw new Error('Extension value is not an OCTET STRING.');
-   }
++  }
 +  e.value = extnValue.value;
    // if the oid is known, get its name
    if(e.id in oids) {
@@ -400,7 +372,7 @@ index 11f22e2..52c9f50 100644
   *
   * @param value the commonName value.
   *
-@@ -3122,6 +3204,9 @@ function _isHostName(value) {
+@@ -3122,10 +3204,16 @@ function _isHostName(value) {
    if(typeof value !== 'string') {
      return false;
    }
@@ -408,9 +380,17 @@ index 11f22e2..52c9f50 100644
 +    value = value.substr(0, value.length - 1);
 +  }
    var labels = false;
++  var firstDot = value.indexOf('.');
    for(var i = 0; i < value.length; ++i) {
      var c = value.charAt(i);
-@@ -3147,10 +3232,11 @@ function _isHostName(value) {
+-    if(/[a-zA-Z0-9_]/.test(c)) {
++    // '*' only in the left-most label (a wildcard, which host name matching
++    // may apply to a commonName)
++    if(/[a-zA-Z0-9_]/.test(c) || (c === '*' && firstDot > i)) {
+       continue;
+     }
+     if(i > 0 && i < value.length - 1) {
+@@ -3147,10 +3235,11 @@ function _isHostName(value) {
  /**
   * Gets the names of a certificate's subject that name constraints apply to:
   * the subject DN, any emailAddress attributes in the subject DN (as
@@ -426,7 +406,7 @@ index 11f22e2..52c9f50 100644
   *
   * @param cert the certificate.
   * @param leaf true if cert is the end-entity certificate.
-@@ -3176,14 +3262,16 @@ function _getConstrainedNames(cert, leaf) {
+@@ -3176,14 +3265,16 @@ function _getConstrainedNames(cert, leaf) {
    var hasDnsName = false;
    for(i = 0; i < cert.extensions.length; ++i) {
      var san = cert.extensions[i];
@@ -445,7 +425,7 @@ index 11f22e2..52c9f50 100644
          hasDnsName = true;
        }
        switch(altName.type) {
-@@ -3207,8 +3295,13 @@ function _getConstrainedNames(cert, leaf) {
+@@ -3207,8 +3298,13 @@ function _getConstrainedNames(cert, leaf) {
    }
    if(leaf && !hasDnsName) {
      for(i = 0; i < attrs.length; ++i) {
@@ -461,7 +441,7 @@ index 11f22e2..52c9f50 100644
        }
      }
    }
-@@ -3244,15 +3337,21 @@ function _addConstrainedName(names, type, value) {
+@@ -3244,15 +3340,21 @@ function _addConstrainedName(names, type, value) {
        }
        break;
      case 4:
@@ -486,7 +466,7 @@ index 11f22e2..52c9f50 100644
        if(m) {
          var host = m[1].substr(m[1].lastIndexOf('@') + 1);
          if(host.charAt(0) === '[') {
-@@ -3265,7 +3364,7 @@ function _addConstrainedName(names, type, value) {
+@@ -3265,7 +3367,7 @@ function _addConstrainedName(names, type, value) {
            }
            name.host = host.toLowerCase();
          }
@@ -495,7 +475,7 @@ index 11f22e2..52c9f50 100644
        }
        break;
      case 7:
-@@ -3280,6 +3379,35 @@ function _addConstrainedName(names, type, value) {
+@@ -3280,6 +3382,35 @@ function _addConstrainedName(names, type, value) {
    }
  }
  
@@ -531,7 +511,7 @@ index 11f22e2..52c9f50 100644
  /**
   * Returns true if a host name is within a host constraint, as used for
   * rfc822Name and uniformResourceIdentifier: a base that starts with a period
-@@ -3299,7 +3427,8 @@ function _hostMatchesConstraint(host, base) {
+@@ -3299,7 +3430,8 @@ function _hostMatchesConstraint(host, base) {
  
  /**
   * Returns true if a name is within the given name constraint subtree. The
@@ -541,7 +521,7 @@ index 11f22e2..52c9f50 100644
   *
   * @param name the name from _getConstrainedNames.
   * @param subtree the subtree from _prepareSubtrees.
-@@ -3307,8 +3436,8 @@ function _hostMatchesConstraint(host, base) {
+@@ -3307,8 +3439,8 @@ function _hostMatchesConstraint(host, base) {
   * @return true if the name is within the subtree, false if not.
   */
  function _nameMatchesConstraint(name, subtree) {
@@ -552,7 +532,49 @@ index 11f22e2..52c9f50 100644
    var i;
    switch(name.type) {
      case 1:
-@@ -3411,6 +3540,14 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+@@ -3364,6 +3496,41 @@ function _nameMatchesConstraint(name, subtree) {
+   return false;
+ }
+ 
++/**
++ * Returns true if a dNSName with a wildcard in its left-most label, such as
++ * "*.example.com" or "ba*.example.com", can match a name within an excluded
++ * subtree. Host name matching (RFC 6125 6.4.3) lets the left-most label
++ * match one label of a host name, so the wildcard is checked as the name
++ * made of the subtree base's first label and the wildcard's parent domain,
++ * e.g. "bank.example.com" for the base "bank.example.com". The rest of the
++ * wildcard label is ignored, which can only exclude more names. Wildcards
++ * whose parent domain is within the subtree already match it as written.
++ *
++ * @param name the name from _getConstrainedNames.
++ * @param subtree the excluded subtree from _prepareSubtrees.
++ *
++ * @return true if the wildcard can match a name within the subtree.
++ */
++function _wildcardMatchesConstraint(name, subtree) {
++  var host = name.host;
++  if(name.type !== 2 || typeof host !== 'string') {
++    return false;
++  }
++  var dot = host.indexOf('.');
++  var label = (dot === -1) ? host : host.substr(0, dot);
++  if(label.indexOf('*') === -1) {
++    return false;
++  }
++  var base = subtree.host;
++  var bdot = base.indexOf('.');
++  var blabel = (bdot === -1) ? base : base.substr(0, bdot);
++  if(blabel.length === 0) {
++    return false;
++  }
++  return _nameMatchesConstraint(
++    {type: 2, host: blabel + host.substr(label.length)}, subtree);
++}
++
+ /**
+  * Gets a printable form of a name for error reporting.
+  */
+@@ -3411,6 +3578,14 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
    var subtree;
    var typeName;
  
@@ -567,7 +589,7 @@ index 11f22e2..52c9f50 100644
    for(i = 0; i < count && work.checks <= _maxNameConstraintChecks; ++i) {
      nc = constraints[i];
      work.checks += (names.length + 1) *
-@@ -3437,7 +3574,8 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+@@ -3437,7 +3612,8 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
      for(n = 0; n < all.length; ++n) {
        subtree = all[n];
        if((subtree.type in subject.unsupported) ||
@@ -577,7 +599,23 @@ index 11f22e2..52c9f50 100644
          typeName = _generalNameTypes[subtree.type] || String(subtree.type);
          return {
            message: 'Certificate name constraint of type ' + typeName +
-@@ -3690,13 +3828,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3472,11 +3648,13 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+           nameType: _generalNameTypes[name.type]
+         };
+       }
+-      // excluded: must not match any subtree of its type
++      // excluded: must not match any subtree of its type, and a wildcard
++      // must not be able to match a name in one
+       for(n = 0; n < nc.excluded.length; ++n) {
+         subtree = nc.excluded[n];
+         if(subtree.type === name.type &&
+-          _nameMatchesConstraint(name, subtree)) {
++          (_nameMatchesConstraint(name, subtree) ||
++          _wildcardMatchesConstraint(name, subtree))) {
+           return {
+             message: 'Certificate subject name is excluded by a name ' +
+               'constraint.',
+@@ -3690,13 +3868,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
    var ncCount = [];
    var ncWork = {checks: 0};
    var last = certs[certs.length - 1];
@@ -643,3 +681,31 @@ index 6f07306..84d1412 100644
    } else {
      throw new Error('Invalid key generation algorithm: ' + algorithm);
    }
+diff --git a/lib/pkcs12.js b/lib/pkcs12.js
+index 47f7749..ddab4c9 100644
+--- a/lib/pkcs12.js
++++ b/lib/pkcs12.js
+@@ -262,7 +262,7 @@ var certBagValidator = {
+     value: [{
+       name: 'CertBag.certValue[0]',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.OCTETSTRING,
++      type: asn1.Type.OCTETSTRING,
+       constructed: false,
+       capture: 'cert'
+     }]
+@@ -505,7 +505,13 @@ function _decodePkcs7Data(data) {
+   if(data.composed || data.constructed) {
+     var value = forge.util.createBuffer();
+     for(var i = 0; i < data.value.length; ++i) {
+-      value.putBytes(data.value[i].value);
++      // X.690 8.7.3.2: each chunk is itself an OCTET STRING
++      var chunk = data.value[i];
++      if(chunk.tagClass !== asn1.Class.UNIVERSAL ||
++        chunk.type !== asn1.Type.OCTETSTRING || chunk.constructed) {
++        throw new Error('PKCS#7 Data chunk is not an OCTET STRING.');
++      }
++      value.putBytes(chunk.value);
+     }
+     data.composed = data.constructed = false;
+     data.value = value.getBytes();
