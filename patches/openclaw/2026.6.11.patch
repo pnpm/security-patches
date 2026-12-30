@@ -17,3 +17,127 @@ index 7b72587..6365f7e 100644
  	if (!activationCommand.mode) return {
  		shouldContinue: false,
  		reply: { text: "⚙️ Usage: /activation mention|always" }
+diff --git a/dist/message-action-runner-DlxXNJiv.js b/dist/message-action-runner-DlxXNJiv.js
+index 40a90a8..7ed0bd7 100644
+--- a/dist/message-action-runner-DlxXNJiv.js
++++ b/dist/message-action-runner-DlxXNJiv.js
+@@ -3,6 +3,7 @@ import { i as formatErrorMessage } from "./errors-DCRXIYSQ.js";
+ import { v as resolveSessionAgentId } from "./agent-scope-CDZXADgT.js";
+ import { a as shouldAttemptTtsPayload } from "./gateway-startup-speech-providers-CQCz_cL7.js";
+ import { a as actionHasTarget, o as actionRequiresTarget, r as applyTargetToParams } from "./channel-target-C1SvT627.js";
++import { i as GATEWAY_CLIENT_NAMES, r as GATEWAY_CLIENT_MODES } from "./client-info-CcqJJIan.js";
+ import { t as INTERNAL_MESSAGE_CHANNEL } from "./message-channel-constants-Z0pS5ykd.js";
+ import { d as resolveStorePath } from "./paths-CHZBIGhF.js";
+ import { t as getChannelPlugin } from "./registry-Ba1KQQW12.js";
+@@ -494,9 +495,9 @@ function resolveGatewayActionOptions(gateway) {
+ 	return resolveOutboundMessageGatewayOptions(gateway);
+ }
+ async function callGatewayMessageAction(params) {
+-	const { callGatewayLeastPrivilege } = await loadMessageActionGatewayRuntime();
++	const { callGateway, callGatewayLeastPrivilege } = await loadMessageActionGatewayRuntime();
+ 	const gateway = resolveGatewayActionOptions(params.gateway);
+-	return await callGatewayLeastPrivilege({
++	const callParams = {
+ 		url: gateway.url,
+ 		token: gateway.token,
+ 		method: "message.action",
+@@ -505,6 +506,15 @@ async function callGatewayMessageAction(params) {
+ 		clientName: gateway.clientName,
+ 		clientDisplayName: gateway.clientDisplayName,
+ 		mode: gateway.mode
++	};
++	const isTrustedBackendBridge = gateway.clientName === GATEWAY_CLIENT_NAMES.GATEWAY_CLIENT && gateway.mode === GATEWAY_CLIENT_MODES.BACKEND;
++	const requesterAccountId = normalizeOptionalString(params.actionParams.requesterAccountId);
++	const requesterSenderId = normalizeOptionalString(params.actionParams.requesterSenderId);
++	const carriesTrustedRequester = isTrustedBackendBridge && (requesterAccountId !== void 0 || requesterSenderId !== void 0 || params.actionParams.senderIsOwner !== void 0);
++	if (!carriesTrustedRequester) return await callGatewayLeastPrivilege(callParams);
++	return await callGateway({
++		...callParams,
++		scopes: ["operator.admin"]
+ 	});
+ }
+ async function resolveGatewayActionIdempotencyKey(idempotencyKey) {
+diff --git a/dist/message.gateway.runtime-DN-a4yJT.js b/dist/message.gateway.runtime-DN-a4yJT.js
+index 95dafeb..ea2716a 100644
+--- a/dist/message.gateway.runtime-DN-a4yJT.js
++++ b/dist/message.gateway.runtime-DN-a4yJT.js
+@@ -1,2 +1,2 @@
+-import { _ as randomIdempotencyKey, u as callGatewayLeastPrivilege } from "./call-DPn8NgHI.js";
+-export { callGatewayLeastPrivilege, randomIdempotencyKey };
++import { _ as randomIdempotencyKey, c as callGateway, u as callGatewayLeastPrivilege } from "./call-DPn8NgHI.js";
++export { callGateway, callGatewayLeastPrivilege, randomIdempotencyKey };
+diff --git a/dist/send-BKXGcl7d.js b/dist/send-BKXGcl7d.js
+index e0fddbd..1b5d6d0 100644
+--- a/dist/send-BKXGcl7d.js
++++ b/dist/send-BKXGcl7d.js
+@@ -3,7 +3,9 @@ import { a as normalizeOptionalTrimmedStringList } from "./string-normalization-
+ import { v as resolveSessionAgentId } from "./agent-scope-CDZXADgT.js";
+ import { o as normalizeSessionKeyPreservingOpaquePeerIds, u as parseThreadSessionSuffix } from "./session-key-utils-C7uT9A4s.js";
+ import { _ as selectApplicableRuntimeConfig, i as getRuntimeConfigSnapshot, s as getRuntimeConfigSourceSnapshot } from "./runtime-snapshot-D93_HOsR.js";
+-import "./operator-scopes-CS3xdS-V.js";
++import { i as GATEWAY_CLIENT_NAMES, r as GATEWAY_CLIENT_MODES } from "./client-info-CcqJJIan.js";
++import { o as WRITE_SCOPE, t as ADMIN_SCOPE } from "./operator-scopes-CS3xdS-V.js";
++import { n as withPluginRuntimeGatewayRequestScope, t as getPluginRuntimeGatewayRequestScope } from "./gateway-request-scope-BAEdAUQ6.js";
+ import { a as normalizeChannelId, t as getChannelPlugin } from "./registry-Ba1KQQW12.js";
+ import "./plugins-DnKj2WmH.js";
+ import "./sessions-nxc5fSfR.js";
+@@ -148,6 +150,22 @@ async function mirrorDeliveredSourceReplyToTranscript(params) {
+ //#endregion
+ //#region src/gateway/server-methods/send.ts
+ const inflightByContext = /* @__PURE__ */ new WeakMap();
++const TRUSTED_MESSAGE_ACTION_BRIDGE_SCOPES = [WRITE_SCOPE];
++async function withMessageActionGatewayClientScopes(scopes, run) {
++	const current = getPluginRuntimeGatewayRequestScope();
++	if (!current?.client?.connect) return await run();
++	const client = {
++		...current.client,
++		connect: {
++			...current.client.connect,
++			scopes: [...scopes]
++		}
++	};
++	return await withPluginRuntimeGatewayRequestScope({
++		...current,
++		client
++	}, run);
++}
+ const getInflightMap = (context) => {
+ 	let inflight = inflightByContext.get(context);
+ 	if (!inflight) {
+@@ -439,15 +457,21 @@ const sendHandlers = {
+ 						mediaPolicy: resolveAttachmentMediaPolicy({ mediaLocalRoots: getAgentScopedMediaLocalRoots(cfg, agentId) })
+ 					});
+ 					const gatewayClientScopes = client?.connect?.scopes ?? [];
+-					const handled = await dispatchChannelMessageAction({
++					const canSupplyTrustedRequester = gatewayClientScopes.includes(ADMIN_SCOPE);
++					const requesterAccountId = canSupplyTrustedRequester ? normalizeOptionalString(request.requesterAccountId) ?? void 0 : void 0;
++					const requesterSenderId = canSupplyTrustedRequester ? normalizeOptionalString(request.requesterSenderId) ?? void 0 : void 0;
++					const senderIsOwner = canSupplyTrustedRequester ? request.senderIsOwner === true : false;
++					const hasTrustedRequesterProvenance = requesterAccountId !== void 0 || requesterSenderId !== void 0 || canSupplyTrustedRequester && request.senderIsOwner !== void 0;
++					const dispatchGatewayClientScopes = canSupplyTrustedRequester && client?.connect?.client?.id === GATEWAY_CLIENT_NAMES.GATEWAY_CLIENT && client.connect.client.mode === GATEWAY_CLIENT_MODES.BACKEND && hasTrustedRequesterProvenance ? TRUSTED_MESSAGE_ACTION_BRIDGE_SCOPES : gatewayClientScopes;
++					const handled = await withMessageActionGatewayClientScopes(dispatchGatewayClientScopes, async () => await dispatchChannelMessageAction({
+ 						channel,
+ 						action: request.action,
+ 						cfg,
+ 						params: request.params,
+ 						accountId,
+-						requesterAccountId: normalizeOptionalString(request.requesterAccountId) ?? void 0,
+-						requesterSenderId: normalizeOptionalString(request.requesterSenderId) ?? void 0,
+-						senderIsOwner: gatewayClientScopes.includes("operator.admin") ? request.senderIsOwner === true : false,
++						requesterAccountId,
++						requesterSenderId,
++						senderIsOwner,
+ 						sessionKey,
+ 						sessionId: normalizeOptionalString(request.sessionId) ?? void 0,
+ 						inboundEventKind: request.inboundTurnKind,
+@@ -455,8 +479,8 @@ const sendHandlers = {
+ 						mediaLocalRoots: getAgentScopedMediaLocalRoots(cfg, agentId),
+ 						toolContext: request.toolContext,
+ 						dryRun: false,
+-						gatewayClientScopes
+-					});
++						gatewayClientScopes: dispatchGatewayClientScopes
++					}));
+ 					if (!handled) {
+ 						const error = errorShape(ErrorCodes.INVALID_REQUEST, `Message action ${request.action} not supported for channel ${channel}.`);
+ 						cacheGatewayDedupeFailure({
