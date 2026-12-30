@@ -1,0 +1,186 @@
+diff --git a/lib/create.js b/lib/create.js
+index 5d46b3b..119661b 100644
+--- a/lib/create.js
++++ b/lib/create.js
+@@ -90,7 +90,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.substr(1)),
+         noResume: true,
+         onentry: entry => p.add(entry)
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     else
+       p.add(file)
+   }
+diff --git a/lib/extract.js b/lib/extract.js
+index 53ecf67..7b0f46b 100644
+--- a/lib/extract.js
++++ b/lib/extract.js
+@@ -112,6 +112,8 @@ const extractFile = (opt, cb) => {
+         })
+         stream.on('error', reject)
+         stream.pipe(u)
++        // The parser stops reading when it aborts, so close the file.
++        u.on('abort', _ => stream.destroy())
+       }
+     })
+   })
+diff --git a/lib/header.js b/lib/header.js
+index db002e8..aef81ce 100644
+--- a/lib/header.js
++++ b/lib/header.js
+@@ -11,7 +11,7 @@ const large = require('./large-numbers.js')
+ const TYPE = Symbol('type')
+ 
+ class Header {
+-  constructor (data, off) {
++  constructor (data, off, ex) {
+     this.cksumValid = false
+     this.needPax = false
+     this.nullBlock = false
+@@ -34,12 +34,12 @@ class Header {
+     this.ctime = null
+ 
+     if (Buffer.isBuffer(data)) {
+-      this.decode(data, off || 0)
++      this.decode(data, off || 0, ex)
+     } else if (data)
+       this.set(data)
+   }
+ 
+-  decode (buf, off) {
++  decode (buf, off, ex) {
+     if (!off)
+       off = 0
+ 
+@@ -52,14 +52,12 @@ class Header {
+     this.gid = decNumber(buf, off + 116, 8)
+     this.size = decNumber(buf, off + 124, 12)
+     this.mtime = decDate(buf, off + 136, 12)
+-    this.cksum = decNumber(buf, off + 148, 12)
++    this.cksum = decCksum(buf, off + 148)
+ 
+     // old tar versions marked dirs as a file with a trailing /
+     this[TYPE] = decString(buf, off + 156, 1)
+     if (this[TYPE] === '')
+       this[TYPE] = '0'
+-    if (this[TYPE] === '0' && this.path.substr(-1) === '/')
+-      this[TYPE] = '5'
+ 
+     // tar implementations sometimes incorrectly put the stat(dir).size
+     // as the size in the tarball, even though Directory entries are
+@@ -69,6 +67,12 @@ class Header {
+     if (this[TYPE] === '5')
+       this.size = 0
+ 
++    // GNU tar and Python read the body of a file with a name that
++    // ends with a slash. bsdtar does not. The size stays, so that the
++    // parser can stop at a size that is not 0.
++    if (this[TYPE] === '0' && String(ex && ex.path || this.path).substr(-1) === '/')
++      this[TYPE] = '5'
++
+     this.linkpath = decString(buf, off + 157, 100)
+     if (buf.slice(off + 257, off + 265).toString() === 'ustar\u000000') {
+       this.uname = decString(buf, off + 265, 32)
+@@ -228,6 +232,31 @@ const decNumber = (buf, off, size) =>
+   buf[off] & 0x80 ? large.parse(buf.slice(off, off + size))
+     : decSmallNumber(buf, off, size)
+ 
++// The checksum field is 8 bytes: spaces, octal digits, then the end
++// of the field, a NUL, or a space. No byte after that has a value.
++// A field with any other byte after the digits has no value.
++const decCksum = (buf, off) => {
++  const end = Math.min(off + 8, buf.length)
++  let i = off
++  while (i < end && isSpace(buf[i])) {
++    i++
++  }
++  const start = i
++  let v = 0
++  let d = 0
++  while (i < end && (d = buf[i] - 0x30) >= 0 && d < 8) {
++    v = v * 8 + d
++    i++
++  }
++  if (i === start) {
++    return null
++  }
++  return i === end || buf[i] === 0 || isSpace(buf[i]) ? v : null
++}
++
++// The bytes that `isspace` of C gives as a space.
++const isSpace = c => c === 0x20 || (c >= 0x09 && c <= 0x0d)
++
+ const nanNull = value => isNaN(value) ? null : value
+ 
+ const decSmallNumber = (buf, off, size) =>
+diff --git a/lib/list.js b/lib/list.js
+index 1f5e70b..2cdfc58 100644
+--- a/lib/list.js
++++ b/lib/list.js
+@@ -123,6 +123,8 @@ const listFile = (opt, cb) => {
+         })
+         stream.on('error', reject)
+         stream.pipe(parse)
++        // The parser stops reading when it aborts, so close the file.
++        parse.on('abort', _ => stream.destroy())
+       }
+     })
+   })
+diff --git a/lib/parse.js b/lib/parse.js
+index 63c7ee9..f9ef1c4 100644
+--- a/lib/parse.js
++++ b/lib/parse.js
+@@ -26,6 +26,8 @@ const Header = require('./header.js')
+ const EE = require('events')
+ const Yallist = require('yallist')
+ const maxMetaEntrySize = 1024 * 1024
++// PAX and GNU meta entries, and GNU dump directories.
++const BODY_WITH_DIR_NAME = /ExtendedHeader$|^NextFileHas|^OldGnuLongPath$|^GNUDumpDir$/
+ const Entry = require('./read-entry.js')
+ const Pax = require('./pax.js')
+ const zlib = require('minizlib')
+@@ -101,13 +103,29 @@ module.exports = warner(class Parser extends EE {
+   }
+ 
+   [CONSUMEHEADER] (chunk, position) {
+-    const header = new Header(chunk, position)
++    const ex = this[EX]
++    const gex = this[GEX]
++    const header = new Header(chunk, position, ex)
++    const path = ex && ex.path || header.path
++    // A PAX size is not used for an entry of the directory type.
++    const size = header.size || chunk[position + 156] !== 0x35 &&
++      (ex && ex.size || gex && gex.size)
+ 
+     if (header.nullBlock)
+       this[EMIT]('nullBlock')
+     else if (!header.cksumValid)
+       this.warn('invalid entry', header)
+-    else if (!header.path)
++    else if (size && String(path).endsWith('/') &&
++        !BODY_WITH_DIR_NAME.test(header.type)) {
++      // bsdtar reads an entry with a name that ends with a slash as a
++      // directory with no body. GNU tar and Python read the body. All
++      // of them read the body of a GNU dump directory.
++      const er = new Error('entry with a body and a directory name')
++      this.abort(er.message, er)
++      // in strict mode, abort() emits the error
++      if (!this.strict)
++        this.emit('error', er)
++    } else if (!header.path)
+       this.warn('invalid: path is required', header)
+     else {
+       const type = header.type
+diff --git a/lib/replace.js b/lib/replace.js
+index aac6b57..a91794c 100644
+--- a/lib/replace.js
++++ b/lib/replace.js
+@@ -203,7 +203,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.substr(1)),
+         noResume: true,
+         onentry: entry => p.add(entry)
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     else
+       p.add(file)
+   }

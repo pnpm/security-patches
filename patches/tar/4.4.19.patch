@@ -1,0 +1,133 @@
+diff --git a/lib/create.js b/lib/create.js
+index a37aa52..604e36e 100644
+--- a/lib/create.js
++++ b/lib/create.js
+@@ -85,7 +85,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.substr(1)),
+         noResume: true,
+         onentry: entry => p.add(entry)
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     else
+       p.add(file)
+   }
+diff --git a/lib/header.js b/lib/header.js
+index d29c3b9..3237829 100644
+--- a/lib/header.js
++++ b/lib/header.js
+@@ -54,7 +54,7 @@ class Header {
+     this.gid = decNumber(buf, off + 116, 8)
+     this.size = decNumber(buf, off + 124, 12)
+     this.mtime = decDate(buf, off + 136, 12)
+-    this.cksum = decNumber(buf, off + 148, 12)
++    this.cksum = decCksum(buf, off + 148)
+ 
+     // if we have extended or global extended headers, apply them now
+     // See https://github.com/npm/node-tar/pull/187
+@@ -65,8 +65,6 @@ class Header {
+     this[TYPE] = decString(buf, off + 156, 1)
+     if (this[TYPE] === '')
+       this[TYPE] = '0'
+-    if (this[TYPE] === '0' && this.path.substr(-1) === '/')
+-      this[TYPE] = '5'
+ 
+     // tar implementations sometimes incorrectly put the stat(dir).size
+     // as the size in the tarball, even though Directory entries are
+@@ -76,6 +74,12 @@ class Header {
+     if (this[TYPE] === '5')
+       this.size = 0
+ 
++    // GNU tar and Python read the body of a file with a name that
++    // ends with a slash. bsdtar does not. The size stays, so that the
++    // parser can stop at a size that is not 0.
++    if (this[TYPE] === '0' && this.path.substr(-1) === '/')
++      this[TYPE] = '5'
++
+     this.linkpath = decString(buf, off + 157, 100)
+     if (buf.slice(off + 257, off + 265).toString() === 'ustar\u000000') {
+       this.uname = decString(buf, off + 265, 32)
+@@ -245,6 +249,31 @@ const decNumber = (buf, off, size) =>
+   buf[off] & 0x80 ? large.parse(buf.slice(off, off + size))
+     : decSmallNumber(buf, off, size)
+ 
++// The checksum field is 8 bytes: spaces, octal digits, then the end
++// of the field, a NUL, or a space. No byte after that has a value.
++// A field with any other byte after the digits has no value.
++const decCksum = (buf, off) => {
++  const end = Math.min(off + 8, buf.length)
++  let i = off
++  while (i < end && isSpace(buf[i])) {
++    i++
++  }
++  const start = i
++  let v = 0
++  let d = 0
++  while (i < end && (d = buf[i] - 0x30) >= 0 && d < 8) {
++    v = v * 8 + d
++    i++
++  }
++  if (i === start) {
++    return null
++  }
++  return i === end || buf[i] === 0 || isSpace(buf[i]) ? v : null
++}
++
++// The bytes that `isspace` of C gives as a space.
++const isSpace = c => c === 0x20 || (c >= 0x09 && c <= 0x0d)
++
+ const nanNull = value => isNaN(value) ? null : value
+ 
+ const decSmallNumber = (buf, off, size) =>
+diff --git a/lib/parse.js b/lib/parse.js
+index 43d4383..4f99b34 100644
+--- a/lib/parse.js
++++ b/lib/parse.js
+@@ -26,6 +26,8 @@ const Header = require('./header.js')
+ const EE = require('events')
+ const Yallist = require('yallist')
+ const maxMetaEntrySize = 1024 * 1024
++// PAX and GNU meta entries, and GNU dump directories.
++const BODY_WITH_DIR_NAME = /ExtendedHeader$|^NextFileHas|^OldGnuLongPath$|^GNUDumpDir$/
+ const Entry = require('./read-entry.js')
+ const Pax = require('./pax.js')
+ const zlib = require('minizlib')
+@@ -113,7 +115,14 @@ module.exports = warner(class Parser extends EE {
+       this[EMIT]('nullBlock')
+     else if (!header.cksumValid)
+       this.warn('invalid entry', header)
+-    else if (!header.path)
++    else if (header.size && String(header.path).endsWith('/') &&
++        !BODY_WITH_DIR_NAME.test(header.type)) {
++      // bsdtar reads an entry with a name that ends with a slash as a
++      // directory with no body. GNU tar and Python read the body. All
++      // of them read the body of a GNU dump directory.
++      const msg = 'entry with a body and a directory name'
++      this.abort(msg, new Error(msg))
++    } else if (!header.path)
+       this.warn('invalid: path is required', header)
+     else {
+       const type = header.type
+@@ -269,7 +278,9 @@ module.exports = warner(class Parser extends EE {
+     this[ABORTED] = true
+     this.warn(msg, error)
+     this.emit('abort', error)
+-    this.emit('error', error)
++    // in strict mode, warn() emits the error
++    if (!this.strict)
++      this.emit('error', error)
+   }
+ 
+   write (chunk) {
+diff --git a/lib/replace.js b/lib/replace.js
+index 68d83a4..2a5135b 100644
+--- a/lib/replace.js
++++ b/lib/replace.js
+@@ -213,7 +213,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.substr(1)),
+         noResume: true,
+         onentry: entry => p.add(entry)
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     else
+       p.add(file)
+   }

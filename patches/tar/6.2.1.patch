@@ -1,5 +1,18 @@
+diff --git a/lib/create.js b/lib/create.js
+index 9c860d4..6cf3d3a 100644
+--- a/lib/create.js
++++ b/lib/create.js
+@@ -90,7 +90,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.slice(1)),
+         noResume: true,
+         onentry: entry => p.add(entry),
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     } else {
+       p.add(file)
+     }
 diff --git a/lib/header.js b/lib/header.js
-index 411d5e4..bf70d00 100644
+index 411d5e4..05554fd 100644
 --- a/lib/header.js
 +++ b/lib/header.js
 @@ -56,7 +56,7 @@ class Header {
@@ -11,7 +24,31 @@ index 411d5e4..bf70d00 100644
  
      // if we have extended or global extended headers, apply them now
      // See https://github.com/npm/node-tar/pull/187
-@@ -260,6 +260,31 @@ const decNumber = (buf, off, size) =>
+@@ -68,9 +68,6 @@ class Header {
+     if (this[TYPE] === '') {
+       this[TYPE] = '0'
+     }
+-    if (this[TYPE] === '0' && this.path.slice(-1) === '/') {
+-      this[TYPE] = '5'
+-    }
+ 
+     // tar implementations sometimes incorrectly put the stat(dir).size
+     // as the size in the tarball, even though Directory entries are
+@@ -81,6 +78,13 @@ class Header {
+       this.size = 0
+     }
+ 
++    // GNU tar and Python read the body of a file with a name that
++    // ends with a slash. bsdtar does not. The size stays, so that the
++    // parser can stop at a size that is not 0.
++    if (this[TYPE] === '0' && this.path.slice(-1) === '/') {
++      this[TYPE] = '5'
++    }
++
+     this.linkpath = decString(buf, off + 157, 100)
+     if (buf.slice(off + 257, off + 265).toString() === 'ustar\u000000') {
+       this.uname = decString(buf, off + 265, 32)
+@@ -260,6 +264,31 @@ const decNumber = (buf, off, size) =>
    buf[off] & 0x80 ? large.parse(buf.slice(off, off + size))
    : decSmallNumber(buf, off, size)
  
@@ -44,18 +81,22 @@ index 411d5e4..bf70d00 100644
  
  const decSmallNumber = (buf, off, size) =>
 diff --git a/lib/parse.js b/lib/parse.js
-index 94e5304..43adc10 100644
+index 94e5304..279bae3 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -27,6 +27,7 @@ const Yallist = require('yallist')
+@@ -25,8 +25,11 @@ const Header = require('./header.js')
+ const EE = require('events')
+ const Yallist = require('yallist')
  const maxMetaEntrySize = 1024 * 1024
++// PAX and GNU meta entries, and GNU dump directories.
++const BODY_WITH_DIR_NAME = /ExtendedHeader$|^NextFileHas|^OldGnuLongPath$|^GNUDumpDir$/
  const Entry = require('./read-entry.js')
  const Pax = require('./pax.js')
 +const { hasSparseExtension, hasNextSparseExtension } = require('./sparse.js')
  const zlib = require('minizlib')
  const { nextTick } = require('process')
  
-@@ -39,6 +40,7 @@ const PROCESSENTRY = Symbol('processEntry')
+@@ -39,6 +42,7 @@ const PROCESSENTRY = Symbol('processEntry')
  const EX = Symbol('extendedHeader')
  const GEX = Symbol('globalExtendedHeader')
  const META = Symbol('meta')
@@ -63,7 +104,7 @@ index 94e5304..43adc10 100644
  const EMITMETA = Symbol('emitMeta')
  const BUFFER = Symbol('buffer')
  const QUEUE = Symbol('queue')
-@@ -60,6 +62,8 @@ const DONE = Symbol('onDone')
+@@ -60,6 +64,8 @@ const DONE = Symbol('onDone')
  const SAW_VALID_ENTRY = Symbol('sawValidEntry')
  const SAW_NULL_BLOCK = Symbol('sawNullBlock')
  const SAW_EOF = Symbol('sawEOF')
@@ -72,7 +113,7 @@ index 94e5304..43adc10 100644
  const CLOSESTREAM = Symbol('closeStream')
  
  const noop = _ => true
-@@ -125,6 +129,8 @@ module.exports = warner(class Parser extends EE {
+@@ -125,6 +131,8 @@ module.exports = warner(class Parser extends EE {
      this[ABORTED] = false
      this[SAW_NULL_BLOCK] = false
      this[SAW_EOF] = false
@@ -81,7 +122,7 @@ index 94e5304..43adc10 100644
  
      this.on('end', () => this[CLOSESTREAM]())
  
-@@ -161,6 +167,14 @@ module.exports = warner(class Parser extends EE {
+@@ -161,8 +169,23 @@ module.exports = warner(class Parser extends EE {
        }
      } else {
        this[SAW_NULL_BLOCK] = false
@@ -95,8 +136,17 @@ index 94e5304..43adc10 100644
 +      }
        if (!header.cksumValid) {
          this.warn('TAR_ENTRY_INVALID', 'checksum failure', { header })
++      } else if (header.size &&
++          String(header.path).endsWith('/') &&
++          !BODY_WITH_DIR_NAME.test(header.type)) {
++        // bsdtar reads an entry with a name that ends with a slash as a
++        // directory with no body. GNU tar and Python read the body. All
++        // of them read the body of a GNU dump directory.
++        this.abort(new Error('entry with a body and a directory name'))
        } else if (!header.path) {
-@@ -198,7 +212,11 @@ module.exports = warner(class Parser extends EE {
+         this.warn('TAR_ENTRY_INVALID', 'path is required', { header })
+       } else {
+@@ -198,7 +221,11 @@ module.exports = warner(class Parser extends EE {
                entry.resume()
              } else if (entry.size > 0) {
                this[META] = ''
@@ -109,7 +159,7 @@ index 94e5304..43adc10 100644
                this[STATE] = 'meta'
              }
            } else {
-@@ -226,11 +244,26 @@ module.exports = warner(class Parser extends EE {
+@@ -226,11 +253,26 @@ module.exports = warner(class Parser extends EE {
                }
              }
            }
@@ -136,7 +186,7 @@ index 94e5304..43adc10 100644
    [CLOSESTREAM] () {
      nextTick(() => this.emit('close'))
    }
-@@ -321,11 +354,19 @@ module.exports = warner(class Parser extends EE {
+@@ -321,11 +363,19 @@ module.exports = warner(class Parser extends EE {
      switch (entry.type) {
        case 'ExtendedHeader':
        case 'OldExtendedHeader':
@@ -158,7 +208,7 @@ index 94e5304..43adc10 100644
          break
  
        case 'NextFileHasLongPath':
-@@ -464,12 +505,21 @@ module.exports = warner(class Parser extends EE {
+@@ -464,12 +514,21 @@ module.exports = warner(class Parser extends EE {
            entry.write(this[BUFFER])
          }
          entry.end()
@@ -180,7 +230,7 @@ index 94e5304..43adc10 100644
      if (this[CONSUMING]) {
        this[BUFFERCONCAT](chunk)
      } else if (!chunk && !this[BUFFER]) {
-@@ -514,6 +564,11 @@ module.exports = warner(class Parser extends EE {
+@@ -514,6 +573,11 @@ module.exports = warner(class Parser extends EE {
            position += 512
            break
  
@@ -233,7 +283,7 @@ index 4a7ca85..cbcf0cd 100644
    string
      .replace(/\n$/, '')
 diff --git a/lib/replace.js b/lib/replace.js
-index 8db6800..d2fe170 100644
+index 8db6800..141c860 100644
 --- a/lib/replace.js
 +++ b/lib/replace.js
 @@ -15,6 +15,7 @@ const path = require('path')
@@ -312,6 +362,15 @@ index 8db6800..d2fe170 100644
        }
  
        position += entryBlockSize + 512
+@@ -237,7 +272,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.slice(1)),
+         noResume: true,
+         onentry: entry => p.add(entry),
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     } else {
+       p.add(file)
+     }
 diff --git a/lib/sparse.js b/lib/sparse.js
 new file mode 100644
 index 0000000..d5781d3
