@@ -36,39 +36,6 @@ index 9c860d4..f34b891 100644
      } else {
        p.add(file)
      }
-diff --git a/lib/extract.js b/lib/extract.js
-index 5476798..10d926f 100644
---- a/lib/extract.js
-+++ b/lib/extract.js
-@@ -70,15 +70,19 @@ const extractFileSync = opt => {
-   const u = new Unpack.Sync(opt)
- 
-   const file = opt.file
--  const stat = fs.statSync(file)
--  // This trades a zero-byte read() syscall for a stat
--  // However, it will usually result in less memory allocation
--  const readSize = opt.maxReadSize || 16 * 1024 * 1024
--  const stream = new fsm.ReadStreamSync(file, {
--    readSize: readSize,
--    size: stat.size,
--  })
--  stream.pipe(u)
-+  const fd = fs.openSync(file, 'r')
-+  try {
-+    const stat = fs.fstatSync(fd)
-+    const stream = new fsm.ReadStreamSync(file, {
-+      fd,
-+      autoClose: false,
-+      readSize: opt.maxReadSize || 16 * 1024 * 1024,
-+      size: stat.size
-+    })
-+    stream.pipe(u)
-+  } finally {
-+    fs.closeSync(fd)
-+  }
- }
- 
- const extractFile = (opt, cb) => {
 diff --git a/lib/header.js b/lib/header.js
 index 411d5e4..ce8cbc5 100644
 --- a/lib/header.js
@@ -162,7 +129,7 @@ index 411d5e4..ce8cbc5 100644
  
  const decSmallNumber = (buf, off, size) =>
 diff --git a/lib/parse.js b/lib/parse.js
-index 94e5304..80b839c 100644
+index 94e5304..2e3a2c8 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
 @@ -25,8 +25,11 @@ const Header = require('./header.js')
@@ -177,15 +144,16 @@ index 94e5304..80b839c 100644
  const zlib = require('minizlib')
  const { nextTick } = require('process')
  
-@@ -39,6 +42,7 @@ const PROCESSENTRY = Symbol('processEntry')
+@@ -39,6 +42,8 @@ const PROCESSENTRY = Symbol('processEntry')
  const EX = Symbol('extendedHeader')
  const GEX = Symbol('globalExtendedHeader')
  const META = Symbol('meta')
++const GNUNAMES = Symbol('gnuNames')
 +const METARAW = Symbol('metaRaw')
  const EMITMETA = Symbol('emitMeta')
  const BUFFER = Symbol('buffer')
  const QUEUE = Symbol('queue')
-@@ -60,6 +64,8 @@ const DONE = Symbol('onDone')
+@@ -60,8 +65,47 @@ const DONE = Symbol('onDone')
  const SAW_VALID_ENTRY = Symbol('sawValidEntry')
  const SAW_NULL_BLOCK = Symbol('sawNullBlock')
  const SAW_EOF = Symbol('sawEOF')
@@ -193,8 +161,55 @@ index 94e5304..80b839c 100644
 +const AFTERSPARSE = Symbol('afterSparse')
  const CLOSESTREAM = Symbol('closeStream')
  
++// The field that each GNU long name entry gives to the next entry.
++const gnuNameFields = new Map([
++  ['NextFileHasLongPath', 'path'],
++  ['OldGnuLongPath', 'path'],
++  ['NextFileHasLongLinkpath', 'linkpath'],
++])
++// True if a PAX header has a record for `field`. `raw` has one character
++// for each byte of the header.
++const hasPaxRecord = (meta, raw, field) => {
++  const key = `${field}=`
++  // `Pax.parse` reads each line as a record, also in a value that has more
++  // than one line.
++  const used = meta.split('\n').some(line => {
++    const n = parseInt(line, 10)
++    return n === Buffer.byteLength(line) + 1 &&
++      line.slice(String(n).length + 1).startsWith(key)
++  })
++  if (used) {
++    return true
++  }
++  // Other programs read the records by their length in bytes.
++  let pos = 0
++  while (pos < raw.length) {
++    const rest = raw.slice(pos)
++    const m = /^(\d+)[ \t]+/.exec(rest)
++    const len = m ? Number(m[1]) : 0
++    if (!m || len <= m[0].length || rest[len - 1] !== '\n') {
++      // The length is not valid, so look at each line of the rest.
++      return new RegExp(`(?:^|\\n)\\d+[ \\t]+${key}`).test(rest)
++    }
++    if (rest.startsWith(key, m[0].length)) {
++      return true
++    }
++    pos += len
++  }
++  return false
++}
  const noop = _ => true
-@@ -125,6 +131,8 @@ module.exports = warner(class Parser extends EE {
+ 
+ module.exports = warner(class Parser extends EE {
+@@ -118,6 +162,7 @@ module.exports = warner(class Parser extends EE {
+     this[WRITEENTRY] = null
+     this[STATE] = 'begin'
+     this[META] = ''
++    this[GNUNAMES] = new Set()
+     this[EX] = null
+     this[GEX] = null
+     this[ENDED] = false
+@@ -125,6 +170,8 @@ module.exports = warner(class Parser extends EE {
      this[ABORTED] = false
      this[SAW_NULL_BLOCK] = false
      this[SAW_EOF] = false
@@ -203,7 +218,7 @@ index 94e5304..80b839c 100644
  
      this.on('end', () => this[CLOSESTREAM]())
  
-@@ -141,10 +149,30 @@ module.exports = warner(class Parser extends EE {
+@@ -141,10 +188,30 @@ module.exports = warner(class Parser extends EE {
        this[SAW_VALID_ENTRY] = false
      }
      let header
@@ -235,7 +250,7 @@ index 94e5304..80b839c 100644
      }
  
      if (header.nullBlock) {
-@@ -161,18 +189,52 @@ module.exports = warner(class Parser extends EE {
+@@ -161,18 +228,52 @@ module.exports = warner(class Parser extends EE {
        }
      } else {
        this[SAW_NULL_BLOCK] = false
@@ -296,9 +311,14 @@ index 94e5304..80b839c 100644
  
            // we do this for meta & ignored entries as well, because they
            // are still valid tar, or else we wouldn't know to ignore them
-@@ -192,13 +254,16 @@ module.exports = warner(class Parser extends EE {
+@@ -191,18 +292,26 @@ module.exports = warner(class Parser extends EE {
+           }
  
            if (entry.meta) {
++            const gnuField = gnuNameFields.get(entry.type)
++            if (gnuField && entry.size > 0) {
++              this[GNUNAMES].add(gnuField)
++            }
              if (entry.size > this.maxMetaEntrySize) {
 -              entry.ignore = true
 -              this[EMIT]('ignoredEntry', entry)
@@ -318,7 +338,12 @@ index 94e5304..80b839c 100644
                this[STATE] = 'meta'
              }
            } else {
-@@ -227,7 +292,22 @@ module.exports = warner(class Parser extends EE {
+             this[EX] = null
++            this[GNUNAMES].clear()
+             entry.ignore = entry.ignore || !this.filter(entry.path, entry)
+ 
+             if (entry.ignore) {
+@@ -227,10 +336,25 @@ module.exports = warner(class Parser extends EE {
              }
            }
          }
@@ -327,25 +352,36 @@ index 94e5304..80b839c 100644
 +          this[AFTERSPARSE] = this[STATE]
 +          this[STATE] = 'sparse'
 +        }
-+      }
-+    }
-+  }
-+
+       }
+     }
+   }
+ 
 +  [CONSUMESPARSE] (chunk, position) {
 +    try {
 +      if (!hasNextSparseExtension(chunk, position)) {
 +        this[STATE] = this[AFTERSPARSE]
-       }
++      }
 +    } catch (er) {
 +      this.abort(er)
-     }
++    }
++  }
++
+   [CLOSESTREAM] () {
+     nextTick(() => this.emit('close'))
    }
- 
-@@ -321,11 +401,19 @@ module.exports = warner(class Parser extends EE {
+@@ -321,11 +445,27 @@ module.exports = warner(class Parser extends EE {
      switch (entry.type) {
        case 'ExtendedHeader':
        case 'OldExtendedHeader':
 -        this[EX] = Pax.parse(this[META], this[EX], false)
++        // GNU tar uses the PAX name. bsdtar and Python use the GNU long
++        // name.
++        for (const field of this[GNUNAMES]) {
++          if (hasPaxRecord(this[META], this[METARAW], field)) {
++            this.abort(new Error('PAX name after a GNU long name'))
++            return
++          }
++        }
 +        try {
 +          this[EX] = Pax.parse(this[META], this[EX], false, this[METARAW])
 +        } catch (er) {
@@ -363,7 +399,7 @@ index 94e5304..80b839c 100644
          break
  
        case 'NextFileHasLongPath':
-@@ -464,12 +552,21 @@ module.exports = warner(class Parser extends EE {
+@@ -464,12 +604,21 @@ module.exports = warner(class Parser extends EE {
            entry.write(this[BUFFER])
          }
          entry.end()
@@ -385,7 +421,7 @@ index 94e5304..80b839c 100644
      if (this[CONSUMING]) {
        this[BUFFERCONCAT](chunk)
      } else if (!chunk && !this[BUFFER]) {
-@@ -514,6 +611,11 @@ module.exports = warner(class Parser extends EE {
+@@ -514,6 +663,11 @@ module.exports = warner(class Parser extends EE {
            position += 512
            break
  
@@ -456,51 +492,6 @@ index 4a7ca85..67dbf9d 100644
      : v
    return set
  }
-diff --git a/lib/read-entry.js b/lib/read-entry.js
-index 6186266..f798675 100644
---- a/lib/read-entry.js
-+++ b/lib/read-entry.js
-@@ -64,12 +64,29 @@ module.exports = class ReadEntry extends Minipass {
-     this.uname = header.uname
-     this.gname = header.gname
- 
--    if (ex) {
-+    if (!this.meta && ex) {
-       this[SLURP](ex)
-     }
--    if (gex) {
-+    if (!this.meta && gex) {
-       this[SLURP](gex, true)
-     }
-+
-+    // A PAX size of 0 means that there is no body. It is not for a meta entry,
-+    // and a global one is used only if the entry has no PAX size.
-+    const sized = ex && ex.size !== null && ex.size !== undefined ? ex : gex
-+    if (sized && sized.size === 0 && !this.meta) {
-+      this.size = this.remain = this.blockRemain = this.startBlockSize = 0
-+    }
-+
-+    // The linkpath of a global header does not replace that of this entry.
-+    if (!this.meta && ex && ex.linkpath !== null && ex.linkpath !== undefined) {
-+      this.linkpath = normPath(ex.linkpath)
-+    }
-+    // Only a link has a linkpath. Other tar programs do not use the
-+    // link name of an entry of a different type.
-+    if (this.linkpath && this.type !== 'Link' && this.type !== 'SymbolicLink') {
-+      this.linkpath = ''
-+    }
-   }
- 
-   write (data) {
-@@ -99,7 +116,7 @@ module.exports = class ReadEntry extends Minipass {
-       // we slurp in everything except for the path attribute in
-       // a global extended header, because that's weird.
-       if (ex[k] !== null && ex[k] !== undefined &&
--          !(global && k === 'path')) {
-+          !(global && k === 'path') && !(k === 'size' && ex[k] === 0)) {
-         this[k] = k === 'path' || k === 'linkpath' ? normPath(ex[k]) : ex[k]
-       }
-     }
 diff --git a/lib/replace.js b/lib/replace.js
 index 8db6800..b116ebe 100644
 --- a/lib/replace.js
@@ -824,3 +815,81 @@ index 7d2f3eb..8836f07 100644
      this.absolute = normPath(opt.absolute || path.resolve(this.cwd, p))
  
      if (this.path === '') {
+diff --git a/lib/extract.js b/lib/extract.js
+index 5476798..10d926f 100644
+--- a/lib/extract.js
++++ b/lib/extract.js
+@@ -70,15 +70,19 @@ const extractFileSync = opt => {
+   const u = new Unpack.Sync(opt)
+ 
+   const file = opt.file
+-  const stat = fs.statSync(file)
+-  // This trades a zero-byte read() syscall for a stat
+-  // However, it will usually result in less memory allocation
+-  const readSize = opt.maxReadSize || 16 * 1024 * 1024
+-  const stream = new fsm.ReadStreamSync(file, {
+-    readSize: readSize,
+-    size: stat.size,
+-  })
+-  stream.pipe(u)
++  const fd = fs.openSync(file, 'r')
++  try {
++    const stat = fs.fstatSync(fd)
++    const stream = new fsm.ReadStreamSync(file, {
++      fd,
++      autoClose: false,
++      readSize: opt.maxReadSize || 16 * 1024 * 1024,
++      size: stat.size
++    })
++    stream.pipe(u)
++  } finally {
++    fs.closeSync(fd)
++  }
+ }
+ 
+ const extractFile = (opt, cb) => {
+diff --git a/lib/read-entry.js b/lib/read-entry.js
+index 6186266..f798675 100644
+--- a/lib/read-entry.js
++++ b/lib/read-entry.js
+@@ -64,12 +64,29 @@ module.exports = class ReadEntry extends Minipass {
+     this.uname = header.uname
+     this.gname = header.gname
+ 
+-    if (ex) {
++    if (!this.meta && ex) {
+       this[SLURP](ex)
+     }
+-    if (gex) {
++    if (!this.meta && gex) {
+       this[SLURP](gex, true)
+     }
++
++    // A PAX size of 0 means that there is no body. It is not for a meta entry,
++    // and a global one is used only if the entry has no PAX size.
++    const sized = ex && ex.size !== null && ex.size !== undefined ? ex : gex
++    if (sized && sized.size === 0 && !this.meta) {
++      this.size = this.remain = this.blockRemain = this.startBlockSize = 0
++    }
++
++    // The linkpath of a global header does not replace that of this entry.
++    if (!this.meta && ex && ex.linkpath !== null && ex.linkpath !== undefined) {
++      this.linkpath = normPath(ex.linkpath)
++    }
++    // Only a link has a linkpath. Other tar programs do not use the
++    // link name of an entry of a different type.
++    if (this.linkpath && this.type !== 'Link' && this.type !== 'SymbolicLink') {
++      this.linkpath = ''
++    }
+   }
+ 
+   write (data) {
+@@ -99,7 +116,7 @@ module.exports = class ReadEntry extends Minipass {
+       // we slurp in everything except for the path attribute in
+       // a global extended header, because that's weird.
+       if (ex[k] !== null && ex[k] !== undefined &&
+-          !(global && k === 'path')) {
++          !(global && k === 'path') && !(k === 'size' && ex[k] === 0)) {
+         this[k] = k === 'path' || k === 'linkpath' ? normPath(ex[k]) : ex[k]
+       }
+     }

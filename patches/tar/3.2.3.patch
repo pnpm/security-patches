@@ -139,7 +139,7 @@ index 1f5e70b..2cdfc58 100644
      })
    })
 diff --git a/lib/parse.js b/lib/parse.js
-index 63c7ee9..bb7a48c 100644
+index 63c7ee9..0ea8e80 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
 @@ -26,6 +26,8 @@ const Header = require('./header.js')
@@ -151,7 +151,111 @@ index 63c7ee9..bb7a48c 100644
  const Entry = require('./read-entry.js')
  const Pax = require('./pax.js')
  const zlib = require('minizlib')
-@@ -101,22 +103,59 @@ module.exports = warner(class Parser extends EE {
+@@ -39,6 +41,9 @@ const PROCESSENTRY = Symbol('processEntry')
+ const EX = Symbol('extendedHeader')
+ const GEX = Symbol('globalExtendedHeader')
+ const META = Symbol('meta')
++const METARAW = Symbol('metaRaw')
++const GNUNAMES = Symbol('gnuNames')
++const SCANPAX = Symbol('scanPax')
+ const EMITMETA = Symbol('emitMeta')
+ const BUFFER = Symbol('buffer')
+ const QUEUE = Symbol('queue')
+@@ -58,6 +63,84 @@ const WRITING = Symbol('writing')
+ const ABORTED = Symbol('aborted')
+ const DONE = Symbol('onDone')
+ 
++// The field that each GNU long name entry gives to the next entry.
++const gnuNameFields = new Map([
++  ['NextFileHasLongPath', 'path'],
++  ['OldGnuLongPath', 'path'],
++  ['NextFileHasLongLinkpath', 'linkpath']
++])
++// True if a PAX header has a record for `field`. `raw` has one character
++// for each byte of the header.
++const hasPaxRecord = (meta, raw, field) => {
++  const key = `${field}=`
++  // `Pax.parse` reads each line as a record, also in a value that has more
++  // than one line.
++  const used = meta.split('\n').some(line => {
++    const n = parseInt(line, 10)
++    return n === Buffer.byteLength(line) + 1 &&
++      line.slice(String(n).length + 1).startsWith(key)
++  })
++  if (used) {
++    return true
++  }
++  // Other programs read the records by their length in bytes.
++  let pos = 0
++  while (pos < raw.length) {
++    const rest = raw.slice(pos)
++    const m = /^(\d+)[ \t]+/.exec(rest)
++    const len = m ? Number(m[1]) : 0
++    if (!m || len <= m[0].length || rest[len - 1] !== '\n') {
++      // The length is not valid, so look at each line of the rest.
++      return new RegExp(`(?:^|\\n)\\d+[ \\t]+${key}`).test(rest)
++    }
++    if (rest.startsWith(key, m[0].length)) {
++      return true
++    }
++    pos += len
++  }
++  return false
++}
++// Oversized headers are skipped. Check their record keys without buffering
++// their values or treating a newline inside a value as a record boundary.
++const scanPaxNames = fields => {
++  let length = 0
++  let digits = 0
++  let remaining = 0
++  let key = ''
++  return (chunk, size, last) => {
++    for (let i = 0; i < size; i++) {
++      const c = chunk[i]
++      if (!remaining) {
++        if (c >= 48 && c <= 57) {
++          length = length * 10 + c - 48
++          if (!Number.isSafeInteger(length))
++            return false
++          digits++
++          continue
++        }
++        if (c !== 32 || length <= digits + 2)
++          return false
++        remaining = length - digits - 1
++        length = digits = 0
++        key = ''
++      } else if (--remaining === 0) {
++        if (c !== 10)
++          return false
++      } else if (key !== null) {
++        if (c === 61) {
++          if (fields.has(key))
++            return false
++          key = null
++        } else if (key.length >= 8)
++          key = null
++        else if (key || (c !== 32 && c !== 9))
++          key += String.fromCharCode(c)
++      }
++    }
++    return !last || (!digits && !remaining)
++  }
++}
++
+ const noop = _ => true
+ 
+ module.exports = warner(class Parser extends EE {
+@@ -89,6 +172,8 @@ module.exports = warner(class Parser extends EE {
+     this[WRITEENTRY] = null
+     this[STATE] = 'begin'
+     this[META] = ''
++    this[METARAW] = ''
++    this[GNUNAMES] = new Set()
+     this[EX] = null
+     this[GEX] = null
+     this[ENDED] = false
+@@ -101,36 +186,84 @@ module.exports = warner(class Parser extends EE {
    }
  
    [CONSUMEHEADER] (chunk, position) {
@@ -222,7 +326,87 @@ index 63c7ee9..bb7a48c 100644
 +        this[WRITEENTRY] = entry
  
          if (entry.meta) {
++          const gnuField = gnuNameFields.get(entry.type)
++          if (gnuField && entry.size > 0)
++            this[GNUNAMES].add(gnuField)
            if (entry.size > this.maxMetaEntrySize) {
++            if (this[GNUNAMES].size && (entry.type === 'ExtendedHeader' ||
++                entry.type === 'OldExtendedHeader'))
++              entry[SCANPAX] = scanPaxNames(this[GNUNAMES])
+             entry.ignore = true
+             this[EMIT]('ignoredEntry', entry)
+             this[STATE] = 'ignore'
+           } else if (entry.size > 0) {
+             this[META] = ''
+-            entry.on('data', c => this[META] += c)
++            this[METARAW] = ''
++            entry.on('data', c => {
++              this[META] += c
++              this[METARAW] += c.toString('binary')
++            })
+             this[STATE] = 'meta'
+           }
+         } else {
+ 
+           this[EX] = null
++          this[GNUNAMES].clear()
+           entry.ignore = entry.ignore || !this.filter(entry.path, entry)
+           if (entry.ignore) {
+             this[EMIT]('ignoredEntry', entry)
+@@ -202,6 +335,14 @@ module.exports = warner(class Parser extends EE {
+     const c = (br >= chunk.length && position === 0) ? chunk
+       : chunk.slice(position, position + br)
+ 
++    if (entry[SCANPAX] && !entry[SCANPAX](c, Math.min(entry.remain, c.length),
++        entry.remain <= c.length)) {
++      const er = new Error('Invalid or conflicting PAX name after a GNU long name')
++      this[ABORTED] = true
++      this.emit('abort', er)
++      this.emit('error', er)
++      return c.length
++    }
+     entry.write(c)
+ 
+     if (!entry.blockRemain) {
+@@ -236,6 +377,17 @@ module.exports = warner(class Parser extends EE {
+     switch (entry.type) {
+       case 'ExtendedHeader':
+       case 'OldExtendedHeader':
++        // GNU tar uses the PAX name. bsdtar and Python use the GNU long
++        // name.
++        for (const field of this[GNUNAMES]) {
++          if (hasPaxRecord(this[META], this[METARAW], field)) {
++            const er = new Error('PAX name after a GNU long name')
++            this[ABORTED] = true
++            this.emit('abort', er)
++            this.emit('error', er)
++            return
++          }
++        }
+         this[EX] = Pax.parse(this[META], this[EX], false)
+         break
+ 
+diff --git a/lib/replace.js b/lib/replace.js
+index aac6b57..cc950d8 100644
+--- a/lib/replace.js
++++ b/lib/replace.js
+@@ -170,6 +170,7 @@ const replace = (opt, files, cb) => {
+           p.pipe(stream)
+           stream.on('error', reject)
+           stream.on('close', resolve)
++          p.once('error', _ => stream.end())
+           addFilesAsync(p, files)
+         })
+       })
+@@ -203,7 +204,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.substr(1)),
+         noResume: true,
+         onentry: entry => p.add(entry)
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     else
+       p.add(file)
+   }
 diff --git a/lib/pax.js b/lib/pax.js
 index 214a459..4fd35c6 100644
 --- a/lib/pax.js
@@ -305,25 +489,4 @@ index aa369c7..94246aa 100644
 +          !(global && k === 'path') && !(k === 'size' && ex[k] === 0))
          this[k] = ex[k]
      }
-   }
-diff --git a/lib/replace.js b/lib/replace.js
-index aac6b57..cc950d8 100644
---- a/lib/replace.js
-+++ b/lib/replace.js
-@@ -170,6 +170,7 @@ const replace = (opt, files, cb) => {
-           p.pipe(stream)
-           stream.on('error', reject)
-           stream.on('close', resolve)
-+          p.once('error', _ => stream.end())
-           addFilesAsync(p, files)
-         })
-       })
-@@ -203,7 +204,7 @@ const addFilesAsync = (p, files) => {
-         file: path.resolve(p.cwd, file.substr(1)),
-         noResume: true,
-         onentry: entry => p.add(entry)
--      }).then(_ => addFilesAsync(p, files))
-+      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
-     else
-       p.add(file)
    }
