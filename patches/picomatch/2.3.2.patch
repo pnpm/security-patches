@@ -1,8 +1,8 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index caa2b86aa5a567df33cef4bda3c7a97794f439f8..9092d392a4dbc7dabdd2c48d8e0298cb329ba988 100644
+index caa2b86aa5a567df33cef4bda3c7a97794f439f8..a9b42ca530e1d453f463dfb87dd18ca3fcebdf48 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -316,6 +316,101 @@ const analyzeRepeatedExtglob = (body, options) => {
+@@ -316,6 +316,113 @@ const analyzeRepeatedExtglob = (body, options) => {
    return { risky: false };
  };
  
@@ -46,13 +46,24 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..9092d392a4dbc7dabdd2c48d8e0298cb
 +    return { risky: false };
 +  }
 +
-+  // Different alternatives can consume different parts of a repetition.
-+  // The single-branch simplifications below do not apply to a union.
-+  if (conditions > 1) return { risky: true };
++  // If every alternative starts with a star, the last branch can
++  // absorb all previous repetitions. A trailing star works in reverse.
++  if (conditions > 1) {
++    const branches = splitTopLevel(body);
++    if (branches.every(branch => /^\*[a-zA-Z0-9_.-]+$/.test(branch)) ||
++      branches.every(branch => /^[a-zA-Z0-9_.-]+\*$/.test(branch))) {
++      return { risky: false, collapse: true };
++    }
++    return { risky: true };
++  }
 +
 +  // With one mandatory separator and stars on only one side, the
 +  // adjacent repeats have a fixed boundary within each segment.
-+  const slash = bodyTokens.findIndex(tok => tok.type === 'slash');
++  // Regex escapes for separators are emitted as text tokens.
++  const encodedSeparator = tok => tok.type === 'text' &&
++    (/^[a-zA-Z0-9_-]*\\(?:x2[fF]|u002[fF]|057)[a-zA-Z0-9_-]*$/.test(tok.output || tok.value) ||
++      (windows && /^[a-zA-Z0-9_-]*\\(?:x5[cC]|u005[cC]|134)[a-zA-Z0-9_-]*$/.test(tok.output || tok.value)));
++  const slash = bodyTokens.findIndex(tok => tok.type === 'slash' || encodedSeparator(tok));
 +  const star = constants.globChars(windows).STAR;
 +  const noStar = tok => tok.type !== 'star';
 +  if (slash !== -1 &&
@@ -60,6 +71,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..9092d392a4dbc7dabdd2c48d8e0298cb
 +    body.indexOf('/') === body.lastIndexOf('/') && !(windows && body.includes('\\\\')) &&
 +    bodyTokens.every((tok, i) => {
 +      if (i === slash) return true;
++      if (encodedSeparator(tok)) return false;
 +      if (tok.type === 'star') return tok.output === star || tok.output === `(${star})`;
 +      return staysInSegment(tok, windows);
 +    })) {
@@ -74,7 +86,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..9092d392a4dbc7dabdd2c48d8e0298cb
 +    return { risky: false };
 +  }
 +
-+  if (isWholeNegation(bodyTokens) || (!body.includes('/') && !(windows && body.includes('\\\\')) &&
++  if (isWholeNegation(bodyTokens) || (slash === -1 && !body.includes('/') && !(windows && body.includes('\\\\')) &&
 +    bodyTokens.every(tok => staysInSegment(tok, windows)))) {
 +    return { risky: false, collapse: true };
 +  }
@@ -104,7 +116,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..9092d392a4dbc7dabdd2c48d8e0298cb
  /**
   * Parse the given input string.
   * @param {String} input
-@@ -481,8 +576,9 @@ const parse = (input, options) => {
+@@ -481,8 +588,9 @@ const parse = (input, options) => {
  
      if (tok.value || tok.output) append(tok);
      if (prev && prev.type === 'text' && tok.type === 'text') {
@@ -115,7 +127,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..9092d392a4dbc7dabdd2c48d8e0298cb
        return;
      }
  
-@@ -510,7 +606,15 @@ const parse = (input, options) => {
+@@ -510,7 +618,15 @@ const parse = (input, options) => {
    const extglobClose = token => {
      const literal = input.slice(token.startIndex, state.index + 1);
      const body = input.slice(token.startIndex + 2, state.index);
@@ -132,7 +144,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..9092d392a4dbc7dabdd2c48d8e0298cb
  
      if ((token.type === 'plus' || token.type === 'star') && analysis.risky) {
        const safeOutput = analysis.safeOutput
-@@ -536,6 +640,10 @@ const parse = (input, options) => {
+@@ -536,6 +652,10 @@ const parse = (input, options) => {
        return;
      }
  
