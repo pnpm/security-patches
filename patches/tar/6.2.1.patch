@@ -1,16 +1,80 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index 94e5304..337a310 100644
+index 94e5304..c8815f3 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -39,6 +39,7 @@ const PROCESSENTRY = Symbol('processEntry')
+@@ -39,6 +39,8 @@ const PROCESSENTRY = Symbol('processEntry')
  const EX = Symbol('extendedHeader')
  const GEX = Symbol('globalExtendedHeader')
  const META = Symbol('meta')
++const GNUNAMES = Symbol('gnuNames')
 +const METARAW = Symbol('metaRaw')
  const EMITMETA = Symbol('emitMeta')
  const BUFFER = Symbol('buffer')
  const QUEUE = Symbol('queue')
-@@ -198,7 +199,11 @@ module.exports = warner(class Parser extends EE {
+@@ -62,6 +64,43 @@ const SAW_NULL_BLOCK = Symbol('sawNullBlock')
+ const SAW_EOF = Symbol('sawEOF')
+ const CLOSESTREAM = Symbol('closeStream')
+ 
++// The field that each GNU long name entry gives to the next entry.
++const gnuNameFields = new Map([
++  ['NextFileHasLongPath', 'path'],
++  ['OldGnuLongPath', 'path'],
++  ['NextFileHasLongLinkpath', 'linkpath'],
++])
++// True if the text of a PAX header has a record for `field`.
++const hasPaxRecord = (meta, field) => {
++  const key = `${field}=`
++  // `Pax.parse` reads each line as a record, also in a value that has more
++  // than one line.
++  const used = meta.split('\n').some(line => {
++    const n = parseInt(line, 10)
++    return n === Buffer.byteLength(line) + 1 &&
++      line.slice(String(n).length + 1).startsWith(key)
++  })
++  if (used) {
++    return true
++  }
++  // Other programs read the records by their length in bytes.
++  const raw = Buffer.from(meta).toString('latin1')
++  let pos = 0
++  while (pos < raw.length) {
++    const rest = raw.slice(pos)
++    const m = /^(\d+)[ \t]+/.exec(rest)
++    const len = m ? Number(m[1]) : 0
++    if (!m || len <= m[0].length || rest[len - 1] !== '\n') {
++      // The length is not valid, so look at each line of the rest.
++      return new RegExp(`(?:^|\\n)\\d+[ \\t]+${key}`).test(rest)
++    }
++    if (rest.startsWith(key, m[0].length)) {
++      return true
++    }
++    pos += len
++  }
++  return false
++}
+ const noop = _ => true
+ 
+ module.exports = warner(class Parser extends EE {
+@@ -118,6 +157,7 @@ module.exports = warner(class Parser extends EE {
+     this[WRITEENTRY] = null
+     this[STATE] = 'begin'
+     this[META] = ''
++    this[GNUNAMES] = new Set()
+     this[EX] = null
+     this[GEX] = null
+     this[ENDED] = false
+@@ -191,6 +231,10 @@ module.exports = warner(class Parser extends EE {
+           }
+ 
+           if (entry.meta) {
++            const gnuField = gnuNameFields.get(entry.type)
++            if (gnuField && entry.size > 0) {
++              this[GNUNAMES].add(gnuField)
++            }
+             if (entry.size > this.maxMetaEntrySize) {
+               entry.ignore = true
+               this[EMIT]('ignoredEntry', entry)
+@@ -198,11 +242,16 @@ module.exports = warner(class Parser extends EE {
                entry.resume()
              } else if (entry.size > 0) {
                this[META] = ''
@@ -23,11 +87,24 @@ index 94e5304..337a310 100644
                this[STATE] = 'meta'
              }
            } else {
-@@ -321,11 +326,19 @@ module.exports = warner(class Parser extends EE {
+             this[EX] = null
++            this[GNUNAMES].clear()
+             entry.ignore = entry.ignore || !this.filter(entry.path, entry)
+ 
+             if (entry.ignore) {
+@@ -321,11 +370,27 @@ module.exports = warner(class Parser extends EE {
      switch (entry.type) {
        case 'ExtendedHeader':
        case 'OldExtendedHeader':
 -        this[EX] = Pax.parse(this[META], this[EX], false)
++        // GNU tar uses the PAX name. bsdtar and Python use the GNU long
++        // name.
++        for (const field of this[GNUNAMES]) {
++          if (hasPaxRecord(this[META], field)) {
++            this.abort(new Error('PAX name after a GNU long name'))
++            return
++          }
++        }
 +        try {
 +          this[EX] = Pax.parse(this[META], this[EX], false, this[METARAW])
 +        } catch (er) {
@@ -45,7 +122,7 @@ index 94e5304..337a310 100644
          break
  
        case 'NextFileHasLongPath':
-@@ -470,6 +483,11 @@ module.exports = warner(class Parser extends EE {
+@@ -470,6 +535,11 @@ module.exports = warner(class Parser extends EE {
    }
  
    [CONSUMECHUNK] (chunk) {
