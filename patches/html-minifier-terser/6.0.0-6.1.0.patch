@@ -1,5 +1,4 @@
 diff --git a/src/htmlminifier.js b/src/htmlminifier.js
-index f59851c..54c4b32 100644
 --- a/src/htmlminifier.js
 +++ b/src/htmlminifier.js
 @@ -8,15 +8,92 @@ var RelateUrl = require('relateurl');
@@ -386,24 +385,7 @@ index f59851c..54c4b32 100644
        if (uidPattern && options.collapseWhitespace && stackNoTrimWhitespace.length) {
          text = text.replace(uidPattern, function(match, prefix, index) {
            return ignoredCustomMarkupChunks[+index][0];
-@@ -1249,10 +1370,25 @@ async function minify(value, options, partialMarkup) {
-       buffer.push(text);
-     },
-     comment: async function(text, nonStandard) {
-+      // Keep the marker when removing it could finish an open fallback end tag.
-+      if (uidIgnore && this.openFallbacks.length && text.indexOf(uidIgnore) === 0) {
-+        var index = +text.slice(uidIgnore.length);
-+        var chunk = ignoredMarkupChunks[index];
-+        if (chunk) {
-+          var start = chunk.lastIndexOf('<');
-+          if (start >= 0 && chunk.length - start <= 10) {
-+            var suffix = chunk.slice(start).toLowerCase();
-+            if (this.openFallbacks.some(function(tag) { return ('</' + tag).indexOf(suffix) === 0; })) {
-+              ignoredMarkupChunks[index] = '<!-- htmlmin:ignore -->' + chunk + '<!-- htmlmin:ignore -->';
-+            }
-+          }
-+        }
-+      }
+@@ -1252,7 +1373,8 @@ async function minify(value, options, partialMarkup) {
        var prefix = nonStandard ? '<!' : '<!--';
        var suffix = nonStandard ? '>' : '-->';
        if (isConditionalComment(text)) {
@@ -413,7 +395,7 @@ index f59851c..54c4b32 100644
        }
        else if (options.removeComments) {
          if (isIgnoredComment(text, options)) {
-@@ -1272,6 +1408,11 @@ async function minify(value, options, partialMarkup) {
+@@ -1272,6 +1394,11 @@ async function minify(value, options, partialMarkup) {
        }
        buffer.push(text);
      },
@@ -425,8 +407,30 @@ index f59851c..54c4b32 100644
      doctype: function(doctype) {
        buffer.push(options.useShortDoctype ? '<!doctype' +
          (options.removeTagWhitespace ? '' : ' ') + 'html>' :
+@@ -1296,6 +1423,22 @@ async function minify(value, options, partialMarkup) {
+     squashTrailingWhitespace('br');
+   }
+ 
++  // Without the comments around ignored chunks, what these separate may join into an end tag
++  if (uidIgnore) {
++    var output = buffer.join('');
++    var wrappedChunks = ignoredMarkupChunks.map(function(chunk) {
++      return '<!-- htmlmin:ignore -->' + chunk + '<!-- htmlmin:ignore -->';
++    });
++    var countEnds = function(chunks) {
++      return output.replace(new RegExp('<!--' + uidIgnore + '([0-9]+)-->', 'g'), function(match, index) {
++        return chunks[+index];
++      }).split(fallbackEnd).length;
++    };
++    if (countEnds(ignoredMarkupChunks) > countEnds(wrappedChunks)) {
++      ignoredMarkupChunks = wrappedChunks;
++    }
++  }
++
+   return joinResultSegments(buffer, options, uidPattern ? function(str) {
+     return str.replace(uidPattern, function(match, prefix, index, suffix) {
+       var chunk = ignoredCustomMarkupChunks[+index][0];
 diff --git a/src/htmlparser.js b/src/htmlparser.js
-index 17e3bdd..7e7aa4e 100644
 --- a/src/htmlparser.js
 +++ b/src/htmlparser.js
 @@ -60,9 +60,15 @@ var singleAttrIdentifier = /([^\s"'<>/=]+)/,
@@ -489,11 +493,11 @@ index 17e3bdd..7e7aa4e 100644
            // End tag:
            var endTagMatch = html.match(endTag);
            if (endTagMatch) {
-+            if (keepRest(endTagMatch[0].slice(2), holdsFallback(endTagMatch[1]))) {
++            if (keepRest(endTagMatch[0].slice(2), openFallbacks.length && holdsFallback(endTagMatch[1]))) {
 +              continue;
 +            }
              html = html.substring(endTagMatch[0].length);
-+            var isOpen = findTag(endTagMatch[1]) >= 0;
++            var isOpen = fallbackTag.test(endTagMatch[1]) && findTag(endTagMatch[1]) >= 0;
              await replaceAsync(endTagMatch[0], endTag, parseEndTag);
 +            if (isOpen && findTag(endTagMatch[1]) < 0) {
 +              closeFallback(endTagMatch[1]);
@@ -505,8 +509,8 @@ index 17e3bdd..7e7aa4e 100644
            var startTagMatch = parseStartTag(html);
            if (startTagMatch) {
              html = startTagMatch.rest;
-+            if (fallbackTag.test(startTagMatch.tagName) && openFallbacks.indexOf(startTagMatch.tagName.toLowerCase()) < 0) {
-+              openFallbacks.push(startTagMatch.tagName.toLowerCase());
++            if (fallbackTag.test(startTagMatch.tagName)) {
++              openFallback(startTagMatch.tagName);
 +            }
              await handleStartTag(startTagMatch);
              prevTag = startTagMatch.tagName.toLowerCase();
@@ -542,7 +546,7 @@ index 17e3bdd..7e7aa4e 100644
            if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
              text = text
                .replace(/<!--([\s\S]*?)-->/g, '$1')
-@@ -261,6 +299,39 @@ class HTMLParser {
+@@ -261,6 +299,44 @@ class HTMLParser {
        await parseEndTag();
      }
  
@@ -570,19 +574,24 @@ index 17e3bdd..7e7aa4e 100644
 +      });
 +    }
 +
-+    function closeFallback(tagName) {
++    function openFallback(tagName) {
 +      var tag = tagName.toLowerCase();
-+      for (var i = openFallbacks.length - 1; i >= 0; i--) {
-+        if (openFallbacks[i] === tag) {
-+          openFallbacks.splice(i, 1);
-+        }
++      if (openFallbacks.indexOf(tag) < 0) {
++        openFallbacks.push(tag);
++      }
++    }
++
++    function closeFallback(tagName) {
++      var index = openFallbacks.indexOf(tagName.toLowerCase());
++      if (index >= 0) {
++        openFallbacks.splice(index, 1);
 +      }
 +    }
 +
      function parseStartTag(input) {
        var start = input.match(startTagOpen);
        if (start) {
-@@ -283,7 +354,7 @@ class HTMLParser {
+@@ -283,7 +359,7 @@ class HTMLParser {
      }
  
      async function closeIfFound(tagName) {
@@ -591,7 +600,7 @@ index 17e3bdd..7e7aa4e 100644
          await parseEndTag('', tagName);
          return true;
        }
-@@ -315,7 +386,7 @@ class HTMLParser {
+@@ -315,7 +391,7 @@ class HTMLParser {
        }
  
        if (!handler.html5 && !inline(tagName)) {
