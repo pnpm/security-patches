@@ -1,4 +1,5 @@
 diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
+index 4cba9eb..a8628a5 100644
 --- a/dist/htmlminifier.cjs
 +++ b/dist/htmlminifier.cjs
 @@ -31,16 +31,6 @@ let relateurl = require("relateurl");
@@ -469,8 +470,45 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  	});
  	if (collapseAll) str = collapseWhitespaceAll(str);
  	return lineBreakBefore + str + lineBreakAfter;
-@@ -931,9 +1164,9 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
- 	if (isEventAttribute(attrName, options)) return options.minifyJS(attrValue, true);
+@@ -926,14 +1159,43 @@ const srcsetTags = /* @__PURE__ */ new Set(["img", "source"]);
+ function isSrcset(attrName, tag) {
+ 	return attrName === "srcset" && srcsetTags.has(tag);
+ }
+-async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+-	if (options.normalizeAttributeValues) attrValue = normalizeAttributeValue(tag, attrName, attrValue, attrs, options);
+-	if (isEventAttribute(attrName, options)) return options.minifyJS(attrValue, true);
++// Ampersands that may start a character reference, also if a custom fragment follows its name
++const referenceAmpersands = /&(?=[#0-9a-zA-Z\s]|<!--)/g;
++
++// References that browsers read in attribute values without the semicolon
++const unterminatedReferences = /&(#[0-9]+|#[xX][0-9a-fA-F]+|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?![=0-9a-zA-Z]));?/g;
++
++function decodeEventHandler(value) {
++	return (0, entities.decodeHTMLStrict)(value.replace(unterminatedReferences, '&$1;'));
++}
++
++function escapeEventHandler(value) {
++	return value && value.replace(referenceAmpersands, '&amp;');
++}
++
++async function minifyEventHandler(attrValue, options) {
++	if (options.decodeEntities || !options.minifiesJS) {
++		// With `decodeEntities`, the caller decodes and escapes the value
++		return options.minifyJS(attrValue, true);
++	}
++	// Keep handlers with references other than `&amp;`
++	const rest = attrValue.replace(/&amp;/g, ' ');
++	if (decodeEventHandler(rest) !== rest) {
++		return attrValue;
++	}
++	const code = attrValue.replace(/&amp;/g, '&');
++	const minified = await options.minifyJS(code, true);
++	return minified === code ? attrValue : escapeEventHandler(minified);
++}
++
++async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute) {
++	if (options.normalizeAttributeValues) attrValue = normalizeAttributeValue(tag, attrName, attrValue, attrs, options, eventAttribute);
++	if (eventAttribute) return minifyEventHandler(attrValue, options);
  	else if (attrName === "class") return options.sortClassName ? options.sortClassName(trimWhitespace(attrValue)) : attrValue;
  	else if (attrName === "style") return attrValue ? options.minifyCSS(attrValue, "inline") : attrValue;
 -	else if (isSrcset(attrName, tag)) return attrValue.split(/(\s+,\s*|\s*,\s+)/).map(function(part, i) {
@@ -481,7 +519,14 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  		return before + (url && options.minifyURLs(url)) + descriptor + after;
  	}).join("");
  	else if (isUriTypeAttribute(attrName, tag)) return isLinkType(tag, attrs, "canonical") ? attrValue : options.minifyURLs(attrValue);
-@@ -946,12 +1179,12 @@ function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
+@@ -941,17 +1203,17 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+ 	else if (options.customAttrCollapse && options.customAttrCollapse.test(attrName)) return trimWhitespace(attrValue.replace(/ ?[\n\r]+ ?/g, "").replace(/\s{2,}/g, options.conservativeCollapse ? " " : ""));
+ 	return attrValue;
+ }
+-function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
+-	if (isEventAttribute(attrName, options)) return trimWhitespace(attrValue).replace(/^javascript:\s*/i, "");
++function normalizeAttributeValue(tag, attrName, attrValue, attrs, options, eventAttribute) {
++	if (eventAttribute) return trimWhitespace(attrValue).replace(/^javascript:\s*/i, "");
  	else if (attrName === "class") return collapseWhitespaceAll(trimWhitespace(attrValue));
  	else if (attrName === "style") {
  		attrValue = trimWhitespace(attrValue);
@@ -497,7 +542,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  		if (match) {
  			url = url.slice(0, -match[0].length);
  			const num = +match[1].slice(0, -1);
-@@ -961,14 +1194,14 @@ function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
+@@ -961,14 +1223,14 @@ function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
  		return url + descriptor;
  	}).join(", ");
  	else if (isMetaViewport(tag, attrs) && attrName === "content") {
@@ -515,7 +560,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  	else if (isUriTypeAttribute(attrName, tag) || isNumberTypeAttribute(attrName, tag) || isMediaQuery(tag, attrs, attrName)) return trimWhitespace(attrValue);
  	return attrValue;
  }
-@@ -996,17 +1229,26 @@ function unwrapCSS(text, type) {
+@@ -996,17 +1258,26 @@ function unwrapCSS(text, type) {
  		case "inline":
  			matches = text.match(/^\*\{([\s\S]*)\}$/);
  			break;
@@ -547,7 +592,26 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  	return text;
  }
  const optionalStartTags = /* @__PURE__ */ new Set([
-@@ -1356,7 +1598,7 @@ async function processAttribute(attr, attrs, tag, options) {
+@@ -1345,18 +1616,23 @@ function canTrimWhitespace(tag) {
+ async function processAttribute(attr, attrs, tag, options) {
+ 	const attrName = options.name(attr.name);
+ 	let attrValue = attr.value;
+-	if (options.decodeEntities && attrValue) attrValue = (0, entities.decodeHTMLStrict)(attrValue);
++	const eventAttribute = attrValue && isEventAttribute(attrName, options);
++	// Keep handlers in which a custom fragment may complete a character reference
++	if (eventAttribute && (options.decodeEntities || options.minifiesJS) && /&(?:amp;)?#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
++		return { attr: attr, name: attrName, value: attrValue };
++	}
++	if (options.decodeEntities && attrValue) attrValue = eventAttribute ? decodeEventHandler(attrValue) : (0, entities.decodeHTMLStrict)(attrValue);
+ 	if (options.removeRedundantAttributes && isAttributeRedundant(tag, attrName, attrValue, attrs) || options.removeScriptTypeAttributes && tag === "script" && attrName === "type" && isScriptTypeAttribute(attrValue) && !keepScriptTypeAttribute(attrValue) || options.removeStyleLinkTypeAttributes && (tag === "style" || tag === "link") && attrName === "type" && isStyleLinkTypeAttribute(attrValue)) return;
+-	if (attrValue) attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
++	if (attrValue) attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute);
+ 	if (options.removeEmptyAttributes && canDeleteEmptyAttribute(tag, attrName, attrValue, options)) return;
+-	if (options.decodeEntities && attrValue) attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, "&amp;$1");
++	if (options.decodeEntities && attrValue) attrValue = eventAttribute ? escapeEventHandler(attrValue) : attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, "&amp;$1");
+ 	return {
+ 		attr,
+ 		name: attrName,
  		value: attrValue
  	};
  }
@@ -556,7 +620,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  	const attrName = normalized.name;
  	let attrValue = normalized.value;
  	const attr = normalized.attr;
-@@ -1375,6 +1617,7 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, getIgnor
+@@ -1375,6 +1651,7 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, getIgnor
  					attrQuote = (quoted.match(/'/g) || []).length < (quoted.match(/"/g) || []).length ? "'" : "\"";
  				}
  			} else attrQuote = options.quoteCharacter === "'" ? "'" : "\"";
@@ -564,7 +628,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  			if (attrQuote === "\"") attrValue = attrValue.replace(/"/g, "&#34;");
  			else attrValue = attrValue.replace(/'/g, "&#39;");
  		}
-@@ -1422,7 +1665,7 @@ const processOptions = (inputOptions) => {
+@@ -1422,7 +1699,7 @@ const processOptions = (inputOptions) => {
  			if (!option) return;
  			const cleanCssOptions = typeof option === "object" ? option : {};
  			options.minifyCSS = async function(text, type) {
@@ -573,7 +637,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  					return prefix + quote + options.minifyURLs(url) + quote + suffix;
  				});
  				const inputCSS = wrapCSS(text, type);
-@@ -1445,7 +1688,7 @@ const processOptions = (inputOptions) => {
+@@ -1445,7 +1722,7 @@ const processOptions = (inputOptions) => {
  			};
  			options.minifyJS = async function(text, inline) {
  				const start = text.match(/^\s*<!--.*/);
@@ -582,7 +646,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  				terserOptions.parse.bare_returns = inline;
  				try {
  					return (await (0, terser.minify)(code, terserOptions)).code.replace(/;$/, "");
-@@ -1461,7 +1704,17 @@ const processOptions = (inputOptions) => {
+@@ -1461,7 +1738,17 @@ const processOptions = (inputOptions) => {
  			else if (typeof option !== "object") relateUrlOptions = {};
  			options.minifyURLs = function(text) {
  				try {
@@ -601,7 +665,15 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  				} catch (err) {
  					options.log(err);
  					return text;
-@@ -1496,6 +1749,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -1469,6 +1756,7 @@ const processOptions = (inputOptions) => {
+ 			};
+ 		} else options[key] = option;
+ 	});
++	options.minifiesJS = options.minifyJS !== identity;
+ 	return options;
+ };
+ function uniqueId(value) {
+@@ -1496,6 +1784,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
  	async function scan(input) {
  		let currentTag, currentType;
  		await new HTMLParser(input, {
@@ -609,7 +681,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  			start: function(tag, attrs) {
  				if (attrChains) {
  					if (!attrChains[tag]) attrChains[tag] = new TokenChain();
-@@ -1548,9 +1802,22 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -1548,9 +1837,22 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
  		};
  	}
  }
@@ -632,7 +704,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  	let charsPrevTag;
  	let currentChars = "";
  	let hasChars;
-@@ -1565,7 +1832,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1565,7 +1867,7 @@ async function minifyHTML(value, options, partialMarkup) {
  	let uidIgnore;
  	let uidAttr;
  	let uidPattern;
@@ -641,7 +713,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  		if (!uidIgnore) {
  			uidIgnore = uniqueId(value);
  			const pattern = new RegExp("^" + uidIgnore + "([0-9]+)$");
-@@ -1574,60 +1841,80 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1574,60 +1876,80 @@ async function minifyHTML(value, options, partialMarkup) {
  			options.ignoreCustomComments.push(pattern);
  		}
  		const token = "<!--" + uidIgnore + ignoredMarkupChunks.length + "-->";
@@ -770,7 +842,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  	}
  	if (options.sortAttributes && typeof options.sortAttributes !== "function" || options.sortClassName && typeof options.sortClassName !== "function") await createSortFns(value, options, uidIgnore, uidAttr);
  	function getIgnoredFragments(str) {
-@@ -1648,19 +1935,29 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1648,19 +1970,29 @@ async function minifyHTML(value, options, partialMarkup) {
  		let index = buffer.length - 1;
  		while (index > 0 && !/^<[^/!]/.test(buffer[index])) index--;
  		buffer.length = Math.max(0, index);
@@ -803,7 +875,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  	}
  	function squashTrailingWhitespace(nextTag) {
  		let charsIndex = buffer.length - 1;
-@@ -1676,8 +1973,18 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1676,8 +2008,18 @@ async function minifyHTML(value, options, partialMarkup) {
  		customAttrAssign: options.customAttrAssign,
  		customAttrSurround: options.customAttrSurround,
  		html5: options.html5,
@@ -824,7 +896,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  				options = Object.create(options);
  				options.caseSensitive = true;
  				options.keepClosingSlash = true;
-@@ -1710,16 +2017,17 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1710,16 +2052,17 @@ async function minifyHTML(value, options, partialMarkup) {
  			const openTag = "<" + tag;
  			const hasUnarySlash = unarySlash && options.keepClosingSlash;
  			buffer.push(openTag);
@@ -846,7 +918,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  				buffer.push(" ");
  				buffer.push.apply(buffer, parts);
  			} else if (optional && optionalStartTags.has(tag)) optionalStartTag = tag;
-@@ -1730,7 +2038,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1730,7 +2073,7 @@ async function minifyHTML(value, options, partialMarkup) {
  			}
  		},
  		end: function(tag, attrs, autoGenerated) {
@@ -855,7 +927,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  			tag = options.name(tag);
  			if (options.collapseWhitespace) {
  				if (stackNoTrimWhitespace.length) {
-@@ -1773,7 +2081,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1773,7 +2116,7 @@ async function minifyHTML(value, options, partialMarkup) {
  							if (!prevComment) prevTag = charsPrevTag;
  							if (buffer.length > 1 && (!prevComment || !options.conservativeCollapse && currentChars.endsWith(" "))) {
  								const charsIndex = buffer.length - 2;
@@ -864,7 +936,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  									text = trailingSpaces + text;
  									return "";
  								});
-@@ -1795,7 +2103,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1795,7 +2138,11 @@ async function minifyHTML(value, options, partialMarkup) {
  				}
  				if (!stackNoCollapseWhitespace.length && nextTag !== "html" && !(prevTag && nextTag)) text = collapseWhitespace(text, options, false, false, true);
  			}
@@ -877,7 +949,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  			if (isExecutableScript(currentTag, currentAttrs)) text = await options.minifyJS(text);
  			if (isStyleSheet(currentTag, currentAttrs)) text = await options.minifyCSS(text);
  			if (options.removeOptionalTags && text) {
-@@ -1816,7 +2128,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1816,7 +2163,7 @@ async function minifyHTML(value, options, partialMarkup) {
  		comment: async function(text, nonStandard) {
  			const prefix = nonStandard ? "<!" : "<!--";
  			const suffix = nonStandard ? ">" : "-->";
@@ -887,6 +959,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  				if (isIgnoredComment(text, options)) text = "<!--" + text + "-->";
  				else text = "";
 diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
+index 0846ff3..99bd14c 100644
 --- a/dist/htmlminifier.esm.bundle.js
 +++ b/dist/htmlminifier.esm.bundle.js
 @@ -45666,16 +45666,6 @@ async function minify$1(files, options, _fs_module) {
@@ -1357,8 +1430,45 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  	});
  	if (collapseAll) str = collapseWhitespaceAll(str);
  	return lineBreakBefore + str + lineBreakAfter;
-@@ -46566,9 +46799,9 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
- 	if (isEventAttribute(attrName, options)) return options.minifyJS(attrValue, true);
+@@ -46561,14 +46794,43 @@ const srcsetTags = /* @__PURE__ */ new Set(["img", "source"]);
+ function isSrcset(attrName, tag) {
+ 	return attrName === "srcset" && srcsetTags.has(tag);
+ }
+-async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+-	if (options.normalizeAttributeValues) attrValue = normalizeAttributeValue(tag, attrName, attrValue, attrs, options);
+-	if (isEventAttribute(attrName, options)) return options.minifyJS(attrValue, true);
++// Ampersands that may start a character reference, also if a custom fragment follows its name
++const referenceAmpersands = /&(?=[#0-9a-zA-Z\s]|<!--)/g;
++
++// References that browsers read in attribute values without the semicolon
++const unterminatedReferences = /&(#[0-9]+|#[xX][0-9a-fA-F]+|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?![=0-9a-zA-Z]));?/g;
++
++function decodeEventHandler(value) {
++	return decodeHTMLStrict(value.replace(unterminatedReferences, '&$1;'));
++}
++
++function escapeEventHandler(value) {
++	return value && value.replace(referenceAmpersands, '&amp;');
++}
++
++async function minifyEventHandler(attrValue, options) {
++	if (options.decodeEntities || !options.minifiesJS) {
++		// With `decodeEntities`, the caller decodes and escapes the value
++		return options.minifyJS(attrValue, true);
++	}
++	// Keep handlers with references other than `&amp;`
++	const rest = attrValue.replace(/&amp;/g, ' ');
++	if (decodeEventHandler(rest) !== rest) {
++		return attrValue;
++	}
++	const code = attrValue.replace(/&amp;/g, '&');
++	const minified = await options.minifyJS(code, true);
++	return minified === code ? attrValue : escapeEventHandler(minified);
++}
++
++async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute) {
++	if (options.normalizeAttributeValues) attrValue = normalizeAttributeValue(tag, attrName, attrValue, attrs, options, eventAttribute);
++	if (eventAttribute) return minifyEventHandler(attrValue, options);
  	else if (attrName === "class") return options.sortClassName ? options.sortClassName(trimWhitespace(attrValue)) : attrValue;
  	else if (attrName === "style") return attrValue ? options.minifyCSS(attrValue, "inline") : attrValue;
 -	else if (isSrcset(attrName, tag)) return attrValue.split(/(\s+,\s*|\s*,\s+)/).map(function(part, i) {
@@ -1369,7 +1479,14 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  		return before + (url && options.minifyURLs(url)) + descriptor + after;
  	}).join("");
  	else if (isUriTypeAttribute(attrName, tag)) return isLinkType(tag, attrs, "canonical") ? attrValue : options.minifyURLs(attrValue);
-@@ -46581,12 +46814,12 @@ function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
+@@ -46576,17 +46838,17 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+ 	else if (options.customAttrCollapse && options.customAttrCollapse.test(attrName)) return trimWhitespace(attrValue.replace(/ ?[\n\r]+ ?/g, "").replace(/\s{2,}/g, options.conservativeCollapse ? " " : ""));
+ 	return attrValue;
+ }
+-function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
+-	if (isEventAttribute(attrName, options)) return trimWhitespace(attrValue).replace(/^javascript:\s*/i, "");
++function normalizeAttributeValue(tag, attrName, attrValue, attrs, options, eventAttribute) {
++	if (eventAttribute) return trimWhitespace(attrValue).replace(/^javascript:\s*/i, "");
  	else if (attrName === "class") return collapseWhitespaceAll(trimWhitespace(attrValue));
  	else if (attrName === "style") {
  		attrValue = trimWhitespace(attrValue);
@@ -1385,7 +1502,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  		if (match) {
  			url = url.slice(0, -match[0].length);
  			const num = +match[1].slice(0, -1);
-@@ -46596,14 +46829,14 @@ function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
+@@ -46596,14 +46858,14 @@ function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
  		return url + descriptor;
  	}).join(", ");
  	else if (isMetaViewport(tag, attrs) && attrName === "content") {
@@ -1403,7 +1520,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  	else if (isUriTypeAttribute(attrName, tag) || isNumberTypeAttribute(attrName, tag) || isMediaQuery(tag, attrs, attrName)) return trimWhitespace(attrValue);
  	return attrValue;
  }
-@@ -46631,17 +46864,26 @@ function unwrapCSS(text, type) {
+@@ -46631,17 +46893,26 @@ function unwrapCSS(text, type) {
  		case "inline":
  			matches = text.match(/^\*\{([\s\S]*)\}$/);
  			break;
@@ -1435,7 +1552,26 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  	return text;
  }
  const optionalStartTags = /* @__PURE__ */ new Set([
-@@ -46991,7 +47233,7 @@ async function processAttribute(attr, attrs, tag, options) {
+@@ -46980,18 +47251,23 @@ function canTrimWhitespace(tag) {
+ async function processAttribute(attr, attrs, tag, options) {
+ 	const attrName = options.name(attr.name);
+ 	let attrValue = attr.value;
+-	if (options.decodeEntities && attrValue) attrValue = decodeHTMLStrict(attrValue);
++	const eventAttribute = attrValue && isEventAttribute(attrName, options);
++	// Keep handlers in which a custom fragment may complete a character reference
++	if (eventAttribute && (options.decodeEntities || options.minifiesJS) && /&(?:amp;)?#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
++		return { attr: attr, name: attrName, value: attrValue };
++	}
++	if (options.decodeEntities && attrValue) attrValue = eventAttribute ? decodeEventHandler(attrValue) : decodeHTMLStrict(attrValue);
+ 	if (options.removeRedundantAttributes && isAttributeRedundant(tag, attrName, attrValue, attrs) || options.removeScriptTypeAttributes && tag === "script" && attrName === "type" && isScriptTypeAttribute(attrValue) && !keepScriptTypeAttribute(attrValue) || options.removeStyleLinkTypeAttributes && (tag === "style" || tag === "link") && attrName === "type" && isStyleLinkTypeAttribute(attrValue)) return;
+-	if (attrValue) attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
++	if (attrValue) attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute);
+ 	if (options.removeEmptyAttributes && canDeleteEmptyAttribute(tag, attrName, attrValue, options)) return;
+-	if (options.decodeEntities && attrValue) attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, "&amp;$1");
++	if (options.decodeEntities && attrValue) attrValue = eventAttribute ? escapeEventHandler(attrValue) : attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, "&amp;$1");
+ 	return {
+ 		attr,
+ 		name: attrName,
  		value: attrValue
  	};
  }
@@ -1444,7 +1580,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  	const attrName = normalized.name;
  	let attrValue = normalized.value;
  	const attr = normalized.attr;
-@@ -47010,6 +47252,7 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, getIgnor
+@@ -47010,6 +47286,7 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, getIgnor
  					attrQuote = (quoted.match(/'/g) || []).length < (quoted.match(/"/g) || []).length ? "'" : "\"";
  				}
  			} else attrQuote = options.quoteCharacter === "'" ? "'" : "\"";
@@ -1452,7 +1588,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  			if (attrQuote === "\"") attrValue = attrValue.replace(/"/g, "&#34;");
  			else attrValue = attrValue.replace(/'/g, "&#39;");
  		}
-@@ -47057,7 +47300,7 @@ const processOptions = (inputOptions) => {
+@@ -47057,7 +47334,7 @@ const processOptions = (inputOptions) => {
  			if (!option) return;
  			const cleanCssOptions = typeof option === "object" ? option : {};
  			options.minifyCSS = async function(text, type) {
@@ -1461,7 +1597,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  					return prefix + quote + options.minifyURLs(url) + quote + suffix;
  				});
  				const inputCSS = wrapCSS(text, type);
-@@ -47080,7 +47323,7 @@ const processOptions = (inputOptions) => {
+@@ -47080,7 +47357,7 @@ const processOptions = (inputOptions) => {
  			};
  			options.minifyJS = async function(text, inline) {
  				const start = text.match(/^\s*<!--.*/);
@@ -1470,7 +1606,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  				terserOptions.parse.bare_returns = inline;
  				try {
  					return (await minify$1(code, terserOptions)).code.replace(/;$/, "");
-@@ -47096,7 +47339,17 @@ const processOptions = (inputOptions) => {
+@@ -47096,7 +47373,17 @@ const processOptions = (inputOptions) => {
  			else if (typeof option !== "object") relateUrlOptions = {};
  			options.minifyURLs = function(text) {
  				try {
@@ -1489,7 +1625,15 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  				} catch (err) {
  					options.log(err);
  					return text;
-@@ -47131,6 +47384,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -47104,6 +47391,7 @@ const processOptions = (inputOptions) => {
+ 			};
+ 		} else options[key] = option;
+ 	});
++	options.minifiesJS = options.minifyJS !== identity;
+ 	return options;
+ };
+ function uniqueId(value) {
+@@ -47131,6 +47419,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
  	async function scan(input) {
  		let currentTag, currentType;
  		await new HTMLParser(input, {
@@ -1497,7 +1641,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  			start: function(tag, attrs) {
  				if (attrChains) {
  					if (!attrChains[tag]) attrChains[tag] = new TokenChain();
-@@ -47183,9 +47437,22 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -47183,9 +47472,22 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
  		};
  	}
  }
@@ -1520,7 +1664,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  	let charsPrevTag;
  	let currentChars = "";
  	let hasChars;
-@@ -47200,7 +47467,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -47200,7 +47502,7 @@ async function minifyHTML(value, options, partialMarkup) {
  	let uidIgnore;
  	let uidAttr;
  	let uidPattern;
@@ -1529,7 +1673,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  		if (!uidIgnore) {
  			uidIgnore = uniqueId(value);
  			const pattern = new RegExp("^" + uidIgnore + "([0-9]+)$");
-@@ -47209,60 +47476,80 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -47209,60 +47511,80 @@ async function minifyHTML(value, options, partialMarkup) {
  			options.ignoreCustomComments.push(pattern);
  		}
  		const token = "<!--" + uidIgnore + ignoredMarkupChunks.length + "-->";
@@ -1658,7 +1802,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  	}
  	if (options.sortAttributes && typeof options.sortAttributes !== "function" || options.sortClassName && typeof options.sortClassName !== "function") await createSortFns(value, options, uidIgnore, uidAttr);
  	function getIgnoredFragments(str) {
-@@ -47283,19 +47570,29 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -47283,19 +47605,29 @@ async function minifyHTML(value, options, partialMarkup) {
  		let index = buffer.length - 1;
  		while (index > 0 && !/^<[^/!]/.test(buffer[index])) index--;
  		buffer.length = Math.max(0, index);
@@ -1691,7 +1835,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  	}
  	function squashTrailingWhitespace(nextTag) {
  		let charsIndex = buffer.length - 1;
-@@ -47311,8 +47608,18 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -47311,8 +47643,18 @@ async function minifyHTML(value, options, partialMarkup) {
  		customAttrAssign: options.customAttrAssign,
  		customAttrSurround: options.customAttrSurround,
  		html5: options.html5,
@@ -1712,7 +1856,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  				options = Object.create(options);
  				options.caseSensitive = true;
  				options.keepClosingSlash = true;
-@@ -47345,16 +47652,17 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -47345,16 +47687,17 @@ async function minifyHTML(value, options, partialMarkup) {
  			const openTag = "<" + tag;
  			const hasUnarySlash = unarySlash && options.keepClosingSlash;
  			buffer.push(openTag);
@@ -1734,7 +1878,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  				buffer.push(" ");
  				buffer.push.apply(buffer, parts);
  			} else if (optional && optionalStartTags.has(tag)) optionalStartTag = tag;
-@@ -47365,7 +47673,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -47365,7 +47708,7 @@ async function minifyHTML(value, options, partialMarkup) {
  			}
  		},
  		end: function(tag, attrs, autoGenerated) {
@@ -1743,7 +1887,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  			tag = options.name(tag);
  			if (options.collapseWhitespace) {
  				if (stackNoTrimWhitespace.length) {
-@@ -47408,7 +47716,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -47408,7 +47751,7 @@ async function minifyHTML(value, options, partialMarkup) {
  							if (!prevComment) prevTag = charsPrevTag;
  							if (buffer.length > 1 && (!prevComment || !options.conservativeCollapse && currentChars.endsWith(" "))) {
  								const charsIndex = buffer.length - 2;
@@ -1752,7 +1896,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  									text = trailingSpaces + text;
  									return "";
  								});
-@@ -47430,7 +47738,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -47430,7 +47773,11 @@ async function minifyHTML(value, options, partialMarkup) {
  				}
  				if (!stackNoCollapseWhitespace.length && nextTag !== "html" && !(prevTag && nextTag)) text = collapseWhitespace(text, options, false, false, true);
  			}
@@ -1765,7 +1909,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  			if (isExecutableScript(currentTag, currentAttrs)) text = await options.minifyJS(text);
  			if (isStyleSheet(currentTag, currentAttrs)) text = await options.minifyCSS(text);
  			if (options.removeOptionalTags && text) {
-@@ -47451,7 +47763,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -47451,7 +47798,7 @@ async function minifyHTML(value, options, partialMarkup) {
  		comment: async function(text, nonStandard) {
  			const prefix = nonStandard ? "<!" : "<!--";
  			const suffix = nonStandard ? ">" : "-->";
@@ -1775,6 +1919,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  				if (isIgnoredComment(text, options)) text = "<!--" + text + "-->";
  				else text = "";
 diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
+index c177725..471d4f9 100644
 --- a/dist/htmlminifier.mjs
 +++ b/dist/htmlminifier.mjs
 @@ -2,16 +2,6 @@ import CleanCSS from "clean-css";
@@ -2245,8 +2390,45 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  	});
  	if (collapseAll) str = collapseWhitespaceAll(str);
  	return lineBreakBefore + str + lineBreakAfter;
-@@ -902,9 +1135,9 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
- 	if (isEventAttribute(attrName, options)) return options.minifyJS(attrValue, true);
+@@ -897,14 +1130,43 @@ const srcsetTags = /* @__PURE__ */ new Set(["img", "source"]);
+ function isSrcset(attrName, tag) {
+ 	return attrName === "srcset" && srcsetTags.has(tag);
+ }
+-async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+-	if (options.normalizeAttributeValues) attrValue = normalizeAttributeValue(tag, attrName, attrValue, attrs, options);
+-	if (isEventAttribute(attrName, options)) return options.minifyJS(attrValue, true);
++// Ampersands that may start a character reference, also if a custom fragment follows its name
++const referenceAmpersands = /&(?=[#0-9a-zA-Z\s]|<!--)/g;
++
++// References that browsers read in attribute values without the semicolon
++const unterminatedReferences = /&(#[0-9]+|#[xX][0-9a-fA-F]+|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?![=0-9a-zA-Z]));?/g;
++
++function decodeEventHandler(value) {
++	return decodeHTMLStrict(value.replace(unterminatedReferences, '&$1;'));
++}
++
++function escapeEventHandler(value) {
++	return value && value.replace(referenceAmpersands, '&amp;');
++}
++
++async function minifyEventHandler(attrValue, options) {
++	if (options.decodeEntities || !options.minifiesJS) {
++		// With `decodeEntities`, the caller decodes and escapes the value
++		return options.minifyJS(attrValue, true);
++	}
++	// Keep handlers with references other than `&amp;`
++	const rest = attrValue.replace(/&amp;/g, ' ');
++	if (decodeEventHandler(rest) !== rest) {
++		return attrValue;
++	}
++	const code = attrValue.replace(/&amp;/g, '&');
++	const minified = await options.minifyJS(code, true);
++	return minified === code ? attrValue : escapeEventHandler(minified);
++}
++
++async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute) {
++	if (options.normalizeAttributeValues) attrValue = normalizeAttributeValue(tag, attrName, attrValue, attrs, options, eventAttribute);
++	if (eventAttribute) return minifyEventHandler(attrValue, options);
  	else if (attrName === "class") return options.sortClassName ? options.sortClassName(trimWhitespace(attrValue)) : attrValue;
  	else if (attrName === "style") return attrValue ? options.minifyCSS(attrValue, "inline") : attrValue;
 -	else if (isSrcset(attrName, tag)) return attrValue.split(/(\s+,\s*|\s*,\s+)/).map(function(part, i) {
@@ -2257,7 +2439,14 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  		return before + (url && options.minifyURLs(url)) + descriptor + after;
  	}).join("");
  	else if (isUriTypeAttribute(attrName, tag)) return isLinkType(tag, attrs, "canonical") ? attrValue : options.minifyURLs(attrValue);
-@@ -917,12 +1150,12 @@ function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
+@@ -912,17 +1174,17 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+ 	else if (options.customAttrCollapse && options.customAttrCollapse.test(attrName)) return trimWhitespace(attrValue.replace(/ ?[\n\r]+ ?/g, "").replace(/\s{2,}/g, options.conservativeCollapse ? " " : ""));
+ 	return attrValue;
+ }
+-function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
+-	if (isEventAttribute(attrName, options)) return trimWhitespace(attrValue).replace(/^javascript:\s*/i, "");
++function normalizeAttributeValue(tag, attrName, attrValue, attrs, options, eventAttribute) {
++	if (eventAttribute) return trimWhitespace(attrValue).replace(/^javascript:\s*/i, "");
  	else if (attrName === "class") return collapseWhitespaceAll(trimWhitespace(attrValue));
  	else if (attrName === "style") {
  		attrValue = trimWhitespace(attrValue);
@@ -2273,7 +2462,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  		if (match) {
  			url = url.slice(0, -match[0].length);
  			const num = +match[1].slice(0, -1);
-@@ -932,14 +1165,14 @@ function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
+@@ -932,14 +1194,14 @@ function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
  		return url + descriptor;
  	}).join(", ");
  	else if (isMetaViewport(tag, attrs) && attrName === "content") {
@@ -2291,7 +2480,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  	else if (isUriTypeAttribute(attrName, tag) || isNumberTypeAttribute(attrName, tag) || isMediaQuery(tag, attrs, attrName)) return trimWhitespace(attrValue);
  	return attrValue;
  }
-@@ -967,17 +1200,26 @@ function unwrapCSS(text, type) {
+@@ -967,17 +1229,26 @@ function unwrapCSS(text, type) {
  		case "inline":
  			matches = text.match(/^\*\{([\s\S]*)\}$/);
  			break;
@@ -2323,7 +2512,26 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  	return text;
  }
  const optionalStartTags = /* @__PURE__ */ new Set([
-@@ -1327,7 +1569,7 @@ async function processAttribute(attr, attrs, tag, options) {
+@@ -1316,18 +1587,23 @@ function canTrimWhitespace(tag) {
+ async function processAttribute(attr, attrs, tag, options) {
+ 	const attrName = options.name(attr.name);
+ 	let attrValue = attr.value;
+-	if (options.decodeEntities && attrValue) attrValue = decodeHTMLStrict(attrValue);
++	const eventAttribute = attrValue && isEventAttribute(attrName, options);
++	// Keep handlers in which a custom fragment may complete a character reference
++	if (eventAttribute && (options.decodeEntities || options.minifiesJS) && /&(?:amp;)?#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
++		return { attr: attr, name: attrName, value: attrValue };
++	}
++	if (options.decodeEntities && attrValue) attrValue = eventAttribute ? decodeEventHandler(attrValue) : decodeHTMLStrict(attrValue);
+ 	if (options.removeRedundantAttributes && isAttributeRedundant(tag, attrName, attrValue, attrs) || options.removeScriptTypeAttributes && tag === "script" && attrName === "type" && isScriptTypeAttribute(attrValue) && !keepScriptTypeAttribute(attrValue) || options.removeStyleLinkTypeAttributes && (tag === "style" || tag === "link") && attrName === "type" && isStyleLinkTypeAttribute(attrValue)) return;
+-	if (attrValue) attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
++	if (attrValue) attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute);
+ 	if (options.removeEmptyAttributes && canDeleteEmptyAttribute(tag, attrName, attrValue, options)) return;
+-	if (options.decodeEntities && attrValue) attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, "&amp;$1");
++	if (options.decodeEntities && attrValue) attrValue = eventAttribute ? escapeEventHandler(attrValue) : attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, "&amp;$1");
+ 	return {
+ 		attr,
+ 		name: attrName,
  		value: attrValue
  	};
  }
@@ -2332,7 +2540,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  	const attrName = normalized.name;
  	let attrValue = normalized.value;
  	const attr = normalized.attr;
-@@ -1346,6 +1588,7 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, getIgnor
+@@ -1346,6 +1622,7 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, getIgnor
  					attrQuote = (quoted.match(/'/g) || []).length < (quoted.match(/"/g) || []).length ? "'" : "\"";
  				}
  			} else attrQuote = options.quoteCharacter === "'" ? "'" : "\"";
@@ -2340,7 +2548,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  			if (attrQuote === "\"") attrValue = attrValue.replace(/"/g, "&#34;");
  			else attrValue = attrValue.replace(/'/g, "&#39;");
  		}
-@@ -1393,7 +1636,7 @@ const processOptions = (inputOptions) => {
+@@ -1393,7 +1670,7 @@ const processOptions = (inputOptions) => {
  			if (!option) return;
  			const cleanCssOptions = typeof option === "object" ? option : {};
  			options.minifyCSS = async function(text, type) {
@@ -2349,7 +2557,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  					return prefix + quote + options.minifyURLs(url) + quote + suffix;
  				});
  				const inputCSS = wrapCSS(text, type);
-@@ -1416,7 +1659,7 @@ const processOptions = (inputOptions) => {
+@@ -1416,7 +1693,7 @@ const processOptions = (inputOptions) => {
  			};
  			options.minifyJS = async function(text, inline) {
  				const start = text.match(/^\s*<!--.*/);
@@ -2358,7 +2566,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  				terserOptions.parse.bare_returns = inline;
  				try {
  					return (await minify$1(code, terserOptions)).code.replace(/;$/, "");
-@@ -1432,7 +1675,17 @@ const processOptions = (inputOptions) => {
+@@ -1432,7 +1709,17 @@ const processOptions = (inputOptions) => {
  			else if (typeof option !== "object") relateUrlOptions = {};
  			options.minifyURLs = function(text) {
  				try {
@@ -2377,7 +2585,15 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  				} catch (err) {
  					options.log(err);
  					return text;
-@@ -1467,6 +1720,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -1440,6 +1727,7 @@ const processOptions = (inputOptions) => {
+ 			};
+ 		} else options[key] = option;
+ 	});
++	options.minifiesJS = options.minifyJS !== identity;
+ 	return options;
+ };
+ function uniqueId(value) {
+@@ -1467,6 +1755,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
  	async function scan(input) {
  		let currentTag, currentType;
  		await new HTMLParser(input, {
@@ -2385,7 +2601,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  			start: function(tag, attrs) {
  				if (attrChains) {
  					if (!attrChains[tag]) attrChains[tag] = new TokenChain();
-@@ -1519,9 +1773,22 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -1519,9 +1808,22 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
  		};
  	}
  }
@@ -2408,7 +2624,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  	let charsPrevTag;
  	let currentChars = "";
  	let hasChars;
-@@ -1536,7 +1803,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1536,7 +1838,7 @@ async function minifyHTML(value, options, partialMarkup) {
  	let uidIgnore;
  	let uidAttr;
  	let uidPattern;
@@ -2417,7 +2633,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  		if (!uidIgnore) {
  			uidIgnore = uniqueId(value);
  			const pattern = new RegExp("^" + uidIgnore + "([0-9]+)$");
-@@ -1545,60 +1812,80 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1545,60 +1847,80 @@ async function minifyHTML(value, options, partialMarkup) {
  			options.ignoreCustomComments.push(pattern);
  		}
  		const token = "<!--" + uidIgnore + ignoredMarkupChunks.length + "-->";
@@ -2546,7 +2762,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  	}
  	if (options.sortAttributes && typeof options.sortAttributes !== "function" || options.sortClassName && typeof options.sortClassName !== "function") await createSortFns(value, options, uidIgnore, uidAttr);
  	function getIgnoredFragments(str) {
-@@ -1619,19 +1906,29 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1619,19 +1941,29 @@ async function minifyHTML(value, options, partialMarkup) {
  		let index = buffer.length - 1;
  		while (index > 0 && !/^<[^/!]/.test(buffer[index])) index--;
  		buffer.length = Math.max(0, index);
@@ -2579,7 +2795,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  	}
  	function squashTrailingWhitespace(nextTag) {
  		let charsIndex = buffer.length - 1;
-@@ -1647,8 +1944,18 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1647,8 +1979,18 @@ async function minifyHTML(value, options, partialMarkup) {
  		customAttrAssign: options.customAttrAssign,
  		customAttrSurround: options.customAttrSurround,
  		html5: options.html5,
@@ -2600,7 +2816,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  				options = Object.create(options);
  				options.caseSensitive = true;
  				options.keepClosingSlash = true;
-@@ -1681,16 +1988,17 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1681,16 +2023,17 @@ async function minifyHTML(value, options, partialMarkup) {
  			const openTag = "<" + tag;
  			const hasUnarySlash = unarySlash && options.keepClosingSlash;
  			buffer.push(openTag);
@@ -2622,7 +2838,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  				buffer.push(" ");
  				buffer.push.apply(buffer, parts);
  			} else if (optional && optionalStartTags.has(tag)) optionalStartTag = tag;
-@@ -1701,7 +2009,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1701,7 +2044,7 @@ async function minifyHTML(value, options, partialMarkup) {
  			}
  		},
  		end: function(tag, attrs, autoGenerated) {
@@ -2631,7 +2847,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  			tag = options.name(tag);
  			if (options.collapseWhitespace) {
  				if (stackNoTrimWhitespace.length) {
-@@ -1744,7 +2052,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1744,7 +2087,7 @@ async function minifyHTML(value, options, partialMarkup) {
  							if (!prevComment) prevTag = charsPrevTag;
  							if (buffer.length > 1 && (!prevComment || !options.conservativeCollapse && currentChars.endsWith(" "))) {
  								const charsIndex = buffer.length - 2;
@@ -2640,7 +2856,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  									text = trailingSpaces + text;
  									return "";
  								});
-@@ -1766,7 +2074,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1766,7 +2109,11 @@ async function minifyHTML(value, options, partialMarkup) {
  				}
  				if (!stackNoCollapseWhitespace.length && nextTag !== "html" && !(prevTag && nextTag)) text = collapseWhitespace(text, options, false, false, true);
  			}
@@ -2653,7 +2869,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  			if (isExecutableScript(currentTag, currentAttrs)) text = await options.minifyJS(text);
  			if (isStyleSheet(currentTag, currentAttrs)) text = await options.minifyCSS(text);
  			if (options.removeOptionalTags && text) {
-@@ -1787,7 +2099,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1787,7 +2134,7 @@ async function minifyHTML(value, options, partialMarkup) {
  		comment: async function(text, nonStandard) {
  			const prefix = nonStandard ? "<!" : "<!--";
  			const suffix = nonStandard ? ">" : "-->";
@@ -2663,6 +2879,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  				if (isIgnoredComment(text, options)) text = "<!--" + text + "-->";
  				else text = "";
 diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
+index 6457add..3150652 100644
 --- a/dist/htmlminifier.umd.bundle.js
 +++ b/dist/htmlminifier.umd.bundle.js
 @@ -45673,16 +45673,6 @@
@@ -3133,8 +3350,45 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  		});
  		if (collapseAll) str = collapseWhitespaceAll(str);
  		return lineBreakBefore + str + lineBreakAfter;
-@@ -46573,9 +46806,9 @@
- 		if (isEventAttribute(attrName, options)) return options.minifyJS(attrValue, true);
+@@ -46568,14 +46801,43 @@
+ 	function isSrcset(attrName, tag) {
+ 		return attrName === "srcset" && srcsetTags.has(tag);
+ 	}
+-	async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+-		if (options.normalizeAttributeValues) attrValue = normalizeAttributeValue(tag, attrName, attrValue, attrs, options);
+-		if (isEventAttribute(attrName, options)) return options.minifyJS(attrValue, true);
++	// Ampersands that may start a character reference, also if a custom fragment follows its name
++	const referenceAmpersands = /&(?=[#0-9a-zA-Z\s]|<!--)/g;
++
++	// References that browsers read in attribute values without the semicolon
++	const unterminatedReferences = /&(#[0-9]+|#[xX][0-9a-fA-F]+|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?![=0-9a-zA-Z]));?/g;
++
++	function decodeEventHandler(value) {
++		return decodeHTMLStrict(value.replace(unterminatedReferences, '&$1;'));
++	}
++
++	function escapeEventHandler(value) {
++		return value && value.replace(referenceAmpersands, '&amp;');
++	}
++
++	async function minifyEventHandler(attrValue, options) {
++		if (options.decodeEntities || !options.minifiesJS) {
++			// With `decodeEntities`, the caller decodes and escapes the value
++			return options.minifyJS(attrValue, true);
++		}
++		// Keep handlers with references other than `&amp;`
++		const rest = attrValue.replace(/&amp;/g, ' ');
++		if (decodeEventHandler(rest) !== rest) {
++			return attrValue;
++		}
++		const code = attrValue.replace(/&amp;/g, '&');
++		const minified = await options.minifyJS(code, true);
++		return minified === code ? attrValue : escapeEventHandler(minified);
++	}
++
++	async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute) {
++		if (options.normalizeAttributeValues) attrValue = normalizeAttributeValue(tag, attrName, attrValue, attrs, options, eventAttribute);
++		if (eventAttribute) return minifyEventHandler(attrValue, options);
  		else if (attrName === "class") return options.sortClassName ? options.sortClassName(trimWhitespace(attrValue)) : attrValue;
  		else if (attrName === "style") return attrValue ? options.minifyCSS(attrValue, "inline") : attrValue;
 -		else if (isSrcset(attrName, tag)) return attrValue.split(/(\s+,\s*|\s*,\s+)/).map(function(part, i) {
@@ -3145,7 +3399,14 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  			return before + (url && options.minifyURLs(url)) + descriptor + after;
  		}).join("");
  		else if (isUriTypeAttribute(attrName, tag)) return isLinkType(tag, attrs, "canonical") ? attrValue : options.minifyURLs(attrValue);
-@@ -46588,12 +46821,12 @@
+@@ -46583,17 +46845,17 @@
+ 		else if (options.customAttrCollapse && options.customAttrCollapse.test(attrName)) return trimWhitespace(attrValue.replace(/ ?[\n\r]+ ?/g, "").replace(/\s{2,}/g, options.conservativeCollapse ? " " : ""));
+ 		return attrValue;
+ 	}
+-	function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
+-		if (isEventAttribute(attrName, options)) return trimWhitespace(attrValue).replace(/^javascript:\s*/i, "");
++	function normalizeAttributeValue(tag, attrName, attrValue, attrs, options, eventAttribute) {
++		if (eventAttribute) return trimWhitespace(attrValue).replace(/^javascript:\s*/i, "");
  		else if (attrName === "class") return collapseWhitespaceAll(trimWhitespace(attrValue));
  		else if (attrName === "style") {
  			attrValue = trimWhitespace(attrValue);
@@ -3161,7 +3422,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  			if (match) {
  				url = url.slice(0, -match[0].length);
  				const num = +match[1].slice(0, -1);
-@@ -46603,14 +46836,14 @@
+@@ -46603,14 +46865,14 @@
  			return url + descriptor;
  		}).join(", ");
  		else if (isMetaViewport(tag, attrs) && attrName === "content") {
@@ -3179,7 +3440,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  		else if (isUriTypeAttribute(attrName, tag) || isNumberTypeAttribute(attrName, tag) || isMediaQuery(tag, attrs, attrName)) return trimWhitespace(attrValue);
  		return attrValue;
  	}
-@@ -46638,17 +46871,26 @@
+@@ -46638,17 +46900,26 @@
  			case "inline":
  				matches = text.match(/^\*\{([\s\S]*)\}$/);
  				break;
@@ -3211,7 +3472,26 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  		return text;
  	}
  	const optionalStartTags = /* @__PURE__ */ new Set([
-@@ -46998,7 +47240,7 @@
+@@ -46987,18 +47258,23 @@
+ 	async function processAttribute(attr, attrs, tag, options) {
+ 		const attrName = options.name(attr.name);
+ 		let attrValue = attr.value;
+-		if (options.decodeEntities && attrValue) attrValue = decodeHTMLStrict(attrValue);
++		const eventAttribute = attrValue && isEventAttribute(attrName, options);
++		// Keep handlers in which a custom fragment may complete a character reference
++		if (eventAttribute && (options.decodeEntities || options.minifiesJS) && /&(?:amp;)?#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
++			return { attr: attr, name: attrName, value: attrValue };
++		}
++		if (options.decodeEntities && attrValue) attrValue = eventAttribute ? decodeEventHandler(attrValue) : decodeHTMLStrict(attrValue);
+ 		if (options.removeRedundantAttributes && isAttributeRedundant(tag, attrName, attrValue, attrs) || options.removeScriptTypeAttributes && tag === "script" && attrName === "type" && isScriptTypeAttribute(attrValue) && !keepScriptTypeAttribute(attrValue) || options.removeStyleLinkTypeAttributes && (tag === "style" || tag === "link") && attrName === "type" && isStyleLinkTypeAttribute(attrValue)) return;
+-		if (attrValue) attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
++		if (attrValue) attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute);
+ 		if (options.removeEmptyAttributes && canDeleteEmptyAttribute(tag, attrName, attrValue, options)) return;
+-		if (options.decodeEntities && attrValue) attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, "&amp;$1");
++		if (options.decodeEntities && attrValue) attrValue = eventAttribute ? escapeEventHandler(attrValue) : attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, "&amp;$1");
+ 		return {
+ 			attr,
+ 			name: attrName,
  			value: attrValue
  		};
  	}
@@ -3220,7 +3500,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  		const attrName = normalized.name;
  		let attrValue = normalized.value;
  		const attr = normalized.attr;
-@@ -47017,6 +47259,7 @@
+@@ -47017,6 +47293,7 @@
  						attrQuote = (quoted.match(/'/g) || []).length < (quoted.match(/"/g) || []).length ? "'" : "\"";
  					}
  				} else attrQuote = options.quoteCharacter === "'" ? "'" : "\"";
@@ -3228,7 +3508,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  				if (attrQuote === "\"") attrValue = attrValue.replace(/"/g, "&#34;");
  				else attrValue = attrValue.replace(/'/g, "&#39;");
  			}
-@@ -47064,7 +47307,7 @@
+@@ -47064,7 +47341,7 @@
  				if (!option) return;
  				const cleanCssOptions = typeof option === "object" ? option : {};
  				options.minifyCSS = async function(text, type) {
@@ -3237,7 +3517,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  						return prefix + quote + options.minifyURLs(url) + quote + suffix;
  					});
  					const inputCSS = wrapCSS(text, type);
-@@ -47087,7 +47330,7 @@
+@@ -47087,7 +47364,7 @@
  				};
  				options.minifyJS = async function(text, inline) {
  					const start = text.match(/^\s*<!--.*/);
@@ -3246,7 +3526,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  					terserOptions.parse.bare_returns = inline;
  					try {
  						return (await minify$1(code, terserOptions)).code.replace(/;$/, "");
-@@ -47103,7 +47346,17 @@
+@@ -47103,7 +47380,17 @@
  				else if (typeof option !== "object") relateUrlOptions = {};
  				options.minifyURLs = function(text) {
  					try {
@@ -3265,7 +3545,15 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  					} catch (err) {
  						options.log(err);
  						return text;
-@@ -47138,6 +47391,7 @@
+@@ -47111,6 +47398,7 @@
+ 				};
+ 			} else options[key] = option;
+ 		});
++		options.minifiesJS = options.minifyJS !== identity;
+ 		return options;
+ 	};
+ 	function uniqueId(value) {
+@@ -47138,6 +47426,7 @@
  		async function scan(input) {
  			let currentTag, currentType;
  			await new HTMLParser(input, {
@@ -3273,7 +3561,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  				start: function(tag, attrs) {
  					if (attrChains) {
  						if (!attrChains[tag]) attrChains[tag] = new TokenChain();
-@@ -47190,9 +47444,22 @@
+@@ -47190,9 +47479,22 @@
  			};
  		}
  	}
@@ -3296,7 +3584,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  		let charsPrevTag;
  		let currentChars = "";
  		let hasChars;
-@@ -47207,7 +47474,7 @@
+@@ -47207,7 +47509,7 @@
  		let uidIgnore;
  		let uidAttr;
  		let uidPattern;
@@ -3305,7 +3593,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  			if (!uidIgnore) {
  				uidIgnore = uniqueId(value);
  				const pattern = new RegExp("^" + uidIgnore + "([0-9]+)$");
-@@ -47216,60 +47483,80 @@
+@@ -47216,60 +47518,80 @@
  				options.ignoreCustomComments.push(pattern);
  			}
  			const token = "<!--" + uidIgnore + ignoredMarkupChunks.length + "-->";
@@ -3434,7 +3722,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  		}
  		if (options.sortAttributes && typeof options.sortAttributes !== "function" || options.sortClassName && typeof options.sortClassName !== "function") await createSortFns(value, options, uidIgnore, uidAttr);
  		function getIgnoredFragments(str) {
-@@ -47290,19 +47577,29 @@
+@@ -47290,19 +47612,29 @@
  			let index = buffer.length - 1;
  			while (index > 0 && !/^<[^/!]/.test(buffer[index])) index--;
  			buffer.length = Math.max(0, index);
@@ -3467,7 +3755,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  		}
  		function squashTrailingWhitespace(nextTag) {
  			let charsIndex = buffer.length - 1;
-@@ -47318,8 +47615,18 @@
+@@ -47318,8 +47650,18 @@
  			customAttrAssign: options.customAttrAssign,
  			customAttrSurround: options.customAttrSurround,
  			html5: options.html5,
@@ -3488,7 +3776,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  					options = Object.create(options);
  					options.caseSensitive = true;
  					options.keepClosingSlash = true;
-@@ -47352,16 +47659,17 @@
+@@ -47352,16 +47694,17 @@
  				const openTag = "<" + tag;
  				const hasUnarySlash = unarySlash && options.keepClosingSlash;
  				buffer.push(openTag);
@@ -3510,7 +3798,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  					buffer.push(" ");
  					buffer.push.apply(buffer, parts);
  				} else if (optional && optionalStartTags.has(tag)) optionalStartTag = tag;
-@@ -47372,7 +47680,7 @@
+@@ -47372,7 +47715,7 @@
  				}
  			},
  			end: function(tag, attrs, autoGenerated) {
@@ -3519,7 +3807,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  				tag = options.name(tag);
  				if (options.collapseWhitespace) {
  					if (stackNoTrimWhitespace.length) {
-@@ -47415,7 +47723,7 @@
+@@ -47415,7 +47758,7 @@
  								if (!prevComment) prevTag = charsPrevTag;
  								if (buffer.length > 1 && (!prevComment || !options.conservativeCollapse && currentChars.endsWith(" "))) {
  									const charsIndex = buffer.length - 2;
@@ -3528,7 +3816,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  										text = trailingSpaces + text;
  										return "";
  									});
-@@ -47437,7 +47745,11 @@
+@@ -47437,7 +47780,11 @@
  					}
  					if (!stackNoCollapseWhitespace.length && nextTag !== "html" && !(prevTag && nextTag)) text = collapseWhitespace(text, options, false, false, true);
  				}
@@ -3541,7 +3829,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  				if (isExecutableScript(currentTag, currentAttrs)) text = await options.minifyJS(text);
  				if (isStyleSheet(currentTag, currentAttrs)) text = await options.minifyCSS(text);
  				if (options.removeOptionalTags && text) {
-@@ -47458,7 +47770,7 @@
+@@ -47458,7 +47805,7 @@
  			comment: async function(text, nonStandard) {
  				const prefix = nonStandard ? "<!" : "<!--";
  				const suffix = nonStandard ? ">" : "-->";
@@ -3553,6 +3841,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
 diff --git a/dist/htmlminifier.umd.bundle.min.js b/dist/htmlminifier.umd.bundle.min.js
 deleted file mode 100644
 diff --git a/src/htmlminifier.js b/src/htmlminifier.js
+index ab90d48..a0df5a0 100644
 --- a/src/htmlminifier.js
 +++ b/src/htmlminifier.js
 @@ -192,8 +192,84 @@ import { replaceAsync } from './utils.js';
@@ -3681,7 +3970,54 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
      });
    }
  
-@@ -451,13 +527,13 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+@@ -437,13 +513,42 @@ function isSrcset(attrName, tag) {
+   return attrName === 'srcset' && srcsetTags.has(tag);
+ }
+ 
+-async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
++// Ampersands that may start a character reference, also if a custom fragment follows its name
++const referenceAmpersands = /&(?=[#0-9a-zA-Z\s]|<!--)/g;
++
++// References that browsers read in attribute values without the semicolon
++const unterminatedReferences = /&(#[0-9]+|#[xX][0-9a-fA-F]+|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?![=0-9a-zA-Z]));?/g;
++
++function decodeEventHandler(value) {
++  return decodeHTMLStrict(value.replace(unterminatedReferences, '&$1;'));
++}
++
++function escapeEventHandler(value) {
++  return value && value.replace(referenceAmpersands, '&amp;');
++}
++
++async function minifyEventHandler(attrValue, options) {
++  if (options.decodeEntities || !options.minifiesJS) {
++    // With `decodeEntities`, the caller decodes and escapes the value
++    return options.minifyJS(attrValue, true);
++  }
++  // Keep handlers with references other than `&amp;`
++  const rest = attrValue.replace(/&amp;/g, ' ');
++  if (decodeEventHandler(rest) !== rest) {
++    return attrValue;
++  }
++  const code = attrValue.replace(/&amp;/g, '&');
++  const minified = await options.minifyJS(code, true);
++  return minified === code ? attrValue : escapeEventHandler(minified);
++}
++
++async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute) {
+   if (options.normalizeAttributeValues) {
+-    attrValue = normalizeAttributeValue(tag, attrName, attrValue, attrs, options);
++    attrValue = normalizeAttributeValue(tag, attrName, attrValue, attrs, options, eventAttribute);
+   }
+ 
+-  if (isEventAttribute(attrName, options)) {
+-    return options.minifyJS(attrValue, true);
++  if (eventAttribute) {
++    return minifyEventHandler(attrValue, options);
+   } else if (attrName === 'class') {
+     return options.sortClassName ? options.sortClassName(trimWhitespace(attrValue)) : attrValue;
+   } else if (attrName === 'style') {
+@@ -451,13 +556,13 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
    } else if (isSrcset(attrName, tag)) {
      // Minify each candidate's URL, keeping separators, descriptors and white space as they are
      return attrValue
@@ -3697,7 +4033,17 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
          );
          return before + (url && options.minifyURLs(url)) + descriptor + after;
        })
-@@ -483,17 +559,17 @@ function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
+@@ -475,25 +580,25 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+ }
+ 
+ // Rewrites a value into an equivalent canonical form (e.g. trims and collapses insignificant white space)
+-function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
+-  if (isEventAttribute(attrName, options)) {
++function normalizeAttributeValue(tag, attrName, attrValue, attrs, options, eventAttribute) {
++  if (eventAttribute) {
+     return trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
+   } else if (attrName === 'class') {
+     return collapseWhitespaceAll(trimWhitespace(attrValue));
    } else if (attrName === 'style') {
      attrValue = trimWhitespace(attrValue);
      if (attrValue.endsWith(';') && !/&#?[0-9a-zA-Z]+;$/.test(attrValue)) {
@@ -3718,7 +4064,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
          if (match) {
            url = url.slice(0, -match[0].length);
            const num = +match[1].slice(0, -1);
-@@ -510,11 +586,11 @@ function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
+@@ -510,11 +615,11 @@ function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
      // including next to ; which not every browser accepts as a separator.
      // A lone tab marks an ignored custom fragment and has to stay as it is.
      attrValue = trimWhitespace(
@@ -3732,7 +4078,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
        // "0.90000" -> "0.9"
        // "1.0" -> "1"
        // "1.0001" -> "1.0001" (unchanged)
-@@ -523,7 +599,7 @@ function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
+@@ -523,7 +628,7 @@ function normalizeAttributeValue(tag, attrName, attrValue, attrs, options) {
    } else if (isContentSecurityPolicy(tag, attrs) && attrName.toLowerCase() === 'content') {
      return collapseWhitespaceAll(attrValue);
    } else if (tag === 'script' && attrName === 'type') {
@@ -3741,7 +4087,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
    } else if (
      isUriTypeAttribute(attrName, tag) ||
      isNumberTypeAttribute(attrName, tag) ||
-@@ -580,28 +656,42 @@ function unwrapCSS(text, type) {
+@@ -580,28 +685,42 @@ function unwrapCSS(text, type) {
        matches = text.match(/^\*\{([\s\S]*)\}$/);
        break;
      case 'media':
@@ -3789,7 +4135,41 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
      }
    }
    return text;
-@@ -800,7 +890,7 @@ async function processAttribute(attr, attrs, tag, options) {
+@@ -761,9 +880,14 @@ function canTrimWhitespace(tag) {
+ async function processAttribute(attr, attrs, tag, options) {
+   const attrName = options.name(attr.name);
+   let attrValue = attr.value;
++  const eventAttribute = attrValue && isEventAttribute(attrName, options);
+ 
++  // Keep handlers in which a custom fragment may complete a character reference
++  if (eventAttribute && (options.decodeEntities || options.minifiesJS) && /&(?:amp;)?#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
++    return { attr: attr, name: attrName, value: attrValue };
++  }
+   if (options.decodeEntities && attrValue) {
+-    attrValue = decodeHTMLStrict(attrValue);
++    attrValue = eventAttribute ? decodeEventHandler(attrValue) : decodeHTMLStrict(attrValue);
+   }
+ 
+   if (
+@@ -782,7 +906,7 @@ async function processAttribute(attr, attrs, tag, options) {
+   }
+ 
+   if (attrValue) {
+-    attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
++    attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute);
+   }
+ 
+   if (options.removeEmptyAttributes && canDeleteEmptyAttribute(tag, attrName, attrValue, options)) {
+@@ -790,7 +914,7 @@ async function processAttribute(attr, attrs, tag, options) {
+   }
+ 
+   if (options.decodeEntities && attrValue) {
+-    attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
++    attrValue = eventAttribute ? escapeEventHandler(attrValue) : attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
+   }
+ 
+   return {
+@@ -800,7 +924,7 @@ async function processAttribute(attr, attrs, tag, options) {
    };
  }
  
@@ -3798,7 +4178,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
    const attrName = normalized.name;
    let attrValue = normalized.value;
    const attr = normalized.attr;
-@@ -831,6 +921,10 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, getIgnor
+@@ -831,6 +955,10 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, getIgnor
        } else {
          attrQuote = options.quoteCharacter === "'" ? "'" : '"';
        }
@@ -3809,7 +4189,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
        if (attrQuote === '"') {
          attrValue = attrValue.replace(/"/g, '&#34;');
        } else {
-@@ -909,7 +1003,7 @@ const processOptions = (inputOptions) => {
+@@ -909,7 +1037,7 @@ const processOptions = (inputOptions) => {
        const cleanCssOptions = typeof option === 'object' ? option : {};
  
        options.minifyCSS = async function (text, type) {
@@ -3818,7 +4198,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
            return prefix + quote + options.minifyURLs(url) + quote + suffix;
          });
  
-@@ -941,7 +1035,7 @@ const processOptions = (inputOptions) => {
+@@ -941,7 +1069,7 @@ const processOptions = (inputOptions) => {
  
        options.minifyJS = async function (text, inline) {
          const start = text.match(/^\s*<!--.*/);
@@ -3827,7 +4207,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
  
          terserOptions.parse.bare_returns = inline;
  
-@@ -968,7 +1062,27 @@ const processOptions = (inputOptions) => {
+@@ -968,7 +1096,27 @@ const processOptions = (inputOptions) => {
  
        options.minifyURLs = function (text) {
          try {
@@ -3856,7 +4236,15 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
          } catch (err) {
            options.log(err);
            return text;
-@@ -1014,6 +1128,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -978,6 +1126,7 @@ const processOptions = (inputOptions) => {
+       options[key] = option;
+     }
+   });
++  options.minifiesJS = options.minifyJS !== identity;
+   return options;
+ };
+ 
+@@ -1014,6 +1163,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
    async function scan(input) {
      let currentTag, currentType;
      const parser = new HTMLParser(input, {
@@ -3864,7 +4252,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
        start: function (tag, attrs) {
          if (attrChains) {
            if (!attrChains[tag]) {
-@@ -1085,12 +1200,37 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -1085,12 +1235,37 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
    }
  }
  
@@ -3902,7 +4290,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
    let charsPrevTag;
    let currentChars = '';
    let hasChars;
-@@ -1106,11 +1246,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1106,11 +1281,7 @@ async function minifyHTML(value, options, partialMarkup) {
    let uidAttr;
    let uidPattern;
  
@@ -3915,7 +4303,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
      if (!uidIgnore) {
        uidIgnore = uniqueId(value);
        const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
-@@ -1122,20 +1258,31 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1122,20 +1293,31 @@ async function minifyHTML(value, options, partialMarkup) {
        options.ignoreCustomComments.push(pattern);
      }
      const token = '<!--' + uidIgnore + ignoredMarkupChunks.length + '-->';
@@ -3951,7 +4339,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
  
          if (options.minifyCSS) {
            options.minifyCSS = (function (fn) {
-@@ -1168,6 +1315,10 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1168,6 +1350,10 @@ async function minifyHTML(value, options, partialMarkup) {
          if (options.minifyJS) {
            options.minifyJS = (function (fn) {
              return function (text, type) {
@@ -3962,7 +4350,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
                return fn(
                  text.replace(uidPattern, function (match, prefix, index) {
                    const chunks = ignoredCustomMarkupChunks[+index];
-@@ -1190,6 +1341,30 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1190,6 +1376,30 @@ async function minifyHTML(value, options, partialMarkup) {
      });
    }
  
@@ -3993,7 +4381,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
    if (
      (options.sortAttributes && typeof options.sortAttributes !== 'function') ||
      (options.sortClassName && typeof options.sortClassName !== 'function')
-@@ -1222,6 +1397,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1222,6 +1432,7 @@ async function minifyHTML(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -4001,7 +4389,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
    }
  
    function removeEndTag() {
-@@ -1230,19 +1406,32 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1230,19 +1441,32 @@ async function minifyHTML(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -4041,7 +4429,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
    }
  
    // look for trailing whitespaces from previously processed text
-@@ -1265,9 +1454,22 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1265,9 +1489,22 @@ async function minifyHTML(value, options, partialMarkup) {
      customAttrAssign: options.customAttrAssign,
      customAttrSurround: options.customAttrSurround,
      html5: options.html5,
@@ -4066,7 +4454,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
          options = Object.create(options);
          options.caseSensitive = true;
          options.keepClosingSlash = true;
-@@ -1324,19 +1526,22 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1324,19 +1561,22 @@ async function minifyHTML(value, options, partialMarkup) {
  
        buffer.push(openTag);
  
@@ -4093,7 +4481,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
          buffer.push(' ');
          buffer.push.apply(buffer, parts);
        } else if (optional && optionalStartTags.has(tag)) {
-@@ -1352,7 +1557,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1352,7 +1592,7 @@ async function minifyHTML(value, options, partialMarkup) {
        }
      },
      end: function (tag, attrs, autoGenerated) {
@@ -4102,7 +4490,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
          options = Object.getPrototypeOf(options);
        }
        tag = options.name(tag);
-@@ -1439,7 +1644,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1439,7 +1679,7 @@ async function minifyHTML(value, options, partialMarkup) {
                  (!prevComment || (!options.conservativeCollapse && currentChars.endsWith(' ')))
                ) {
                  const charsIndex = buffer.length - 2;
@@ -4111,7 +4499,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
                    text = trailingSpaces + text;
                    return '';
                  });
-@@ -1473,7 +1678,12 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1473,7 +1713,12 @@ async function minifyHTML(value, options, partialMarkup) {
          }
        }
        if (options.processScripts && specialContentTags.has(currentTag)) {
@@ -4125,7 +4513,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
        }
        if (isExecutableScript(currentTag, currentAttrs)) {
          text = await options.minifyJS(text);
-@@ -1524,7 +1734,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1524,7 +1769,7 @@ async function minifyHTML(value, options, partialMarkup) {
        const prefix = nonStandard ? '<!' : '<!--';
        const suffix = nonStandard ? '>' : '-->';
        if (isConditionalComment(text)) {
