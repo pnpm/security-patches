@@ -72,6 +72,53 @@ index 4d7843a..325c036 100644
        // last name in the field
        if(n == names.length - 1) {
          // more than one value, so convert into an array
+diff --git a/lib/tls.js b/lib/tls.js
+index fadfd64..0a103dd 100644
+--- a/lib/tls.js
++++ b/lib/tls.js
+@@ -1068,6 +1068,12 @@ tls.handleClientHello = function(c, record, length) {
+       // if session version is incompatible with client version, do not resume
+       session = null;
+       sessionId = '';
++    } else if(c.verifyClient === true && session.clientVerified !== true) {
++      // this server requires a client certificate, but the session was
++      // established without one; keep it for servers that don't
++      c.sessionCache.setSession(session.id, session);
++      session = null;
++      sessionId = '';
+     }
+   }
+ 
+@@ -1084,6 +1090,7 @@ tls.handleClientHello = function(c, record, length) {
+     // use version and security parameters from resumed session
+     c.version = c.session.version = session.version;
+     c.session.sp = session.sp;
++    c.session.clientVerified = session.clientVerified;
+   } else {
+     // use highest compatible minor version
+     var version;
+@@ -4121,11 +4128,19 @@ tls.createConnection = function(options) {
+   c.close = function(clearFail) {
+     // save session if connection didn't fail
+     if(!c.fail && c.sessionCache && c.session) {
+-      // only need to preserve session ID, version, and security params
++      // a resumed session has no peer certificate
++      var clientVerified = c.session.resuming ?
++        c.session.clientVerified === true : !!c.peerCertificate;
++      if(c.entity !== tls.ConnectionEnd.server) {
++        clientVerified = false;
++      }
++      // only need to preserve session ID, version, security params, and
++      // whether the client sent a certificate
+       var session = {
+         id: c.session.id,
+         version: c.session.version,
+-        sp: c.session.sp
++        sp: c.session.sp,
++        clientVerified: clientVerified
+       };
+       session.sp.keys = null;
+       c.sessionCache.setSession(session.id, session);
 diff --git a/lib/util.js b/lib/util.js
 index db2341a..724e4ba 100644
 --- a/lib/util.js
@@ -194,10 +241,66 @@ index 7c67917..f4a059d 100644
      throw new Error('Invalid key generation algorithm: ' + algorithm);
    }
 diff --git a/lib/x509.js b/lib/x509.js
-index 2877810..d1bfe36 100644
+index 2877810..f63d6ab 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
-@@ -2995,7 +2995,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -334,7 +334,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.hashAlgorithm.AlgorithmIdentifier',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.SEQUENCE,
++      type: asn1.Type.SEQUENCE,
+       constructed: true,
+       optional: true,
+       value: [{
+@@ -354,7 +354,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.maskGenAlgorithm.AlgorithmIdentifier',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.SEQUENCE,
++      type: asn1.Type.SEQUENCE,
+       constructed: true,
+       optional: true,
+       value: [{
+@@ -386,7 +386,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.saltLength.saltLength',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.INTEGER,
++      type: asn1.Type.INTEGER,
+       constructed: false,
+       capture: 'saltLength'
+     }]
+@@ -398,7 +398,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.trailer.trailer',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.INTEGER,
++      type: asn1.Type.INTEGER,
+       constructed: false,
+       capture: 'trailer'
+     }]
+@@ -1501,12 +1501,16 @@ pki.certificateExtensionFromAsn1 = function(ext) {
+   var e = {};
+   e.id = asn1.derToOid(ext.value[0].value);
+   e.critical = false;
++  var extnValue = ext.value[1];
+   if(ext.value[1].type === asn1.Type.BOOLEAN) {
+     e.critical = (ext.value[1].value.charCodeAt(0) !== 0x00);
+-    e.value = ext.value[2].value;
+-  } else {
+-    e.value = ext.value[1].value;
++    extnValue = ext.value[2];
+   }
++  if(!extnValue || extnValue.tagClass !== asn1.Class.UNIVERSAL ||
++    extnValue.type !== asn1.Type.OCTETSTRING || extnValue.constructed) {
++    throw new Error('Extension value is not an OCTET STRING.');
++  }
++  e.value = extnValue.value;
+   // if the oid is known, get its name
+   if(e.id in oids) {
+     e.name = oids[e.id];
+@@ -2995,7 +2999,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
      7. The other steps in the algorithm for basic path processing involve
         handling the policy extension which is not presently supported in this
         implementation. Instead, if a critical policy extension is found, the
@@ -207,7 +310,7 @@ index 2877810..d1bfe36 100644
      8. If the certificate is not the first or if its the only certificate in
         the chain (having no parent from the CA store or is self-signed) and it
         has a critical key usage extension, verify that the keyCertSign bit is
-@@ -3125,22 +3126,34 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3125,22 +3130,34 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
  
      // 6. TODO: check names against excluded names tree
  
@@ -244,50 +347,31 @@ index 2877810..d1bfe36 100644
        }
      }
  
-diff --git a/lib/tls.js b/lib/tls.js
-index fadfd64..0a103dd 100644
---- a/lib/tls.js
-+++ b/lib/tls.js
-@@ -1068,6 +1068,12 @@ tls.handleClientHello = function(c, record, length) {
-       // if session version is incompatible with client version, do not resume
-       session = null;
-       sessionId = '';
-+    } else if(c.verifyClient === true && session.clientVerified !== true) {
-+      // this server requires a client certificate, but the session was
-+      // established without one; keep it for servers that don't
-+      c.sessionCache.setSession(session.id, session);
-+      session = null;
-+      sessionId = '';
-     }
-   }
- 
-@@ -1084,6 +1090,7 @@ tls.handleClientHello = function(c, record, length) {
-     // use version and security parameters from resumed session
-     c.version = c.session.version = session.version;
-     c.session.sp = session.sp;
-+    c.session.clientVerified = session.clientVerified;
-   } else {
-     // use highest compatible minor version
-     var version;
-@@ -4121,11 +4128,19 @@ tls.createConnection = function(options) {
-   c.close = function(clearFail) {
-     // save session if connection didn't fail
-     if(!c.fail && c.sessionCache && c.session) {
--      // only need to preserve session ID, version, and security params
-+      // a resumed session has no peer certificate
-+      var clientVerified = c.session.resuming ?
-+        c.session.clientVerified === true : !!c.peerCertificate;
-+      if(c.entity !== tls.ConnectionEnd.server) {
-+        clientVerified = false;
+diff --git a/lib/pkcs12.js b/lib/pkcs12.js
+index cd06c49..c35b4f0 100644
+--- a/lib/pkcs12.js
++++ b/lib/pkcs12.js
+@@ -261,7 +261,7 @@ var certBagValidator = {
+     value: [{
+       name: 'CertBag.certValue[0]',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.OCTETSTRING,
++      type: asn1.Type.OCTETSTRING,
+       constructed: false,
+       capture: 'cert'
+     }]
+@@ -498,7 +498,13 @@ function _decodePkcs7Data(data) {
+   if(data.composed || data.constructed) {
+     var value = forge.util.createBuffer();
+     for(var i = 0; i < data.value.length; ++i) {
+-      value.putBytes(data.value[i].value);
++      // X.690 8.7.3.2: each chunk is itself an OCTET STRING
++      var chunk = data.value[i];
++      if(chunk.tagClass !== asn1.Class.UNIVERSAL ||
++        chunk.type !== asn1.Type.OCTETSTRING || chunk.constructed) {
++        throw new Error('PKCS#7 Data chunk is not an OCTET STRING.');
 +      }
-+      // only need to preserve session ID, version, security params, and
-+      // whether the client sent a certificate
-       var session = {
-         id: c.session.id,
-         version: c.session.version,
--        sp: c.session.sp
-+        sp: c.session.sp,
-+        clientVerified: clientVerified
-       };
-       session.sp.keys = null;
-       c.sessionCache.setSession(session.id, session);
++      value.putBytes(chunk.value);
+     }
+     data.composed = data.constructed = false;
+     data.value = value.getBytes();
