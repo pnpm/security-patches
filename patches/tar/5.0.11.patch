@@ -1,0 +1,106 @@
+diff --git a/lib/parse.js b/lib/parse.js
+index d9a49ad..998c6d0 100644
+--- a/lib/parse.js
++++ b/lib/parse.js
+@@ -127,6 +127,7 @@ module.exports = warner(class Parser extends EE {
+     try {
+       header = new Header(chunk, position, this[EX], this[GEX])
+     } catch (er) {
++      this[EX] = null
+       return this.warn('TAR_ENTRY_INVALID', er)
+     }
+ 
+@@ -143,18 +144,31 @@ module.exports = warner(class Parser extends EE {
+       }
+     } else {
+       this[SAW_NULL_BLOCK] = false
+-      if (!header.cksumValid)
++      if (!header.cksumValid) {
++        this[EX] = null
+         this.warn('TAR_ENTRY_INVALID', 'checksum failure', {header})
+-      else if (!header.path)
+-        this.warn('TAR_ENTRY_INVALID', 'path is required', {header})
+-      else {
+-        const type = header.type
+-        if (/^(Symbolic)?Link$/.test(type) && !header.linkpath)
+-          this.warn('TAR_ENTRY_INVALID', 'linkpath required', {header})
+-        else if (!/^(Symbolic)?Link$/.test(type) && header.linkpath)
+-          this.warn('TAR_ENTRY_INVALID', 'linkpath forbidden', {header})
+-        else {
+-          const entry = this[WRITEENTRY] = new Entry(header, this[EX], this[GEX])
++      } else {
++        const entry = new Entry(header, this[EX], this[GEX])
++        // Other tar programs do not use the name of a meta entry.
++        // The target of a link can be in a PAX header or a GNU long name.
++        const invalid = !entry.path && !entry.meta ? 'path is required'
++          : /^(Symbolic)?Link$/.test(entry.type) && !entry.linkpath
++            ? 'linkpath required'
++            : null
++        if (invalid) {
++          // The pending PAX fields and GNU long names described this
++          // header, so the next header does not get them. The body is
++          // skipped, and does not make the archive valid.
++          this[EX] = null
++          if (entry.remain > 0) {
++            entry.ignore = true
++            this[WRITEENTRY] = entry
++            this[STATE] = 'ignore'
++            entry.resume()
++          }
++          this.warn('TAR_ENTRY_INVALID', invalid, {header})
++        } else {
++          this[WRITEENTRY] = entry
+ 
+           // we do this for meta & ignored entries as well, because they
+           // are still valid tar, or else we wouldn't know to ignore them
+diff --git a/lib/pax.js b/lib/pax.js
+index 214a459..c1d1cad 100644
+--- a/lib/pax.js
++++ b/lib/pax.js
+@@ -109,7 +109,15 @@ class Pax {
+   }
+ }
+ 
+-Pax.parse = (string, ex, g) => new Pax(merge(parseKV(string), ex), g)
++Pax.parse = (string, ex, g) => {
++  const kv = merge(parseKV(string), ex)
++  const pax = new Pax(kv, g)
++  // An empty linkpath record replaces the other targets of the link.
++  if (!g && kv.linkpath === '') {
++    pax.linkpath = ''
++  }
++  return pax
++}
+ 
+ const merge = (a, b) =>
+   b ? Object.keys(a).reduce((s, k) => (s[k] = a[k], s), b) : a
+@@ -137,7 +145,7 @@ const parseKVLine = (set, line) => {
+   const v = kv.join('=')
+   set[k] = /^([A-Z]+\.)?([mac]|birth|creation)time$/.test(k)
+     ?  new Date(v * 1000)
+-    : /^[0-9]+$/.test(v) ? +v
++    : /^[0-9]+$/.test(v) && k !== 'path' && k !== 'linkpath' ? +v
+     : v
+   return set
+ }
+diff --git a/lib/read-entry.js b/lib/read-entry.js
+index 6ea3135..a00f2de 100644
+--- a/lib/read-entry.js
++++ b/lib/read-entry.js
+@@ -66,6 +66,16 @@ module.exports = class ReadEntry extends MiniPass {
+ 
+     if (ex) this[SLURP](ex)
+     if (gex) this[SLURP](gex, true)
++
++    // The linkpath of a global header does not replace that of this entry.
++    if (ex && ex.linkpath !== null && ex.linkpath !== undefined) {
++      this.linkpath = normPath(ex.linkpath)
++    }
++    // Only a link has a linkpath. Other tar programs do not use the
++    // link name of an entry of a different type.
++    if (this.linkpath && this.type !== 'Link' && this.type !== 'SymbolicLink') {
++      this.linkpath = ''
++    }
+   }
+ 
+   write (data) {

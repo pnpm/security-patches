@@ -1,5 +1,5 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index 94e5304..43adc10 100644
+index 94e5304..eee076c 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
 @@ -27,6 +27,7 @@ const Yallist = require('yallist')
@@ -36,7 +36,15 @@ index 94e5304..43adc10 100644
  
      this.on('end', () => this[CLOSESTREAM]())
  
-@@ -161,6 +167,14 @@ module.exports = warner(class Parser extends EE {
+@@ -144,6 +150,7 @@ module.exports = warner(class Parser extends EE {
+     try {
+       header = new Header(chunk, position, this[EX], this[GEX])
+     } catch (er) {
++      this[EX] = null
+       return this.warn('TAR_ENTRY_INVALID', er)
+     }
+ 
+@@ -161,18 +168,39 @@ module.exports = warner(class Parser extends EE {
        }
      } else {
        this[SAW_NULL_BLOCK] = false
@@ -49,9 +57,42 @@ index 94e5304..43adc10 100644
 +        }
 +      }
        if (!header.cksumValid) {
++        this[EX] = null
          this.warn('TAR_ENTRY_INVALID', 'checksum failure', { header })
-       } else if (!header.path) {
-@@ -198,7 +212,11 @@ module.exports = warner(class Parser extends EE {
+-      } else if (!header.path) {
+-        this.warn('TAR_ENTRY_INVALID', 'path is required', { header })
+       } else {
+-        const type = header.type
+-        if (/^(Symbolic)?Link$/.test(type) && !header.linkpath) {
+-          this.warn('TAR_ENTRY_INVALID', 'linkpath required', { header })
+-        } else if (!/^(Symbolic)?Link$/.test(type) && header.linkpath) {
+-          this.warn('TAR_ENTRY_INVALID', 'linkpath forbidden', { header })
++        const entry = new Entry(header, this[EX], this[GEX])
++        // Other tar programs do not use the name of a meta entry.
++        // The target of a link can be in a PAX header or a GNU long name.
++        const invalid = !entry.path && !entry.meta ? 'path is required'
++          : /^(Symbolic)?Link$/.test(entry.type) && !entry.linkpath
++            ? 'linkpath required'
++            : null
++        if (invalid) {
++          // The pending PAX fields and GNU long names described this
++          // header, so the next header does not get them. The body is
++          // skipped, and does not make the archive valid.
++          this[EX] = null
++          if (entry.remain > 0) {
++            entry.ignore = true
++            this[WRITEENTRY] = entry
++            this[STATE] = 'ignore'
++            entry.resume()
++          }
++          this.warn('TAR_ENTRY_INVALID', invalid, { header })
+         } else {
+-          const entry = this[WRITEENTRY] = new Entry(header, this[EX], this[GEX])
++          this[WRITEENTRY] = entry
+ 
+           // we do this for meta & ignored entries as well, because they
+           // are still valid tar, or else we wouldn't know to ignore them
+@@ -198,7 +226,11 @@ module.exports = warner(class Parser extends EE {
                entry.resume()
              } else if (entry.size > 0) {
                this[META] = ''
@@ -64,16 +105,15 @@ index 94e5304..43adc10 100644
                this[STATE] = 'meta'
              }
            } else {
-@@ -226,11 +244,26 @@ module.exports = warner(class Parser extends EE {
-               }
+@@ -227,10 +259,25 @@ module.exports = warner(class Parser extends EE {
              }
            }
-+
-+          if (extended) {
-+            this[AFTERSPARSE] = this[STATE]
-+            this[STATE] = 'sparse'
-+          }
          }
++
++        if (extended) {
++          this[AFTERSPARSE] = this[STATE]
++          this[STATE] = 'sparse'
++        }
        }
      }
    }
@@ -91,7 +131,7 @@ index 94e5304..43adc10 100644
    [CLOSESTREAM] () {
      nextTick(() => this.emit('close'))
    }
-@@ -321,11 +354,19 @@ module.exports = warner(class Parser extends EE {
+@@ -321,11 +368,19 @@ module.exports = warner(class Parser extends EE {
      switch (entry.type) {
        case 'ExtendedHeader':
        case 'OldExtendedHeader':
@@ -113,7 +153,7 @@ index 94e5304..43adc10 100644
          break
  
        case 'NextFileHasLongPath':
-@@ -464,12 +505,21 @@ module.exports = warner(class Parser extends EE {
+@@ -464,12 +519,21 @@ module.exports = warner(class Parser extends EE {
            entry.write(this[BUFFER])
          }
          entry.end()
@@ -135,7 +175,7 @@ index 94e5304..43adc10 100644
      if (this[CONSUMING]) {
        this[BUFFERCONCAT](chunk)
      } else if (!chunk && !this[BUFFER]) {
-@@ -514,6 +564,11 @@ module.exports = warner(class Parser extends EE {
+@@ -514,6 +578,11 @@ module.exports = warner(class Parser extends EE {
            position += 512
            break
  
@@ -148,17 +188,23 @@ index 94e5304..43adc10 100644
          case 'body':
            position += this[CONSUMEBODY](chunk, position)
 diff --git a/lib/pax.js b/lib/pax.js
-index 4a7ca85..cbcf0cd 100644
+index 4a7ca85..d10966f 100644
 --- a/lib/pax.js
 +++ b/lib/pax.js
-@@ -112,11 +112,34 @@ class Pax {
+@@ -112,11 +112,40 @@ class Pax {
    }
  }
  
 -Pax.parse = (string, ex, g) => new Pax(merge(parseKV(string), ex), g)
 +Pax.parse = (string, ex, g, raw = Buffer.from(string).toString('latin1')) => {
 +  checkRecords(raw)
-+  return new Pax(merge(parseKV(string), ex), g)
++  const kv = merge(parseKV(string), ex)
++  const pax = new Pax(kv, g)
++  // An empty linkpath record replaces the other targets of the link.
++  if (!g && kv.linkpath === '') {
++    pax.linkpath = ''
++  }
++  return pax
 +}
  
  const merge = (a, b) =>
@@ -187,6 +233,36 @@ index 4a7ca85..cbcf0cd 100644
  const parseKV = string =>
    string
      .replace(/\n$/, '')
+@@ -142,7 +171,7 @@ const parseKVLine = (set, line) => {
+   const v = kv.join('=')
+   set[k] = /^([A-Z]+\.)?([mac]|birth|creation)time$/.test(k)
+     ? new Date(v * 1000)
+-    : /^[0-9]+$/.test(v) ? +v
++    : /^[0-9]+$/.test(v) && k !== 'path' && k !== 'linkpath' ? +v
+     : v
+   return set
+ }
+diff --git a/lib/read-entry.js b/lib/read-entry.js
+index 6186266..fad6a2d 100644
+--- a/lib/read-entry.js
++++ b/lib/read-entry.js
+@@ -70,6 +70,16 @@ module.exports = class ReadEntry extends Minipass {
+     if (gex) {
+       this[SLURP](gex, true)
+     }
++
++    // The linkpath of a global header does not replace that of this entry.
++    if (ex && ex.linkpath !== null && ex.linkpath !== undefined) {
++      this.linkpath = normPath(ex.linkpath)
++    }
++    // Only a link has a linkpath. Other tar programs do not use the
++    // link name of an entry of a different type.
++    if (this.linkpath && this.type !== 'Link' && this.type !== 'SymbolicLink') {
++      this.linkpath = ''
++    }
+   }
+ 
+   write (data) {
 diff --git a/lib/replace.js b/lib/replace.js
 index 8db6800..d2fe170 100644
 --- a/lib/replace.js
@@ -269,7 +345,7 @@ index 8db6800..d2fe170 100644
        position += entryBlockSize + 512
 diff --git a/lib/sparse.js b/lib/sparse.js
 new file mode 100644
-index 0000000..d5781d3
+index 0000000..d75d8e1
 --- /dev/null
 +++ b/lib/sparse.js
 @@ -0,0 +1,53 @@
@@ -307,9 +383,9 @@ index 0000000..d5781d3
 +  if (!gnu || !extentsUsed(buf, off + 386, 4)) {
 +    throw new Error('GNU sparse extension without the GNU magic and 4 extents')
 +  }
-+  // The parser refuses such a header, but does not skip what follows it.
-+  if (!header.path || header.linkpath) {
-+    throw new Error('GNU sparse extension in an invalid header')
++  // Such a header is refused, and it is not known what follows it.
++  if (!header.path) {
++    throw new Error('GNU sparse extension in a header without a path')
 +  }
 +  return true
 +}
