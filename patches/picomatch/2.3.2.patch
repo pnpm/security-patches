@@ -1,8 +1,8 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index caa2b86aa5a567df33cef4bda3c7a97794f439f8..0598405493b3f41b4e44d21f37f71e613e56d122 100644
+index caa2b86aa5a567df33cef4bda3c7a97794f439f8..b3fa0e2a7c42b4ca86574853f10ef2f8daca92e8 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -316,6 +316,275 @@ const analyzeRepeatedExtglob = (body, options) => {
+@@ -316,6 +316,314 @@ const analyzeRepeatedExtglob = (body, options) => {
    return { risky: false };
  };
  
@@ -91,12 +91,51 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..0598405493b3f41b4e44d21f37f71e61
 +    return next !== undefined && next.type === 'paren' && next.extglob === true && next.value[0] === '(';
 +  };
 +
++  // Repeating a single regex atom quantified by + adds no matches.
++  if (opts.regex !== false && /^(?:[a-zA-Z0-9_-]|\[[a-zA-Z0-9_-]+\])\+$/.test(body)) {
++    return { risky: false, collapse: true };
++  }
++
 +  const hasWildcard = bodyTokens.some((tok, index) => {
 +    return tok.type === 'negate' || (tok.type === 'star' && tok.value !== '' && !isRegexQuantifier(tok) && !opensExtglob(index));
 +  });
 +
 +  if (!hasWildcard) {
 +    return { risky: false };
++  }
++
++  // In Bash mode a star cannot cross a line break without the s flag,
++  // but a question mark can. When just one position can consume it,
++  // that position fixes each additional boundary between repetitions.
++  if (opts.bash && !flags.includes('s') && body.indexOf('?') !== -1 &&
++    body.indexOf('?') === body.lastIndexOf('?')) {
++    const branches = splitTopLevel(body);
++    if (branches.every(branch => /^(?:\*[a-zA-Z0-9_.?-]+|[a-zA-Z0-9_.?-]+\*)$/.test(branch)) &&
++      bodyTokens.some(tok => tok.type === 'qmark' && tok.output === chars.QMARK)) {
++      const heads = [];
++      const tails = [];
++      const line = '[\\n\\r\\u2028\\u2029]';
++      let crossing;
++      for (const branch of branches) {
++        const word = branch.replace('*', '').split('?').map(utils.escapeRegex);
++        const group = branch[0] === '*' ? heads : tails;
++        group.push(word.join(chars.QMARK));
++        if (word.length === 2) crossing = word.join(line);
++      }
++      const left = '(?:' + heads.join('|') + ')';
++      const right = '(?:' + tails.join('|') + ')';
++      const single = bodyTokens.map(tok => tok.output == null ? tok.value : tok.output).join('');
++      // Before and after the forced line breaks, only a leading-star
++      // branch followed by a trailing-star branch needs two copies.
++      const boundary = left + right;
++      const scan = branches.length === 2 ? '(?:(?!' + boundary + ').)*' : '.*?';
++      const pair = heads.length && tails.length ? scan + boundary : '';
++      const extra = '(?:.*?' + crossing + ')+';
++      const repeated = branches.some(branch => branch[0] === '*' && branch.includes('?'))
++        ? extra + '(?:.*?' + left + (pair ? '|' + pair + '.*?' : '') + ')'
++        : '(?:' + right + (pair ? '|' + pair : '') + ')' + extra + '.*?';
++      return bounded(single + (pair ? '|' + pair + '.*?' : '') + '|' + repeated);
++    }
 +  }
 +
 +  // If every alternative starts with a star, the last branch can
@@ -278,7 +317,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..0598405493b3f41b4e44d21f37f71e61
  /**
   * Parse the given input string.
   * @param {String} input
-@@ -481,8 +750,9 @@ const parse = (input, options) => {
+@@ -481,8 +789,9 @@ const parse = (input, options) => {
  
      if (tok.value || tok.output) append(tok);
      if (prev && prev.type === 'text' && tok.type === 'text') {
@@ -289,7 +328,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..0598405493b3f41b4e44d21f37f71e61
        return;
      }
  
-@@ -510,7 +780,15 @@ const parse = (input, options) => {
+@@ -510,7 +819,15 @@ const parse = (input, options) => {
    const extglobClose = token => {
      const literal = input.slice(token.startIndex, state.index + 1);
      const body = input.slice(token.startIndex + 2, state.index);
@@ -306,7 +345,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..0598405493b3f41b4e44d21f37f71e61
  
      if ((token.type === 'plus' || token.type === 'star') && analysis.risky) {
        const safeOutput = analysis.safeOutput
-@@ -519,6 +797,8 @@ const parse = (input, options) => {
+@@ -519,6 +836,8 @@ const parse = (input, options) => {
        const open = tokens[token.tokensIndex];
  
        open.type = 'text';
@@ -315,7 +354,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..0598405493b3f41b4e44d21f37f71e61
        open.value = literal;
        open.output = safeOutput || utils.escapeRegex(literal);
  
-@@ -531,11 +811,16 @@ const parse = (input, options) => {
+@@ -531,11 +850,16 @@ const parse = (input, options) => {
        state.output = token.output + open.output;
        state.backtrack = true;
  
@@ -333,7 +372,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..0598405493b3f41b4e44d21f37f71e61
      let output = token.close + (opts.capture ? ')' : '');
      let rest;
  
-@@ -566,7 +851,7 @@ const parse = (input, options) => {
+@@ -566,7 +890,7 @@ const parse = (input, options) => {
        }
      }
  
@@ -342,7 +381,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..0598405493b3f41b4e44d21f37f71e61
      decrement('parens');
    };
  
-@@ -1055,7 +1340,9 @@ const parse = (input, options) => {
+@@ -1055,7 +1379,9 @@ const parse = (input, options) => {
        }
  
        if ((prev && (prev.type === 'bracket' || prev.type === 'paren' || prev.type === 'brace')) || state.parens > 0) {
@@ -353,7 +392,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..0598405493b3f41b4e44d21f37f71e61
          continue;
        }
  
-@@ -1230,7 +1517,9 @@ const parse = (input, options) => {
+@@ -1230,7 +1556,9 @@ const parse = (input, options) => {
      }
  
      if (prev && (prev.type === 'bracket' || prev.type === 'paren') && opts.regex === true) {
