@@ -177,10 +177,51 @@ index 4d7843a..325c036 100644
        if(n == names.length - 1) {
          // more than one value, so convert into an array
 diff --git a/lib/tls.js b/lib/tls.js
-index fadfd64..e74e0e3 100644
+index e953fb8..a5eba46 100644
 --- a/lib/tls.js
 +++ b/lib/tls.js
-@@ -4119,8 +4119,10 @@ tls.createConnection = function(options) {
+@@ -3733,25 +3733,32 @@ tls.createConnection = function(options) {
+       ex.origin = ex.origin ||
+         ((c.entity === tls.ConnectionEnd.client) ? 'client' : 'server');
+ 
+-      // send TLS alert
++      // queue TLS alert (nothing is queued once the fail flag is set)
+       if(ex.send) {
+         tls.queue(c, tls.createAlert(c, ex.alert));
+-        tls.flush(c);
+       }
+ 
+       // error is fatal by default
+       var fatal = (ex.fatal !== false);
+       if(fatal) {
+-        // set fail flag
++        // set fail flag before sending the alert; tlsDataReady may pass the
++        // peer's reply to c.process(), which must not continue
+         c.fail = true;
+       }
+ 
+-      // call error handler first
+-      options.error(c, ex);
++      try {
++        // send TLS alert
++        if(ex.send) {
++          tls.flush(c);
++        }
++      } finally {
++        // call error handler first
++        options.error(c, ex);
+ 
+-      if(fatal) {
+-        // fatal error, close connection, do not clear fail
+-        c.close(false);
++        if(fatal) {
++          // fatal error, close connection, do not clear fail
++          c.close(false);
++        }
+       }
+     },
+     deflate: options.deflate || null,
+@@ -4119,8 +4126,10 @@ tls.createConnection = function(options) {
     * @param clearFail true to clear the fail flag (default: true).
     */
    c.close = function(clearFail) {
@@ -315,7 +356,7 @@ index 7c67917..f4a059d 100644
      throw new Error('Invalid key generation algorithm: ' + algorithm);
    }
 diff --git a/lib/x509.js b/lib/x509.js
-index 0f9ff66..d44f8ba 100644
+index 0f9ff66..34fca88 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -183,6 +183,7 @@ var x509CertificateValidator = {
@@ -326,6 +367,42 @@ index 0f9ff66..d44f8ba 100644
        value: [{
          name: 'Certificate.TBSCertificate.signature.algorithm',
          tagClass: asn1.Class.UNIVERSAL,
+@@ -334,7 +335,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.hashAlgorithm.AlgorithmIdentifier',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.SEQUENCE,
++      type: asn1.Type.SEQUENCE,
+       constructed: true,
+       optional: true,
+       value: [{
+@@ -354,7 +355,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.maskGenAlgorithm.AlgorithmIdentifier',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.SEQUENCE,
++      type: asn1.Type.SEQUENCE,
+       constructed: true,
+       optional: true,
+       value: [{
+@@ -386,7 +387,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.saltLength.saltLength',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.INTEGER,
++      type: asn1.Type.INTEGER,
+       constructed: false,
+       capture: 'saltLength'
+     }]
+@@ -398,7 +399,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.trailer.trailer',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.INTEGER,
++      type: asn1.Type.INTEGER,
+       constructed: false,
+       capture: 'trailer'
+     }]
 @@ -688,6 +689,29 @@ var _readSignatureParameters = function(oid, obj, fillDefaults) {
    return params;
  };
@@ -422,7 +499,27 @@ index 0f9ff66..d44f8ba 100644
    }
  
    // handle issuer, build issuer message digest
-@@ -1705,9 +1740,8 @@ pki.certificationRequestFromAsn1 = function(obj, computeHash) {
+@@ -1492,12 +1527,16 @@ pki.certificateExtensionFromAsn1 = function(ext) {
+   var e = {};
+   e.id = asn1.derToOid(ext.value[0].value);
+   e.critical = false;
++  var extnValue = ext.value[1];
+   if(ext.value[1].type === asn1.Type.BOOLEAN) {
+     e.critical = (ext.value[1].value.charCodeAt(0) !== 0x00);
+-    e.value = ext.value[2].value;
+-  } else {
+-    e.value = ext.value[1].value;
++    extnValue = ext.value[2];
+   }
++  if(!extnValue || extnValue.tagClass !== asn1.Class.UNIVERSAL ||
++    extnValue.type !== asn1.Type.OCTETSTRING || extnValue.constructed) {
++    throw new Error('Extension value is not an OCTET STRING.');
++  }
++  e.value = extnValue.value;
+   // if the oid is known, get its name
+   if(e.id in oids) {
+     e.name = oids[e.id];
+@@ -1705,9 +1744,8 @@ pki.certificationRequestFromAsn1 = function(obj, computeHash) {
        throw error;
      }
  
@@ -434,7 +531,7 @@ index 0f9ff66..d44f8ba 100644
    }
  
    // handle subject, build subject message digest
-@@ -1875,11 +1909,11 @@ pki.createCertificationRequest = function() {
+@@ -1875,11 +1913,11 @@ pki.createCertificationRequest = function() {
          throw error;
        }
  
@@ -449,7 +546,7 @@ index 0f9ff66..d44f8ba 100644
      }
  
      if(md !== null) {
-@@ -1936,6 +1970,19 @@ pki.createCertificationRequest = function() {
+@@ -1936,6 +1974,19 @@ pki.createCertificationRequest = function() {
    return csr;
  };
  
@@ -469,7 +566,7 @@ index 0f9ff66..d44f8ba 100644
  /**
   * Converts an X.509 subject or issuer to an ASN.1 RDNSequence.
   *
-@@ -1965,6 +2012,11 @@ function _dnToAsn1(obj) {
+@@ -1965,6 +2016,11 @@ function _dnToAsn1(obj) {
        }
        // FIXME: handle more encodings
      }
@@ -481,7 +578,7 @@ index 0f9ff66..d44f8ba 100644
  
      // create a RelativeDistinguishedName set
      // each value in the set is an AttributeTypeAndValue first
-@@ -2267,6 +2319,8 @@ function _fillMissingExtensionFields(e, options) {
+@@ -2267,6 +2323,8 @@ function _fillMissingExtensionFields(e, options) {
            // deprecated ... convert value to OID
            value = asn1.oidToDer(value);
          }
@@ -490,7 +587,7 @@ index 0f9ff66..d44f8ba 100644
        }
        e.value.value.push(asn1.create(
          asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
-@@ -2338,6 +2392,8 @@ function _fillMissingExtensionFields(e, options) {
+@@ -2338,6 +2396,8 @@ function _fillMissingExtensionFields(e, options) {
            // deprecated ... convert value to OID
            value = asn1.oidToDer(value);
          }
@@ -499,7 +596,7 @@ index 0f9ff66..d44f8ba 100644
        }
        fullNameGeneralNames.value.push(asn1.create(
          asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
-@@ -3042,7 +3098,8 @@ pki.verifyCertificateChain = function(caStore, chain, verify) {
+@@ -3042,7 +3102,8 @@ pki.verifyCertificateChain = function(caStore, chain, verify) {
      7. The other steps in the algorithm for basic path processing involve
         handling the policy extension which is not presently supported in this
         implementation. Instead, if a critical policy extension is found, the
@@ -509,7 +606,7 @@ index 0f9ff66..d44f8ba 100644
      8. If the certificate is not the first or if its the only certificate in
         the chain (having no parent from the CA store or is self-signed) and it
         has a critical key usage extension, verify that the keyCertSign bit is
-@@ -3154,22 +3211,34 @@ pki.verifyCertificateChain = function(caStore, chain, verify) {
+@@ -3154,22 +3215,34 @@ pki.verifyCertificateChain = function(caStore, chain, verify) {
  
      // 6. TODO: check names against excluded names tree
  
@@ -546,3 +643,31 @@ index 0f9ff66..d44f8ba 100644
        }
      }
  
+diff --git a/lib/pkcs12.js b/lib/pkcs12.js
+index 19ff2a9..b90a411 100644
+--- a/lib/pkcs12.js
++++ b/lib/pkcs12.js
+@@ -261,7 +261,7 @@ var certBagValidator = {
+     value: [{
+       name: 'CertBag.certValue[0]',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.OCTETSTRING,
++      type: asn1.Type.OCTETSTRING,
+       constructed: false,
+       capture: 'cert'
+     }]
+@@ -498,7 +498,13 @@ function _decodePkcs7Data(data) {
+   if(data.composed || data.constructed) {
+     var value = forge.util.createBuffer();
+     for(var i = 0; i < data.value.length; ++i) {
+-      value.putBytes(data.value[i].value);
++      // X.690 8.7.3.2: each chunk is itself an OCTET STRING
++      var chunk = data.value[i];
++      if(chunk.tagClass !== asn1.Class.UNIVERSAL ||
++        chunk.type !== asn1.Type.OCTETSTRING || chunk.constructed) {
++        throw new Error('PKCS#7 Data chunk is not an OCTET STRING.');
++      }
++      value.putBytes(chunk.value);
+     }
+     data.composed = data.constructed = false;
+     data.value = value.getBytes();
