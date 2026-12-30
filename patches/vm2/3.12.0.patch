@@ -1,5 +1,5 @@
 diff --git a/lib/bridge.js b/lib/bridge.js
-index a1d973a..64d160a 100644
+index a1d973a..ac44506 100644
 --- a/lib/bridge.js
 +++ b/lib/bridge.js
 @@ -70,6 +70,17 @@ const errorsList = [
@@ -32,15 +32,18 @@ index a1d973a..64d160a 100644
  		safeGetOwnPropertyDescriptor: thisSafeGetOwnPropertyDescriptor,
  		fromArguments: thisFromOtherArguments,
  		from: thisFromOther,
-@@ -830,6 +846,7 @@ function createBridge(otherInit, registerProxy) {
+@@ -830,6 +846,10 @@ function createBridge(otherInit, registerProxy) {
  	const isHost = typeof otherInit !== 'object';
  
  	if (isHost) {
-+		result.isPromise = require('util').types.isPromise;
++		// Older versions of Node expose the native checks through the util binding.
++		const types = require('util').types || process.binding('util');
++		result.isPromise = types.isPromise;
++		result.isProxy = types.isProxy || (value => types.getProxyDetails(value) !== undefined);
  		otherInit = otherInit(result, registerProxy);
  	}
  
-@@ -837,6 +854,12 @@ function createBridge(otherInit, registerProxy) {
+@@ -837,6 +857,13 @@ function createBridge(otherInit, registerProxy) {
  
  	const {
  		globalPrototypes: otherGlobalPrototypes,
@@ -50,10 +53,11 @@ index a1d973a..64d160a 100644
 +		// chokepoints below refuse to deliver it into the sandbox.
 +		global: otherGlobal,
 +		isPromise: otherIsPromise,
++		isProxy: otherIsProxy,
  		safeGetOwnPropertyDescriptor: otherSafeGetOwnPropertyDescriptor,
  		fromArguments: otherFromThisArguments,
  		from: otherFromThis,
-@@ -978,6 +1001,14 @@ function createBridge(otherInit, registerProxy) {
+@@ -978,6 +1005,14 @@ function createBridge(otherInit, registerProxy) {
  	// nested array. Populated in the primitive-registration block below.
  	let otherFunctionCall;
  	let otherFunctionApply;
@@ -68,7 +72,7 @@ index a1d973a..64d160a 100644
  	try {
  		if (otherGlobalPrototypes.Promise) {
  			const dt = otherSafeGetOwnPropertyDescriptor(otherGlobalPrototypes.Promise, 'then');
-@@ -1259,6 +1290,9 @@ function createBridge(otherInit, registerProxy) {
+@@ -1259,6 +1294,9 @@ function createBridge(otherInit, registerProxy) {
  		// host Reflect.apply — `otherInit.reflectApply` (already exported).
  		if (typeof otherInit.reflectApply === 'function') {
  			addReflectApplyPrimitive(otherInit.reflectApply);
@@ -78,7 +82,7 @@ index a1d973a..64d160a 100644
  		}
  		if (typeof otherInit.reflectConstruct === 'function') {
  			addReflectApplyPrimitive(otherInit.reflectConstruct);
-@@ -1359,6 +1393,12 @@ function createBridge(otherInit, registerProxy) {
+@@ -1359,6 +1397,12 @@ function createBridge(otherInit, registerProxy) {
  		return otherFunctionApply !== undefined && value === otherFunctionApply;
  	}
  
@@ -91,7 +95,7 @@ index a1d973a..64d160a 100644
  	// SECURITY (GHSA-55hx): sanitizer hooks installed by setup-sandbox.js via
  	// thisSetHostPromiseSanitizers(handleException, ensureThis).
  	let hostPromiseSanitizeReject = null;
-@@ -1416,22 +1456,19 @@ function createBridge(otherInit, registerProxy) {
+@@ -1416,22 +1460,19 @@ function createBridge(otherInit, registerProxy) {
  	// Materialize a this(sandbox)-realm array-like into a fresh, trap-owned,
  	// getter-free array. Used when peeling a `.apply` layer: the callbacks live
  	// inside the caller's argument array, and we must not mutate that sandbox
@@ -125,7 +129,7 @@ index a1d973a..64d160a 100644
  		}
  		return out;
  	}
-@@ -1465,13 +1502,25 @@ function createBridge(otherInit, registerProxy) {
+@@ -1465,13 +1506,25 @@ function createBridge(otherInit, registerProxy) {
  	// the host machinery cannot observe a different value than the one we vetted.
  	const MAX_PROMISE_PEEL = 64; // bound stacked-indirection unwinding (see NOTES)
  	function isRelevantPromisePeelFn(fn) {
@@ -158,7 +162,7 @@ index a1d973a..64d160a 100644
  		let curFn = object;    // @other(host-realm) function actually being applied
  		let curThis = context; // @this(sandbox-realm) `this` for curFn
  		let container = args;  // @this current effective-arg container (trap-owned or a fresh copy)
-@@ -1481,26 +1530,20 @@ function createBridge(otherInit, registerProxy) {
+@@ -1481,26 +1534,20 @@ function createBridge(otherInit, registerProxy) {
  		while (true) {
  			if (guard++ >= MAX_PROMISE_PEEL) {
  				// A pathologically deep stacked-indirection chain. We cannot have
@@ -193,7 +197,7 @@ index a1d973a..64d160a 100644
  				curThis = readPromiseSlot(container, base);
  				curFn = underlying;
  				base = base + 1;
-@@ -1511,12 +1554,11 @@ function createBridge(otherInit, registerProxy) {
+@@ -1511,12 +1558,11 @@ function createBridge(otherInit, registerProxy) {
  				// its `this` is container[base], its args are the ELEMENTS of the
  				// nested array container[base+1].
  				let underlying;
@@ -209,7 +213,7 @@ index a1d973a..64d160a 100644
  				writePromiseSlot(container, base + 1, freshInner);
  				container = freshInner;
  				base = 0;
-@@ -1524,9 +1566,178 @@ function createBridge(otherInit, registerProxy) {
+@@ -1524,9 +1570,181 @@ function createBridge(otherInit, registerProxy) {
  				curFn = underlying;
  				continue;
  			}
@@ -312,9 +316,12 @@ index a1d973a..64d160a 100644
 +		// Check descriptors without calling getters or proxy traps.
 +		if (!otherIsPromise(obj)) throw new VMError(OPNA);
 +		if (kind !== 'then') {
-+			const proto = otherGlobalPrototypes.Promise;
-+			const then = otherSafeGetOwnPropertyDescriptor(obj, 'then') ||
-+				(otherReflectGetPrototypeOf(obj) === proto && otherSafeGetOwnPropertyDescriptor(proto, 'then'));
++			let then;
++			for (let proto = obj; proto !== null; proto = otherReflectGetPrototypeOf(proto)) {
++				if (otherIsProxy(proto)) throw new VMError(OPNA);
++				then = otherSafeGetOwnPropertyDescriptor(proto, 'then');
++				if (then) break;
++			}
 +			if (!then || !isHostPromiseThen(then.value)) throw new VMError(OPNA);
 +		}
 +
@@ -391,7 +398,7 @@ index a1d973a..64d160a 100644
  		}
  	}
  
-@@ -2266,9 +2477,13 @@ function createBridge(otherInit, registerProxy) {
+@@ -2266,9 +2484,13 @@ function createBridge(otherInit, registerProxy) {
  			// gate missed. `.finally` needs no callback wrapping (its callback
  			// receives no value); downstream chained then/catch on the returned
  			// promise are intercepted recursively when they are invoked.
@@ -406,7 +413,7 @@ index a1d973a..64d160a 100644
  			try {
  				context = otherFromThis(context);
  				args = otherFromThisArguments(args);
-@@ -2295,6 +2510,15 @@ function createBridge(otherInit, registerProxy) {
+@@ -2295,6 +2517,15 @@ function createBridge(otherInit, registerProxy) {
  				// callback argument to `host_array.map(sandboxCb)` (issue #567).
  				if (!isHost) {
  					savedSpecies = neutralizeArraySpeciesBatch(context, args);
@@ -422,7 +429,7 @@ index a1d973a..64d160a 100644
  				}
  				ret = otherReflectApply(object, context, args);
  			} catch (e) {
-@@ -2302,8 +2526,9 @@ function createBridge(otherInit, registerProxy) {
+@@ -2302,8 +2533,9 @@ function createBridge(otherInit, registerProxy) {
  				throw thisFromOtherForThrow(e);
  			} finally {
  				// SECURITY: restore the pre-call species state even if the host call
@@ -433,7 +440,7 @@ index a1d973a..64d160a 100644
  			}
  			// SECURITY (GHSA-47x8-96vw-5wg6): Defense-in-depth scrub on host-produced
  			// container results (arrays or plain objects) before wrapping. The
-@@ -2934,6 +3159,14 @@ function createBridge(otherInit, registerProxy) {
+@@ -2934,6 +3166,14 @@ function createBridge(otherInit, registerProxy) {
  				}
  			// fallthrough
  			case 'function':
@@ -448,7 +455,7 @@ index a1d973a..64d160a 100644
  				// SECURITY (GHSA-v6mx-mf47-r5wg): Invariant B — no host-realm
  				// object reaches sandbox code unwrapped. Cache check FIRST,
  				// before the proto-chain walk: if `other` has ever crossed the
-@@ -3047,6 +3280,14 @@ function createBridge(otherInit, registerProxy) {
+@@ -3047,6 +3287,14 @@ function createBridge(otherInit, registerProxy) {
  					}
  				// fallthrough
  				case 'function':
@@ -463,7 +470,7 @@ index a1d973a..64d160a 100644
  					const mapped = thisReflectApply(thisWeakMapGet, mappingOtherToThis, [other]);
  					if (mapped) return mapped;
  					// SECURITY (GHSA-cfcw-xp6x-25gj): Defense-in-depth — even on the
-@@ -3120,6 +3361,25 @@ function createBridge(otherInit, registerProxy) {
+@@ -3120,6 +3368,25 @@ function createBridge(otherInit, registerProxy) {
  				}
  			// fallthrough
  			case 'function':
