@@ -72,6 +72,69 @@ index 4d7843a..325c036 100644
        // last name in the field
        if(n == names.length - 1) {
          // more than one value, so convert into an array
+diff --git a/lib/pem.js b/lib/pem.js
+index 1992bc7..927016f 100644
+--- a/lib/pem.js
++++ b/lib/pem.js
+@@ -85,6 +85,36 @@ pem.encode = function(msg, options) {
+   return rval;
+ };
+ 
++/**
++ * Throws if a BEGIN line follows another one with no END line between them, or
++ * if a message with an END line was skipped because it is malformed. Other
++ * parsers may read these messages, so they can't be ignored.
++ *
++ * @param str the PEM-formatted string.
++ * @param start the index to check from, the end of the previous message.
++ * @param match the match for the next message, null if there is none.
++ */
++function _checkBeginLines(str, start, match) {
++  var next = match ?
++    match.index + match[0].indexOf('-----BEGIN ') : str.length;
++  var rBegin = /(?:^|\n)-----BEGIN ([A-Z0-9- ]+?)-----/g;
++  rBegin.lastIndex = start;
++  var line;
++  while((line = rBegin.exec(str)) !== null) {
++    var q = rBegin.lastIndex;
++    var begin = q - line[1].length - 16;
++    if(begin > next) {
++      break;
++    }
++    var nextBegin = str.indexOf('\n-----BEGIN ', q);
++    if((nextBegin !== -1 && nextBegin < str.indexOf('-----END ', q)) ||
++      (begin < next &&
++        str.indexOf('-----END ' + line[1] + '-----', q) !== -1)) {
++      throw new Error('Invalid PEM formatted message.');
++    }
++  }
++}
++
+ /**
+  * Decodes (deserializes) all PEM messages found in the given string.
+  *
+@@ -95,13 +125,19 @@ pem.encode = function(msg, options) {
+ pem.decode = function(str) {
+   var rval = [];
+ 
+-  // split string into PEM messages (be lenient w/EOF on BEGIN line)
+-  var rMessage = /\s*-----BEGIN ([A-Z0-9- ]+)-----\r?\n?([\x21-\x7e\s]+?(?:\r?\n\r?\n))?([:A-Za-z0-9+\/=\s]+?)-----END \1-----/g;
++  // convert non-strings like a Buffer as the regex search does
++  str = String(str);
++
++  // split string into PEM messages (be lenient w/EOF on BEGIN line); a message
++  // ends at its first matching END line, so the headers can't contain one
++  var rMessage = /\s*-----BEGIN ([A-Z0-9- ]+)-----\r?\n?((?:(?!-----END \1-----)[\x21-\x7e\s])+?(?:\r?\n\r?\n))?([:A-Za-z0-9+\/=\s]+?)-----END \1-----/g;
+   var rHeader = /([\x21-\x7e]+):\s*([\x21-\x7e\s^:]+)/;
+   var rCRLF = /\r?\n/;
+   var match;
+   while(true) {
++    var start = rMessage.lastIndex;
+     match = rMessage.exec(str);
++    _checkBeginLines(str, start, match);
+     if(!match) {
+       break;
+     }
 diff --git a/lib/util.js b/lib/util.js
 index db2341a..724e4ba 100644
 --- a/lib/util.js
