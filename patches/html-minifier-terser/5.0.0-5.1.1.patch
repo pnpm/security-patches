@@ -331,7 +331,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
 +
 +// Whether `markup` ends within a tag, but not within an attribute value or comment
 +function leavesTagOpen(markup) {
-+  var pattern = /<!--[\s\S]*?(?:--!?>|$)|<(?=[a-z!/?])(?:[^>=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*(>?)/gi;
++  var pattern = /<!--(?:-?>|[\s\S]*?(?:--!?>|$))|<(?=[a-z!/?])(?:[^>=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*(>?)/gi;
 +  var match;
 +  while ((match = pattern.exec(markup))) {
 +    if (match[0].slice(0, 4) !== '<!--' && !match[1]) {
@@ -631,7 +631,7 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
  }
  
  function joinSingleAttrAssigns(handler) {
-@@ -127,28 +167,30 @@ function HTMLParser(html, handler) {
+@@ -127,28 +167,33 @@ function HTMLParser(html, handler) {
        var textEnd = html.indexOf('<');
        if (textEnd === 0) {
          // Comment:
@@ -658,27 +658,29 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
          // https://en.wikipedia.org/wiki/Conditional_comment#Downlevel-revealed_conditional_comment
          if (/^<!\[/.test(html)) {
 -          var conditionalEnd = html.indexOf(']>');
--
++          var conditionalEnd = html.indexOf('>');
+ 
 -          if (conditionalEnd >= 0) {
 -            if (handler.comment) {
 -              handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
-+          // Browsers end this at the first `>`, unless it's CDATA in SVG or MathML
-+          var isCDATA = /^<!\[CDATA\[/.test(html);
-+          var conditionalEnd = isCDATA ? html.indexOf(']>') + 1 : html.indexOf('>');
-+
++          // Browsers end this at the first `>`, but CDATA in SVG and MathML only at `]]>`; if that makes
++          // a difference, what follows is only safe as written
++          if (conditionalEnd > 0 && /^<!\[CDATA\[/.test(html) && html.slice(conditionalEnd - 2, conditionalEnd) !== ']]') {
++            keepRest();
++            continue;
++          }
 +          if (conditionalEnd > 0) {
-+            var conditional = html.substring(0, conditionalEnd + 1);
-+            if (conditional.indexOf('>') < conditionalEnd || !/\]>$/.test(conditional)) {
-+              keepAsWritten(conditional);
++            if (html.charAt(conditionalEnd - 1) !== ']') {
++              keepAsWritten(html.substring(0, conditionalEnd + 1));
 +            } else if (handler.comment) {
-+              handler.comment(conditional.slice(2, -1), true /* non-standard */);
++              handler.comment(html.substring(2, conditionalEnd), true /* non-standard */);
              }
 -            html = html.substring(conditionalEnd + 2);
 +            html = html.substring(conditionalEnd + 1);
              prevTag = '';
              continue;
            }
-@@ -166,11 +208,11 @@ function HTMLParser(html, handler) {
+@@ -166,11 +211,11 @@ function HTMLParser(html, handler) {
          }
  
          // End tag:
@@ -694,7 +696,7 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
            continue;
          }
  
-@@ -185,6 +227,19 @@ function HTMLParser(html, handler) {
+@@ -185,6 +230,19 @@ function HTMLParser(html, handler) {
  
          // Treat `<` as text
          if (handler.continueOnParseError) {
@@ -714,7 +716,7 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
            textEnd = html.indexOf('<', 1);
          }
        }
-@@ -199,15 +254,20 @@ function HTMLParser(html, handler) {
+@@ -199,15 +257,20 @@ function HTMLParser(html, handler) {
          html = '';
        }
  
@@ -737,17 +739,17 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
          }
          else {
            nextTag = '';
-@@ -221,21 +281,27 @@ function HTMLParser(html, handler) {
+@@ -221,21 +284,27 @@ function HTMLParser(html, handler) {
      }
      else {
        var stackedTag = lastTag.toLowerCase();
 -      var reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
 +      var reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('</' + stackedTag + '(?=[ \\t\\n\\f\\r/>])', 'i'));
 +      var stackedTagEnd = html.search(reStackedTag);
-+
-+      var tagEnd = stackedTagEnd < 0 ? -1 : findTagEnd(html, stackedTagEnd);
  
 -      html = html.replace(reStackedTag, function(all, text) {
++      var tagEnd = stackedTagEnd < 0 ? -1 : findTagEnd(html, stackedTagEnd);
++
 +      if (tagEnd < 0 && handler.continueOnParseError) {
 +        keepRest();
 +        continue;
@@ -771,7 +773,7 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
  
        parseEndTag('</' + stackedTag + '>', stackedTag);
      }
-@@ -250,11 +316,37 @@ function HTMLParser(html, handler) {
+@@ -250,11 +319,37 @@ function HTMLParser(html, handler) {
      parseEndTag();
    }
  
@@ -810,7 +812,7 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
          attrs: []
        };
        input = input.slice(start[0].length);
-@@ -455,6 +547,9 @@ exports.HTMLtoXML = function(html) {
+@@ -455,6 +550,9 @@ exports.HTMLtoXML = function(html) {
      comment: function(text) {
        results += '<!--' + text + '-->';
      },
