@@ -1,5 +1,5 @@
 diff --git a/src/htmlminifier.js b/src/htmlminifier.js
-index 26756cc..50f9e3f 100644
+index 26756cc..783abec 100644
 --- a/src/htmlminifier.js
 +++ b/src/htmlminifier.js
 @@ -7,15 +7,146 @@ var RelateUrl = require('relateurl');
@@ -326,7 +326,7 @@ index 26756cc..50f9e3f 100644
  
 +  // Keep handlers in which a custom fragment may complete a character reference
 +  if (eventAttribute && (options.decodeEntities || options.minifiesJS) && /&(?:amp;)?#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
-+    return { attr: attr, name: attrName, value: attrValue };
++    return { attr: attr, name: attrName, value: attrValue.replace(fallbackEnd, '&lt;') };
 +  }
    if (options.decodeEntities && attrValue) {
      attrValue = decode(attrValue, { isAttributeValue: true });
@@ -845,7 +845,7 @@ index 26756cc..50f9e3f 100644
        if (end < 0) {
          line += restoreIgnore(restoreCustom(results.shift()));
 diff --git a/src/htmlparser.js b/src/htmlparser.js
-index b6ecffc..0879110 100644
+index b6ecffc..b4b5d3e 100644
 --- a/src/htmlparser.js
 +++ b/src/htmlparser.js
 @@ -37,13 +37,13 @@ function makeMap(values) {
@@ -1093,7 +1093,7 @@ index b6ecffc..0879110 100644
            if (handler.doctype) {
              handler.doctype(doctypeMatch[0]);
            }
-@@ -166,29 +306,93 @@ function HTMLParser(html, handler) {
+@@ -166,29 +306,94 @@ function HTMLParser(html, handler) {
          }
  
          // End tag:
@@ -1134,6 +1134,7 @@ index b6ecffc..0879110 100644
 +              startTagMatch.written = toSource(startTagMatch.attrs.map(function(attr) { return attr[0]; }).join(''));
 +            }
 +          }
++          if (keepFallbackRest(html.slice(0, html.length - startTagMatch.rest.length), false, true)) continue;
            html = startTagMatch.rest;
 +          if (fallbackTag.test(startTagMatch.tagName)) {
 +            openFallback(startTagMatch.tagName);
@@ -1191,7 +1192,7 @@ index b6ecffc..0879110 100644
        var text;
        if (textEnd >= 0) {
          text = html.substring(0, textEnd);
-@@ -199,15 +403,20 @@ function HTMLParser(html, handler) {
+@@ -199,15 +404,20 @@ function HTMLParser(html, handler) {
          html = '';
        }
  
@@ -1214,7 +1215,7 @@ index b6ecffc..0879110 100644
          }
          else {
            nextTag = '';
-@@ -221,21 +430,38 @@ function HTMLParser(html, handler) {
+@@ -221,21 +431,38 @@ function HTMLParser(html, handler) {
      }
      else {
        var stackedTag = lastTag.toLowerCase();
@@ -1259,20 +1260,24 @@ index b6ecffc..0879110 100644
  
        parseEndTag('</' + stackedTag + '>', stackedTag);
      }
-@@ -250,11 +476,68 @@ function HTMLParser(html, handler) {
+@@ -250,11 +477,72 @@ function HTMLParser(html, handler) {
      parseEndTag();
    }
  
 +  // Where browsers end an open element within `markup`, they read what follows in another place
 +  // than this parser does, so that only the source is safe to write from there on
-+  function keepFallbackRest(markup, isClosed) {
++  function keepFallbackRest(markup, isClosed, onlyRestored) {
++    if (!isClosed && !openFallbacks.length) return false;
++    const restore = handler.toSource || handler.fallbackSource;
++    const source = restore ? restore(markup) : markup;
++    if (onlyRestored && source === markup) return false;
 +    var ended = isClosed || openFallbacks.some(function(tag) {
-+      return new RegExp('</' + tag + '[\\s/>]', 'i').test(markup);
++      return new RegExp('</' + tag + '[\\s/>]', 'i').test(source);
 +    });
 +    if (!ended || !handler.fallbackRest) {
 +      return false;
 +    }
-+    handler.fallbackRest(html);
++    handler.fallbackRest(source === markup ? html : restore(html));
 +    html = '';
 +    stack.length = 0;
 +    lastTag = '';
@@ -1329,7 +1334,7 @@ index b6ecffc..0879110 100644
          attrs: []
        };
        input = input.slice(start[0].length);
-@@ -272,7 +555,7 @@ function HTMLParser(html, handler) {
+@@ -272,7 +560,7 @@ function HTMLParser(html, handler) {
    }
  
    function closeIfFound(tagName) {
@@ -1338,7 +1343,7 @@ index b6ecffc..0879110 100644
        parseEndTag('', tagName);
        return true;
      }
-@@ -304,7 +587,7 @@ function HTMLParser(html, handler) {
+@@ -304,7 +592,7 @@ function HTMLParser(html, handler) {
      }
  
      if (!handler.html5 && !inline(tagName)) {
@@ -1347,7 +1352,7 @@ index b6ecffc..0879110 100644
          parseEndTag('', lastTag);
        }
      }
-@@ -377,7 +660,7 @@ function HTMLParser(html, handler) {
+@@ -377,7 +665,7 @@ function HTMLParser(html, handler) {
      }
  
      if (handler.start) {
@@ -1356,7 +1361,7 @@ index b6ecffc..0879110 100644
      }
    }
  
-@@ -455,6 +738,9 @@ exports.HTMLtoXML = function(html) {
+@@ -455,6 +743,9 @@ exports.HTMLtoXML = function(html) {
      comment: function(text) {
        results += '<!--' + text + '-->';
      },

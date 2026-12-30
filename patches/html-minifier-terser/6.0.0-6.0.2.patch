@@ -1,5 +1,5 @@
 diff --git a/src/htmlminifier.js b/src/htmlminifier.js
-index 87d29d5..9b9e05a 100644
+index 87d29d5..8353adb 100644
 --- a/src/htmlminifier.js
 +++ b/src/htmlminifier.js
 @@ -7,15 +7,92 @@ var RelateUrl = require('relateurl');
@@ -253,7 +253,7 @@ index 87d29d5..9b9e05a 100644
  
 +  // Keep handlers in which a custom fragment may complete a character reference
 +  if (eventAttribute && (options.decodeEntities || options.minifiesJS) && /&(?:amp;)?#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
-+    return { attr: attr, name: attrName, value: attrValue };
++    return { attr: attr, name: attrName, value: attrValue.replace(fallbackEnd, '&lt;') };
 +  }
    if (options.decodeEntities && attrValue) {
      attrValue = decode(attrValue, { isAttributeValue: true });
@@ -553,10 +553,23 @@ index 87d29d5..9b9e05a 100644
        }
        else if (options.removeComments) {
          if (isIgnoredComment(text, options)) {
-@@ -1271,6 +1479,18 @@ async function minify(value, options, partialMarkup) {
+@@ -1271,6 +1479,31 @@ async function minify(value, options, partialMarkup) {
        }
        buffer.push(text);
      },
++    fallbackSource: function(text) {
++      if (uidAttr) {
++        text = text.replace(new RegExp(uidAttr + '([0-9]+)' + uidAttr, 'g'), function(match, index) {
++          return ignoredCustomMarkupChunks[+index][0];
++        });
++      }
++      if (uidIgnore) {
++        text = text.replace(new RegExp('<!--' + uidIgnore + '([0-9]+)-->', 'g'), function(match, index) {
++          return '<!-- htmlmin:ignore -->' + ignoredMarkupChunks[+index] + '<!-- htmlmin:ignore -->';
++        });
++      }
++      return text;
++    },
 +    fallbackRest: function(text) {
 +      optionalStartTag = '';
 +      optionalEndTag = '';
@@ -572,7 +585,7 @@ index 87d29d5..9b9e05a 100644
      doctype: function(doctype) {
        buffer.push(options.useShortDoctype ? '<!doctype' +
          (options.removeTagWhitespace ? '' : ' ') + 'html>' :
-@@ -1295,7 +1515,7 @@ async function minify(value, options, partialMarkup) {
+@@ -1295,7 +1528,7 @@ async function minify(value, options, partialMarkup) {
      squashTrailingWhitespace('br');
    }
  
@@ -581,7 +594,7 @@ index 87d29d5..9b9e05a 100644
      return str.replace(uidPattern, function(match, prefix, index, suffix) {
        var chunk = ignoredCustomMarkupChunks[+index][0];
        if (options.collapseWhitespace) {
-@@ -1312,7 +1532,24 @@ async function minify(value, options, partialMarkup) {
+@@ -1312,7 +1545,24 @@ async function minify(value, options, partialMarkup) {
        }
        return chunk;
      });
@@ -607,7 +620,7 @@ index 87d29d5..9b9e05a 100644
      return str.replace(new RegExp('<!--' + uidIgnore + '([0-9]+)-->', 'g'), function(match, index) {
        return ignoredMarkupChunks[+index];
      });
-@@ -1325,7 +1562,7 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
+@@ -1325,7 +1575,7 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
    if (maxLineLength) {
      var line = '', lines = [];
      while (results.length) {
@@ -617,7 +630,7 @@ index 87d29d5..9b9e05a 100644
        if (end < 0) {
          line += restoreIgnore(restoreCustom(results.shift()));
 diff --git a/src/htmlparser.js b/src/htmlparser.js
-index 382e2e7..516b6d6 100644
+index 382e2e7..42ebc7a 100644
 --- a/src/htmlparser.js
 +++ b/src/htmlparser.js
 @@ -31,20 +31,19 @@
@@ -791,7 +804,7 @@ index 382e2e7..516b6d6 100644
              if (handler.doctype) {
                handler.doctype(doctypeMatch[0]);
              }
-@@ -176,11 +233,19 @@ class HTMLParser {
+@@ -176,18 +233,30 @@ class HTMLParser {
            }
  
            // End tag:
@@ -815,9 +828,10 @@ index 382e2e7..516b6d6 100644
              continue;
            }
  
-@@ -188,6 +253,9 @@ class HTMLParser {
+           // Start tag:
            var startTagMatch = parseStartTag(html);
            if (startTagMatch) {
++            if (keepFallbackRest(html.slice(0, html.length - startTagMatch.rest.length), false, true)) continue;
              html = startTagMatch.rest;
 +            if (fallbackTag.test(startTagMatch.tagName)) {
 +              openFallback(startTagMatch.tagName);
@@ -825,7 +839,7 @@ index 382e2e7..516b6d6 100644
              await handleStartTag(startTagMatch);
              prevTag = startTagMatch.tagName.toLowerCase();
              continue;
-@@ -195,10 +263,27 @@ class HTMLParser {
+@@ -195,10 +264,27 @@ class HTMLParser {
  
            // Treat `<` as text
            if (handler.continueOnParseError) {
@@ -853,7 +867,7 @@ index 382e2e7..516b6d6 100644
          var text;
          if (textEnd >= 0) {
            text = html.substring(0, textEnd);
-@@ -209,15 +294,20 @@ class HTMLParser {
+@@ -209,15 +295,20 @@ class HTMLParser {
            html = '';
          }
  
@@ -876,7 +890,7 @@ index 382e2e7..516b6d6 100644
            }
            else {
              nextTag = '';
-@@ -231,22 +321,28 @@ class HTMLParser {
+@@ -231,22 +322,28 @@ class HTMLParser {
        }
        else {
          var stackedTag = lastTag.toLowerCase();
@@ -912,20 +926,24 @@ index 382e2e7..516b6d6 100644
  
          await parseEndTag('</' + stackedTag + '>', stackedTag);
        }
-@@ -261,11 +357,75 @@ class HTMLParser {
+@@ -261,11 +358,79 @@ class HTMLParser {
        await parseEndTag();
      }
  
 +    // Where browsers end an open element within `markup`, they read what follows in another place
 +    // than this parser does, so that only the source is safe to write from there on
-+    function keepFallbackRest(markup, isClosed) {
++    function keepFallbackRest(markup, isClosed, onlyRestored) {
++      if (!isClosed && !openFallbacks.length) return false;
++      const restore = handler.toSource || handler.fallbackSource;
++      const source = restore ? restore(markup) : markup;
++      if (onlyRestored && source === markup) return false;
 +      var ended = isClosed || openFallbacks.some(function(tag) {
-+        return new RegExp('</' + tag + '[\\s/>]', 'i').test(markup);
++        return new RegExp('</' + tag + '[\\s/>]', 'i').test(source);
 +      });
 +      if (!ended || !handler.fallbackRest) {
 +        return false;
 +      }
-+      handler.fallbackRest(html);
++      handler.fallbackRest(source === markup ? html : restore(html));
 +      html = '';
 +      stack.length = 0;
 +      lastTag = '';
@@ -989,7 +1007,7 @@ index 382e2e7..516b6d6 100644
            attrs: []
          };
          input = input.slice(start[0].length);
-@@ -283,7 +443,7 @@ class HTMLParser {
+@@ -283,7 +448,7 @@ class HTMLParser {
      }
  
      async function closeIfFound(tagName) {
@@ -998,7 +1016,7 @@ index 382e2e7..516b6d6 100644
          await parseEndTag('', tagName);
          return true;
        }
-@@ -315,7 +475,7 @@ class HTMLParser {
+@@ -315,7 +480,7 @@ class HTMLParser {
        }
  
        if (!handler.html5 && !inline(tagName)) {
@@ -1007,7 +1025,7 @@ index 382e2e7..516b6d6 100644
            await parseEndTag('', lastTag);
          }
        }
-@@ -467,6 +627,9 @@ exports.HTMLtoXML = function(html) {
+@@ -467,6 +632,9 @@ exports.HTMLtoXML = function(html) {
      comment: function(text) {
        results += '<!--' + text + '-->';
      },

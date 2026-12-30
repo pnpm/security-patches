@@ -1,5 +1,5 @@
 diff --git a/src/htmlminifier.js b/src/htmlminifier.js
-index f59851c..74c95a0 100644
+index f59851c..2734cea 100644
 --- a/src/htmlminifier.js
 +++ b/src/htmlminifier.js
 @@ -8,15 +8,92 @@ var RelateUrl = require('relateurl');
@@ -259,7 +259,7 @@ index f59851c..74c95a0 100644
  
 +  // Keep handlers in which a custom fragment may complete a character reference
 +  if (eventAttribute && (options.decodeEntities || options.minifiesJS) && /&(?:amp;)?#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
-+    return { attr: attr, name: attrName, value: attrValue };
++    return { attr: attr, name: attrName, value: attrValue.replace(fallbackEnd, '&lt;') };
 +  }
    if (options.decodeEntities && attrValue) {
      attrValue = decode(attrValue, { isAttributeValue: true });
@@ -753,7 +753,7 @@ index f59851c..74c95a0 100644
        var isClosingTag = Boolean(results[0].match(endTag));
        var shouldKeepSameLine = noNewlinesBeforeTagClose && isClosingTag;
 diff --git a/src/htmlparser.js b/src/htmlparser.js
-index 17e3bdd..d806332 100644
+index 17e3bdd..9b13f3b 100644
 --- a/src/htmlparser.js
 +++ b/src/htmlparser.js
 @@ -31,20 +31,19 @@
@@ -1008,7 +1008,7 @@ index 17e3bdd..d806332 100644
              if (handler.doctype) {
                handler.doctype(doctypeMatch[0]);
              }
-@@ -176,29 +315,93 @@ class HTMLParser {
+@@ -176,29 +315,94 @@ class HTMLParser {
            }
  
            // End tag:
@@ -1049,6 +1049,7 @@ index 17e3bdd..d806332 100644
 +                startTagMatch.written = toSource(startTagMatch.attrs.map(function(attr) { return attr[0]; }).join(''));
 +              }
 +            }
++            if (keepFallbackRest(html.slice(0, html.length - startTagMatch.rest.length), false, true)) continue;
              html = startTagMatch.rest;
 +            if (fallbackTag.test(startTagMatch.tagName)) {
 +              openFallback(startTagMatch.tagName);
@@ -1106,7 +1107,7 @@ index 17e3bdd..d806332 100644
          var text;
          if (textEnd >= 0) {
            text = html.substring(0, textEnd);
-@@ -209,15 +412,20 @@ class HTMLParser {
+@@ -209,15 +413,20 @@ class HTMLParser {
            html = '';
          }
  
@@ -1129,7 +1130,7 @@ index 17e3bdd..d806332 100644
            }
            else {
              nextTag = '';
-@@ -231,22 +439,38 @@ class HTMLParser {
+@@ -231,22 +440,38 @@ class HTMLParser {
        }
        else {
          var stackedTag = lastTag.toLowerCase();
@@ -1175,20 +1176,24 @@ index 17e3bdd..d806332 100644
  
          await parseEndTag('</' + stackedTag + '>', stackedTag);
        }
-@@ -261,11 +485,68 @@ class HTMLParser {
+@@ -261,11 +486,72 @@ class HTMLParser {
        await parseEndTag();
      }
  
 +    // Where browsers end an open element within `markup`, they read what follows in another place
 +    // than this parser does, so that only the source is safe to write from there on
-+    function keepFallbackRest(markup, isClosed) {
++    function keepFallbackRest(markup, isClosed, onlyRestored) {
++      if (!isClosed && !openFallbacks.length) return false;
++      const restore = handler.toSource || handler.fallbackSource;
++      const source = restore ? restore(markup) : markup;
++      if (onlyRestored && source === markup) return false;
 +      var ended = isClosed || openFallbacks.some(function(tag) {
-+        return new RegExp('</' + tag + '[\\s/>]', 'i').test(markup);
++        return new RegExp('</' + tag + '[\\s/>]', 'i').test(source);
 +      });
 +      if (!ended || !handler.fallbackRest) {
 +        return false;
 +      }
-+      handler.fallbackRest(html);
++      handler.fallbackRest(source === markup ? html : restore(html));
 +      html = '';
 +      stack.length = 0;
 +      lastTag = '';
@@ -1245,7 +1250,7 @@ index 17e3bdd..d806332 100644
            attrs: []
          };
          input = input.slice(start[0].length);
-@@ -283,7 +564,7 @@ class HTMLParser {
+@@ -283,7 +569,7 @@ class HTMLParser {
      }
  
      async function closeIfFound(tagName) {
@@ -1254,7 +1259,7 @@ index 17e3bdd..d806332 100644
          await parseEndTag('', tagName);
          return true;
        }
-@@ -315,7 +596,7 @@ class HTMLParser {
+@@ -315,7 +601,7 @@ class HTMLParser {
        }
  
        if (!handler.html5 && !inline(tagName)) {
@@ -1263,7 +1268,7 @@ index 17e3bdd..d806332 100644
            await parseEndTag('', lastTag);
          }
        }
-@@ -388,7 +669,7 @@ class HTMLParser {
+@@ -388,7 +674,7 @@ class HTMLParser {
        }
  
        if (handler.start) {
@@ -1272,7 +1277,7 @@ index 17e3bdd..d806332 100644
        }
      }
  
-@@ -467,6 +748,9 @@ exports.HTMLtoXML = function(html) {
+@@ -467,6 +753,9 @@ exports.HTMLtoXML = function(html) {
      comment: function(text) {
        results += '<!--' + text + '-->';
      },
