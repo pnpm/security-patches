@@ -1,8 +1,8 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..6d0cc3f096efc4d909c42e1c9989ea4404bff7d0 100644
+index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..eac13385a616a24e2a940a5fb577e62344959bfb 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -346,6 +346,364 @@ const analyzeRepeatedExtglob = (body, options) => {
+@@ -346,6 +346,429 @@ const analyzeRepeatedExtglob = (body, options) => {
    return { risky: false };
  };
  
@@ -51,6 +51,43 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..6d0cc3f096efc4d909c42e1c9989ea44
 +      (body === nested.value + '/' || body === '/' + nested.value);
 +    return { risky: !separate };
 +  }
++  // Sorted neighbors suffice to check whether a word can start another.
++  // For directory names, work backwards from the mandatory separator.
++  const unambiguous = (words, reverse = false) => {
++    const keys = words.map(word => {
++      const key = flags.includes('i') ? word.toLowerCase() : word;
++      return reverse ? key.split('').reverse().join('') : key;
++    }).sort();
++    return keys.every((key, i) => !i || !key.startsWith(keys[i - 1]));
++  };
++
++  if (token.conditions > 1 && /\/\*\*$/.test(body)) {
++    const branches = splitTopLevel(body);
++    const last = branches.pop().slice(0, -3);
++    const lastIndex = bodyTokens.length - (opts.bash ? 2 : 1);
++    const slash = bodyTokens[lastIndex - 1];
++    const end = bodyTokens[lastIndex];
++    if (/^[a-zA-Z0-9_-]+$/.test(last) && slash && slash.type === 'slash' &&
++      (end.type === 'globstar' || (opts.bash && end.type === 'star'))) {
++      // The final recursive wildcard can absorb any following copy.
++      // Keep the emitted slash and end guard, which differ by version.
++      const tail = last + slash.output + end.output;
++      if (branches.every(branch => /^[a-zA-Z0-9_-]+$/.test(branch)) && unambiguous(branches)) {
++        const word = '(?:' + branches.join('|') + ')';
++        return bounded(word + '+|' + word + '*' + tail);
++      }
++      if (branches.every(branch => /^[a-zA-Z0-9_-]+\/\*\*?$/.test(branch))) {
++        if (opts.bash) return { risky: false, collapse: true };
++        const dirs = branches.map(branch => branch.split('/')[0]);
++        const sep = bodyTokens.find(tok => tok.type === 'slash');
++        const star = bodyTokens.find(tok => tok.type === 'star');
++        if (star && unambiguous(dirs, true)) {
++          const dir = '(?:(?:' + dirs.join('|') + ')' + sep.output + star.output + ')';
++          return bounded(dir + '+|' + dir + '*' + tail);
++        }
++      }
++    }
++  }
 +  if (bodyTokens.some(tok => tok.type === 'globstar')) {
 +    // At either end of a path the globstar can absorb the other copies.
 +    const edge = /^(?:\*\*\/[a-zA-Z0-9_./-]+|[a-zA-Z0-9_./-]+\/\*\*)$/.test(body);
@@ -91,16 +128,27 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..6d0cc3f096efc4d909c42e1c9989ea44
 +    return next !== undefined && next.type === 'paren' && next.extglob === true && next.value[0] === '(';
 +  };
 +
++  // The final star either quantifies the group or absorbs the
++  // following repetitions, depending on the regex option.
++  if (/^\([a-zA-Z0-9_-]+\)\*$/.test(body)) {
++    return { risky: false, collapse: true };
++  }
++
 +  // Inspect the emitted token: with literalBrackets or nobracket the
 +  // plus may quantify only a literal closing bracket, not the whole word.
-+  const quantified = tok => tok.type === 'plus' && (tok.output || tok.value) === '+';
++  const quantified = tok => isRegexQuantifier(tok) || (tok.type === 'plus' && (tok.output || tok.value) === '+');
 +  if (opts.regex !== false && bodyTokens.some(quantified)) {
 +    const atom = bodyTokens[0].output || bodyTokens[0].value;
 +    if (bodyTokens.length === 2 && quantified(bodyTokens[1]) &&
 +      (/^[a-zA-Z0-9_-]$/.test(atom) || (bodyTokens[0].type === 'bracket' &&
-+        (atom.startsWith('[') || atom.startsWith('(')) && /^\[[a-zA-Z0-9_-]+\]\+$/.test(body)))) {
++        (atom.startsWith('[') || atom.startsWith('(')) && /^\[[a-zA-Z0-9_-]+\][+*]$/.test(body)))) {
 +      return { risky: false, collapse: true };
 +    }
++
++    if (/^\([a-zA-Z0-9_-]+\)[+*]$/.test(body)) {
++      return { risky: false, collapse: true };
++    }
++    if (bodyTokens.some(isRegexQuantifier)) return { risky: true };
 +
 +    if (token.conditions > 1) {
 +      // Repeating a union of single characters already permits runs of
@@ -131,9 +179,21 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..6d0cc3f096efc4d909c42e1c9989ea44
 +          }
 +          sets.push(value);
 +        }
-+        const one = '(?=' + sets.join('|') + ')' + chars.QMARK;
-+        const choices = [...literals.values()];
-+        if (sets.length) choices.push(one);
++        const choices = [];
++        const union = '(?:' + sets.join('|') + ')';
++        // Some ranges also include brackets and separators. Drop any
++        // bracket word already covered by the single-character union:
++        // otherwise the same input admits two different tokenizations.
++        let one;
++        try {
++          if (sets.length) one = new RegExp('^' + union + '$', flags);
++        } catch {
++          return { risky: true };
++        }
++        for (const [word, literal] of literals) {
++          if (!one || ![...word].every(ch => one.test(ch))) choices.push(literal);
++        }
++        if (one) choices.push('(?=' + union + ')[\\s\\S]');
 +        return bounded('(?:' + choices.join('|') + ')+');
 +      }
 +      return { risky: true };
@@ -242,14 +302,12 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..6d0cc3f096efc4d909c42e1c9989ea44
 +      }
 +    }
 +
-+    // A run of fixed-width literals needs no backtracking between
++    // A run of prefix-free literals needs no backtracking between
 +    // alternatives. The wildcard absorbs the run on its own side.
 +    const fixed = branches.filter(branch => /^[a-zA-Z0-9_.-]+$/.test(branch));
 +    const wild = branches.filter(branch => branch.includes('*'));
 +    if (fixed.length && wild.length &&
-+      (fixed.length === 1 || !flags.includes('i')) &&
-+      fixed.length + wild.length === branches.length &&
-+      fixed.every(branch => branch.length === fixed[0].length)) {
++      fixed.length + wild.length === branches.length && unambiguous(fixed)) {
 +      const disjoint = index => {
 +        if (opts.bash || wild.length !== 1) return false;
 +        const edge = value => value[index < 0 ? value.length - 1 : 0].toLowerCase();
@@ -277,6 +335,13 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..6d0cc3f096efc4d909c42e1c9989ea44
 +        return bounded(word + '+|' + word + '*(?:' + tails.join('|') + ')', disjoint(0));
 +      }
 +
++      // The first interior star can absorb everything up to the
++      // last suffix. Only literal words can occur outside that pair.
++      if (wild.length === 1 && /^[a-zA-Z0-9_-]+\*[a-zA-Z0-9_-]+$/.test(wild[0])) {
++        const [left, right] = wild[0].split('*');
++        const star = opts.bash ? '.*?' : capturedStar;
++        return bounded(word + '+|' + word + '*' + left + star + right + word + '*');
++      }
 +      // Each further directory prefix consumes a mandatory separator.
 +      // The preceding star absorbs any intervening literal alternatives.
 +      if (!opts.bash && wild.length === 1 && /^[a-zA-Z0-9_.-]+\/\*$/.test(wild[0])) {
@@ -367,7 +432,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..6d0cc3f096efc4d909c42e1c9989ea44
  /**
   * Parse the given input string.
   * @param {String} input
-@@ -510,7 +868,8 @@ const parse = (input, options) => {
+@@ -510,7 +933,8 @@ const parse = (input, options) => {
  
      if (tok.value || tok.output) append(tok);
      if (prev && prev.type === 'text' && tok.type === 'text') {
@@ -377,7 +442,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..6d0cc3f096efc4d909c42e1c9989ea44
        prev.value += tok.value;
        return;
      }
-@@ -539,7 +898,15 @@ const parse = (input, options) => {
+@@ -539,7 +963,15 @@ const parse = (input, options) => {
    const extglobClose = token => {
      const literal = input.slice(token.startIndex, state.index + 1);
      const body = input.slice(token.startIndex + 2, state.index);
@@ -394,7 +459,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..6d0cc3f096efc4d909c42e1c9989ea44
  
      if ((token.type === 'plus' || token.type === 'star') && analysis.risky) {
        const safeOutput = analysis.safeOutput
-@@ -548,6 +915,8 @@ const parse = (input, options) => {
+@@ -548,6 +980,8 @@ const parse = (input, options) => {
        const open = tokens[token.tokensIndex];
  
        open.type = 'text';
@@ -403,7 +468,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..6d0cc3f096efc4d909c42e1c9989ea44
        open.value = literal;
        open.output = safeOutput || utils.escapeRegex(literal);
  
-@@ -560,11 +929,16 @@ const parse = (input, options) => {
+@@ -560,11 +994,16 @@ const parse = (input, options) => {
        state.output = token.output + open.output;
        state.backtrack = true;
  
@@ -421,7 +486,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..6d0cc3f096efc4d909c42e1c9989ea44
      let output = token.close + (opts.capture ? ')' : '');
      let rest;
  
-@@ -595,7 +969,7 @@ const parse = (input, options) => {
+@@ -595,7 +1034,7 @@ const parse = (input, options) => {
        }
      }
  
@@ -430,7 +495,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..6d0cc3f096efc4d909c42e1c9989ea44
      decrement('parens');
    };
  
-@@ -1080,7 +1454,9 @@ const parse = (input, options) => {
+@@ -1080,7 +1519,9 @@ const parse = (input, options) => {
        }
  
        if ((prev && (prev.type === 'bracket' || prev.type === 'paren' || prev.type === 'brace')) || state.parens > 0) {
@@ -441,7 +506,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..6d0cc3f096efc4d909c42e1c9989ea44
          continue;
        }
  
-@@ -1264,7 +1640,9 @@ const parse = (input, options) => {
+@@ -1264,7 +1705,9 @@ const parse = (input, options) => {
      }
  
      if (prev && (prev.type === 'bracket' || prev.type === 'paren') && opts.regex === true) {
