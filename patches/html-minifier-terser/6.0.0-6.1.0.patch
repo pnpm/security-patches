@@ -1,5 +1,5 @@
 diff --git a/src/htmlminifier.js b/src/htmlminifier.js
-index f59851c..6900daf 100644
+index f59851c..1f77537 100644
 --- a/src/htmlminifier.js
 +++ b/src/htmlminifier.js
 @@ -9,14 +9,90 @@ var TokenChain = require('./tokenchain');
@@ -241,7 +241,7 @@ index f59851c..6900daf 100644
      attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
    }
  
-@@ -647,6 +743,304 @@ function identity(value) {
+@@ -647,6 +743,316 @@ function identity(value) {
    return value;
  }
  
@@ -306,9 +306,9 @@ index f59851c..6900daf 100644
 +    return escapes[char] || unescapeCharacter(char, octal ? parseInt(octal, 8) : parseInt(point || unicode || hex, 16), mask);
 +  });
 +  // Minifying joins strings, which must not write delimiters either
-+  return !mask ? decoded : decoded.replace(/(?:["'`]\s*\+\s*["'`])+/g, function(match, index) {
++  return decoded.replace(/(?:["'`]\s*\+\s*["'`])+/g, function(match, index) {
 +    const before = decoded.slice(Math.max(0, index - 4), index);
-+    return joinsDelimiter(before, decoded.substr(index + match.length, 4)) ? '\0' : '';
++    return mask && joinsDelimiter(before, decoded.substr(index + match.length, 4)) ? '\0' : '';
 +  });
 +}
 +
@@ -333,7 +333,7 @@ index f59851c..6900daf 100644
 +function revealsTemplateCode(strings, source, output, options, decode) {
 +  let texts;
 +  // Checks search all of the code, so there is a limit to them, past which the source is to be kept
-+  let budget = 2e9;
++  let budget = 2e7;
 +  const checked = new Map();
 +  source = options.restoreFragments(source);
 +  output = options.restoreFragments(output);
@@ -344,7 +344,7 @@ index f59851c..6900daf 100644
 +  function isRevealed(code, end) {
 +    const key = end + code;
 +    if (!checked.has(key)) {
-+      budget -= source.length + output.length;
++      budget -= (end ? 16 : 4) * source.length + 2 * output.length;
 +      checked.set(key, budget < 0 || check(code, end));
 +    }
 +    return checked.get(key);
@@ -492,7 +492,7 @@ index f59851c..6900daf 100644
 +  let last = -1;
 +  let afterTag = false;
 +  let inTag = false;
-+  let inRawText = false;
++  let inRawText = '';
 +  buffer.forEach(function(raw, i) {
 +    const segment = options.restoreFragments(restoreIgnore(raw));
 +    if (!segment) {
@@ -501,7 +501,12 @@ index f59851c..6900daf 100644
 +    const isTag = inTag || /^<\/?[a-z_:]/i.test(raw);
 +    if (isTag) {
 +      if (!inTag) {
-+        inRawText = /^<(?:textarea|title)\b/i.test(raw);
++        const tag = /^<(\/?)(textarea|title)(?=[\s/>]|$)/i.exec(raw);
++        if (tag) {
++          const name = tag[2].toLowerCase();
++          if (!inRawText && !tag[1]) inRawText = name;
++          else if (tag[1] && name === inRawText) inRawText = '';
++        }
 +      }
 +      inTag = !/>$/.test(raw);
 +    } else if (last !== -1 && !afterTag) {
@@ -535,8 +540,15 @@ index f59851c..6900daf 100644
 +    }
 +    // Comments are text in these elements
 +    const before = restoreIgnore(buffer[junction.last]);
-+    if (junction.inRawText && /[^\w\s;&>]$/.test(before)) {
-+      buffer[junction.last] = before.slice(0, -1) + '&#' + before.charCodeAt(before.length - 1) + ';';
++    if (junction.inRawText) {
++      if (/&(?:#[xX]?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);?$/.test(before)) {
++        const after = restoreIgnore(buffer[junction.i]);
++        const point = after.codePointAt(0);
++        buffer[junction.i] = '&#' + point + ';' + after.slice(point > 0xffff ? 2 : 1);
++      } else {
++        const start = before.length - (/[\uD800-\uDBFF][\uDC00-\uDFFF]$/.test(before) ? 2 : 1);
++        buffer[junction.last] = before.slice(0, start) + '&#' + before.codePointAt(start) + ';';
++      }
 +    } else {
 +      buffer[junction.i] = '<!---->' + buffer[junction.i];
 +    }
@@ -546,7 +558,7 @@ index f59851c..6900daf 100644
  function processOptions(values) {
    var options = {
      name: function(name) {
-@@ -689,7 +1083,7 @@ function processOptions(values) {
+@@ -689,7 +1095,7 @@ function processOptions(values) {
          value = {};
        }
        options.minifyCSS = function(text, type) {
@@ -555,7 +567,7 @@ index f59851c..6900daf 100644
            return prefix + quote + options.minifyURLs(url) + quote + suffix;
          });
          var cleanCssOutput = new CleanCSS(value).minify(wrapCSS(text, type));
-@@ -710,7 +1104,7 @@ function processOptions(values) {
+@@ -710,7 +1116,7 @@ function processOptions(values) {
        (value.parse || (value.parse = {})).bare_returns = false;
        options.minifyJS = async function(text, inline) {
          var start = text.match(/^\s*<!--.*/);
@@ -564,7 +576,7 @@ index f59851c..6900daf 100644
          value.parse.bare_returns = inline;
          try {
            const result = await Terser.minify(code, value);
-@@ -746,6 +1140,7 @@ function processOptions(values) {
+@@ -746,6 +1152,7 @@ function processOptions(values) {
        options[key] = value;
      }
    });
@@ -572,7 +584,7 @@ index f59851c..6900daf 100644
    return options;
  }
  
-@@ -851,6 +1246,8 @@ async function minify(value, options, partialMarkup) {
+@@ -851,6 +1258,8 @@ async function minify(value, options, partialMarkup) {
    }
  
    var buffer = [],
@@ -581,7 +593,7 @@ index f59851c..6900daf 100644
        charsPrevTag,
        currentChars = '',
        hasChars,
-@@ -891,12 +1288,17 @@ async function minify(value, options, partialMarkup) {
+@@ -891,12 +1300,17 @@ async function minify(value, options, partialMarkup) {
      return re.source;
    });
    if (customFragments.length) {
@@ -602,7 +614,7 @@ index f59851c..6900daf 100644
          if (options.minifyCSS) {
            options.minifyCSS = (function(fn) {
              return function(text, type) {
-@@ -933,7 +1335,7 @@ async function minify(value, options, partialMarkup) {
+@@ -933,7 +1347,7 @@ async function minify(value, options, partialMarkup) {
          }
        }
        var token = uidAttr + ignoredCustomMarkupChunks.length + uidAttr;
@@ -611,7 +623,7 @@ index f59851c..6900daf 100644
        return '\t' + token + '\t';
      });
    }
-@@ -957,6 +1359,7 @@ async function minify(value, options, partialMarkup) {
+@@ -957,6 +1371,7 @@ async function minify(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -619,7 +631,7 @@ index f59851c..6900daf 100644
    }
  
    function removeEndTag() {
-@@ -965,20 +1368,32 @@ async function minify(value, options, partialMarkup) {
+@@ -965,20 +1380,32 @@ async function minify(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -660,7 +672,7 @@ index f59851c..6900daf 100644
    }
  
    // look for trailing whitespaces from previously processed text
-@@ -1003,7 +1418,7 @@ async function minify(value, options, partialMarkup) {
+@@ -1003,7 +1430,7 @@ async function minify(value, options, partialMarkup) {
      html5: options.html5,
  
      start: async function(tag, attrs, unary, unarySlash, autoGenerated) {
@@ -669,7 +681,7 @@ index f59851c..6900daf 100644
          options = Object.create(options);
          options.caseSensitive = true;
          options.keepClosingSlash = true;
-@@ -1089,7 +1504,7 @@ async function minify(value, options, partialMarkup) {
+@@ -1089,7 +1516,7 @@ async function minify(value, options, partialMarkup) {
        }
      },
      end: function(tag, attrs, autoGenerated) {
@@ -678,7 +690,7 @@ index f59851c..6900daf 100644
          options = Object.getPrototypeOf(options);
        }
        tag = options.name(tag);
-@@ -1157,8 +1572,12 @@ async function minify(value, options, partialMarkup) {
+@@ -1157,8 +1584,12 @@ async function minify(value, options, partialMarkup) {
      chars: async function(text, prevTag, nextTag) {
        prevTag = prevTag === '' ? 'comment' : prevTag;
        nextTag = nextTag === '' ? 'comment' : nextTag;
@@ -692,7 +704,7 @@ index f59851c..6900daf 100644
        }
        if (options.collapseWhitespace) {
          if (!stackNoTrimWhitespace.length) {
-@@ -1170,7 +1589,7 @@ async function minify(value, options, partialMarkup) {
+@@ -1170,7 +1601,7 @@ async function minify(value, options, partialMarkup) {
                }
                if (buffer.length > 1 && (!prevComment || !options.conservativeCollapse && / $/.test(currentChars))) {
                  var charsIndex = buffer.length - 2;
@@ -701,7 +713,7 @@ index f59851c..6900daf 100644
                    text = trailingSpaces + text;
                    return '';
                  });
-@@ -1206,7 +1625,7 @@ async function minify(value, options, partialMarkup) {
+@@ -1206,7 +1637,7 @@ async function minify(value, options, partialMarkup) {
          }
        }
        if (options.processScripts && specialContentTags(currentTag)) {
@@ -710,7 +722,7 @@ index f59851c..6900daf 100644
        }
        if (isExecutableScript(currentTag, currentAttrs)) {
          text = await options.minifyJS(text);
-@@ -1229,7 +1648,7 @@ async function minify(value, options, partialMarkup) {
+@@ -1229,7 +1660,7 @@ async function minify(value, options, partialMarkup) {
          optionalEndTag = '';
        }
        charsPrevTag = /^\s*$/.test(text) ? prevTag : 'comment';
@@ -719,23 +731,24 @@ index f59851c..6900daf 100644
          // Escape any `&` symbols that start either:
          // 1) a legacy named character reference (i.e. one that doesn't end with `;`)
          // 2) or any other character reference (i.e. one that does end with `;`)
-@@ -1296,8 +1715,14 @@ async function minify(value, options, partialMarkup) {
+@@ -1296,8 +1727,14 @@ async function minify(value, options, partialMarkup) {
      squashTrailingWhitespace('br');
    }
  
+-  return joinResultSegments(buffer, options, uidPattern ? function(str) {
+-    return str.replace(uidPattern, function(match, prefix, index, suffix) {
 +  separateDelimiters(buffer, options, function(str) {
 +    return uidIgnore ? str.replace(new RegExp('<!--' + uidIgnore + '([0-9]+)-->', 'g'), function(match, index) {
 +      return ignoredMarkupChunks[+index];
 +    }) : str;
 +  });
 +
-   return joinResultSegments(buffer, options, uidPattern ? function(str) {
--    return str.replace(uidPattern, function(match, prefix, index, suffix) {
++  return joinResultSegments(buffer, options, uidPattern ? function(str, context, position) {
 +    return str.replace(uidPattern, function(match, prefix, index, suffix, offset, text) {
        var chunk = ignoredCustomMarkupChunks[+index][0];
        if (options.collapseWhitespace) {
          if (prefix !== '\t') {
-@@ -1306,10 +1731,11 @@ async function minify(value, options, partialMarkup) {
+@@ -1306,10 +1743,11 @@ async function minify(value, options, partialMarkup) {
          if (suffix !== '\t') {
            chunk += suffix;
          }
@@ -744,10 +757,36 @@ index f59851c..6900daf 100644
            preserveLineBreaks: options.preserveLineBreaks,
            conservativeCollapse: !options.trimCustomFragments
          }, /^[ \n\r\t\f]/.test(chunk), /[ \n\r\t\f]$/.test(chunk));
-+        return keepsApart(text, offset, match.length, collapsed) ? collapsed : chunk;
++        return keepsApart(context || text, (position || 0) + offset, match.length, collapsed) ? collapsed : chunk;
        }
        return chunk;
      });
+@@ -1326,19 +1764,23 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
+   var noNewlinesBeforeTagClose = options.noNewlinesBeforeTagClose;
+ 
+   if (maxLineLength) {
++    const context = results.join('');
++    let position = 0;
+     var line = '', lines = [];
+     while (results.length) {
+       var len = line.length;
+       var end = results[0].indexOf('\n');
++      const segmentLength = end < 0 ? results[0].length : end + 1;
+       var isClosingTag = Boolean(results[0].match(endTag));
+       var shouldKeepSameLine = noNewlinesBeforeTagClose && isClosingTag;
+       if (end < 0) {
+-        line += restoreIgnore(restoreCustom(results.shift()));
++        line += restoreIgnore(restoreCustom(results.shift(), context, position));
+       }
+       else {
+-        line += restoreIgnore(restoreCustom(results[0].slice(0, end)));
++        line += restoreIgnore(restoreCustom(results[0].slice(0, end), context, position));
+         results[0] = results[0].slice(end + 1);
+       }
++      position += segmentLength;
+       if (len > 0 && line.length > maxLineLength && !shouldKeepSameLine) {
+         lines.push(line.slice(0, len));
+         line = line.slice(len);
 diff --git a/src/htmlparser.js b/src/htmlparser.js
 --- a/src/htmlparser.js
 +++ b/src/htmlparser.js
