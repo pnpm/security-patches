@@ -132,7 +132,7 @@ index d29c3b9..0f17752 100644
  
  const decSmallNumber = (buf, off, size) =>
 diff --git a/lib/parse.js b/lib/parse.js
-index 43d4383..307409f 100644
+index 43d4383..6b1ccd8 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
 @@ -26,6 +26,8 @@ const Header = require('./header.js')
@@ -206,7 +206,7 @@ index 43d4383..307409f 100644
      this[EX] = null
      this[GEX] = null
      this[ENDED] = false
-@@ -103,40 +146,97 @@ module.exports = warner(class Parser extends EE {
+@@ -103,40 +146,110 @@ module.exports = warner(class Parser extends EE {
  
    [CONSUMEHEADER] (chunk, position) {
      let header
@@ -230,7 +230,18 @@ index 43d4383..307409f 100644
 +      try {
 +        header = new Header(copy, 0, this[EX], this[GEX])
 +      } catch (_) {
-+        return this.abort(er.message, er)
++        // A bad checksum means only this block is discarded. Decode
++        // the checksum on its own before treating a bad size as fatal.
++        const check = Buffer.alloc(512)
++        check.set(block.subarray(148, 156), 148)
++        try {
++          header = new Header(check)
++        } catch (invalidChecksum) {
++          header = {}
++        }
++        if (header.cksum === sum) {
++          return this.abort(er.message, er)
++        }
 +      }
 +      header.cksumValid = sum === header.cksum
 +      header.nullBlock = false
@@ -242,6 +253,7 @@ index 43d4383..307409f 100644
 -    else if (!header.cksumValid)
 +    else if (!header.cksumValid) {
 +      this[EX] = null
++      this[GNUNAMES].clear()
        this.warn('invalid entry', header)
 -    else if (!header.path)
 -      this.warn('invalid: path is required', header)
@@ -280,6 +292,7 @@ index 43d4383..307409f 100644
 +        // header, so the next header does not get them. The body is
 +        // skipped.
 +        this[EX] = null
++        this[GNUNAMES].clear()
 +        if (entry.remain > 0) {
 +          entry.ignore = true
 +          this[WRITEENTRY] = entry
@@ -320,7 +333,7 @@ index 43d4383..307409f 100644
            entry.ignore = entry.ignore || !this.filter(entry.path, entry)
            if (entry.ignore) {
              this[EMIT]('ignoredEntry', entry)
-@@ -242,6 +342,17 @@ module.exports = warner(class Parser extends EE {
+@@ -242,6 +355,17 @@ module.exports = warner(class Parser extends EE {
      switch (entry.type) {
        case 'ExtendedHeader':
        case 'OldExtendedHeader':
@@ -338,7 +351,7 @@ index 43d4383..307409f 100644
          this[EX] = Pax.parse(this[META], this[EX], false)
          break
  
-@@ -269,7 +380,9 @@ module.exports = warner(class Parser extends EE {
+@@ -269,7 +393,9 @@ module.exports = warner(class Parser extends EE {
      this[ABORTED] = true
      this.warn(msg, error)
      this.emit('abort', error)

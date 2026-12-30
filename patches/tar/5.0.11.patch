@@ -132,7 +132,7 @@ index 5d88f6c..f3b23a6 100644
  
  const decSmallNumber = (buf, off, size) =>
 diff --git a/lib/parse.js b/lib/parse.js
-index d9a49ad..e0714e3 100644
+index d9a49ad..4230e01 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
 @@ -26,6 +26,8 @@ const Header = require('./header.js')
@@ -206,7 +206,7 @@ index d9a49ad..e0714e3 100644
      this[EX] = null
      this[GEX] = null
      this[ENDED] = false
-@@ -124,10 +167,30 @@ module.exports = warner(class Parser extends EE {
+@@ -124,10 +167,41 @@ module.exports = warner(class Parser extends EE {
      if (this[SAW_VALID_ENTRY] === null)
        this[SAW_VALID_ENTRY] = false
      let header
@@ -230,7 +230,18 @@ index d9a49ad..e0714e3 100644
 +      try {
 +        header = new Header(copy, 0, this[EX], this[GEX])
 +      } catch (_) {
-+        return this.abort(er)
++        // A bad checksum means only this block is discarded. Decode
++        // the checksum on its own before treating a bad size as fatal.
++        const check = Buffer.alloc(512)
++        check.set(block.subarray(148, 156), 148)
++        try {
++          header = new Header(check)
++        } catch (invalidChecksum) {
++          header = {}
++        }
++        if (header.cksum === sum) {
++          return this.abort(er)
++        }
 +      }
 +      header.cksumValid = sum === header.cksum
 +      header.nullBlock = false
@@ -238,13 +249,14 @@ index d9a49ad..e0714e3 100644
      }
  
      if (header.nullBlock) {
-@@ -143,18 +206,43 @@ module.exports = warner(class Parser extends EE {
+@@ -143,18 +217,45 @@ module.exports = warner(class Parser extends EE {
        }
      } else {
        this[SAW_NULL_BLOCK] = false
 -      if (!header.cksumValid)
 +      if (!header.cksumValid) {
 +        this[EX] = null
++        this[GNUNAMES].clear()
          this.warn('TAR_ENTRY_INVALID', 'checksum failure', {header})
 -      else if (!header.path)
 -        this.warn('TAR_ENTRY_INVALID', 'path is required', {header})
@@ -281,6 +293,7 @@ index d9a49ad..e0714e3 100644
 +          // header, so the next header does not get them. The body is
 +          // skipped, and does not make the archive valid.
 +          this[EX] = null
++          this[GNUNAMES].clear()
 +          if (entry.remain > 0) {
 +            entry.ignore = true
 +            this[WRITEENTRY] = entry
@@ -293,7 +306,7 @@ index d9a49ad..e0714e3 100644
  
            // we do this for meta & ignored entries as well, because they
            // are still valid tar, or else we wouldn't know to ignore them
-@@ -172,18 +260,25 @@ module.exports = warner(class Parser extends EE {
+@@ -172,18 +273,25 @@ module.exports = warner(class Parser extends EE {
            }
  
            if (entry.meta) {
@@ -324,7 +337,7 @@ index d9a49ad..e0714e3 100644
              entry.ignore = entry.ignore || !this.filter(entry.path, entry)
  
              if (entry.ignore) {
-@@ -293,6 +388,14 @@ module.exports = warner(class Parser extends EE {
+@@ -293,6 +401,14 @@ module.exports = warner(class Parser extends EE {
      switch (entry.type) {
        case 'ExtendedHeader':
        case 'OldExtendedHeader':
