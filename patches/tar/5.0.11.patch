@@ -157,7 +157,7 @@ index 8761d83..0052399 100644
  
      if (this.path === '')
 diff --git a/lib/create.js b/lib/create.js
-index a37aa52..363f863 100644
+index a37aa52..69c0894 100644
 --- a/lib/create.js
 +++ b/lib/create.js
 @@ -41,7 +41,12 @@ const createFileSync = (opt, files) => {
@@ -174,15 +174,25 @@ index a37aa52..363f863 100644
  }
  
  const createFile = (opt, files, cb) => {
-@@ -54,6 +59,7 @@ const createFile = (opt, files, cb) => {
+@@ -54,6 +59,17 @@ const createFile = (opt, files, cb) => {
    const promise = new Promise((res, rej) => {
      stream.on('error', rej)
      stream.on('close', res)
-+    p.once('error', () => stream.end())
++    p.once('error', () => {
++      if (typeof p.unpipe === 'function') {
++        p.unpipe(stream)
++      } else {
++        // Older Minipass uses a list for the sole output pipe.
++        const pipe = p.pipes.shift()
++        if (pipe) stream.removeListener('drain', pipe.ondrain)
++      }
++      stream.end()
++      p.resume()
++    })
      p.on('error', rej)
    })
  
-@@ -86,6 +92,7 @@ const addFilesAsync = (p, files) => {
+@@ -86,6 +102,7 @@ const addFilesAsync = (p, files) => {
          noResume: true,
          onentry: entry => p.add(entry)
        }).then(_ => addFilesAsync(p, files))
@@ -209,7 +219,7 @@ index d9a49ad..c98c13b 100644
                this[META] = ''
                entry.on('data', c => this[META] += c)
 diff --git a/lib/replace.js b/lib/replace.js
-index 84525fb..91716a4 100644
+index 84525fb..339cd52 100644
 --- a/lib/replace.js
 +++ b/lib/replace.js
 @@ -95,7 +95,12 @@ const streamSync = (opt, p, position, fd, files) => {
@@ -226,15 +236,25 @@ index 84525fb..91716a4 100644
  }
  
  const replace = (opt, files, cb) => {
-@@ -179,6 +184,7 @@ const replace = (opt, files, cb) => {
+@@ -179,6 +184,17 @@ const replace = (opt, files, cb) => {
            p.pipe(stream)
            stream.on('error', reject)
            stream.on('close', resolve)
-+          p.once('error', () => stream.end())
++          p.once('error', () => {
++            if (typeof p.unpipe === 'function') {
++              p.unpipe(stream)
++            } else {
++              // Older Minipass uses a list for the sole output pipe.
++              const pipe = p.pipes.shift()
++              if (pipe) stream.removeListener('drain', pipe.ondrain)
++            }
++            stream.end()
++            p.resume()
++          })
            addFilesAsync(p, files)
          })
        })
-@@ -213,6 +219,7 @@ const addFilesAsync = (p, files) => {
+@@ -213,6 +229,7 @@ const addFilesAsync = (p, files) => {
          noResume: true,
          onentry: entry => p.add(entry)
        }).then(_ => addFilesAsync(p, files))
@@ -242,3 +262,38 @@ index 84525fb..91716a4 100644
      else
        p.add(file)
    }
+diff --git a/lib/extract.js b/lib/extract.js
+index 6d03201..9492cee 100644
+--- a/lib/extract.js
++++ b/lib/extract.js
+@@ -64,17 +64,19 @@ const extractFileSync = opt => {
+   const u = new Unpack.Sync(opt)
+ 
+   const file = opt.file
+-  let threw = true
+-  let fd
+-  const stat = fs.statSync(file)
+-  // This trades a zero-byte read() syscall for a stat
+-  // However, it will usually result in less memory allocation
+-  const readSize = opt.maxReadSize || 16*1024*1024
+-  const stream = new fsm.ReadStreamSync(file, {
+-    readSize: readSize,
+-    size: stat.size
+-  })
+-  stream.pipe(u)
++  const fd = fs.openSync(file, 'r')
++  try {
++    const stat = fs.fstatSync(fd)
++    const stream = new fsm.ReadStreamSync(file, {
++      fd,
++      autoClose: false,
++      readSize: opt.maxReadSize || 16 * 1024 * 1024,
++      size: stat.size
++    })
++    stream.pipe(u)
++  } finally {
++    fs.closeSync(fd)
++  }
+ }
+ 
+ const extractFile = (opt, cb) => {

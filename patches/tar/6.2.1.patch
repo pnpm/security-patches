@@ -252,7 +252,7 @@ index 4a7ca85..cbcf0cd 100644
    string
      .replace(/\n$/, '')
 diff --git a/lib/replace.js b/lib/replace.js
-index 8db6800..9e70d26 100644
+index 8db6800..b116ebe 100644
 --- a/lib/replace.js
 +++ b/lib/replace.js
 @@ -15,6 +15,7 @@ const path = require('path')
@@ -345,15 +345,19 @@ index 8db6800..9e70d26 100644
        }
  
        position += entryBlockSize + 512
-@@ -203,6 +243,7 @@ const replace = (opt, files, cb) => {
+@@ -203,6 +243,11 @@ const replace = (opt, files, cb) => {
            p.pipe(stream)
            stream.on('error', reject)
            stream.on('close', resolve)
-+          p.once('error', () => stream.end())
++          p.once('error', () => {
++            p.unpipe(stream)
++            stream.end()
++            p.resume()
++          })
            addFilesAsync(p, files)
          })
        })
-@@ -238,6 +279,7 @@ const addFilesAsync = (p, files) => {
+@@ -238,6 +283,7 @@ const addFilesAsync = (p, files) => {
          noResume: true,
          onentry: entry => p.add(entry),
        }).then(_ => addFilesAsync(p, files))
@@ -571,7 +575,7 @@ index 7d2f3eb..8836f07 100644
  
      if (this.path === '') {
 diff --git a/lib/create.js b/lib/create.js
-index 9c860d4..e08f859 100644
+index 9c860d4..f34b891 100644
 --- a/lib/create.js
 +++ b/lib/create.js
 @@ -45,7 +45,12 @@ const createFileSync = (opt, files) => {
@@ -588,15 +592,19 @@ index 9c860d4..e08f859 100644
  }
  
  const createFile = (opt, files, cb) => {
-@@ -58,6 +63,7 @@ const createFile = (opt, files, cb) => {
+@@ -58,6 +63,11 @@ const createFile = (opt, files, cb) => {
    const promise = new Promise((res, rej) => {
      stream.on('error', rej)
      stream.on('close', res)
-+    p.once('error', () => stream.end())
++    p.once('error', () => {
++      p.unpipe(stream)
++      stream.end()
++      p.resume()
++    })
      p.on('error', rej)
    })
  
-@@ -91,6 +97,7 @@ const addFilesAsync = (p, files) => {
+@@ -91,6 +101,7 @@ const addFilesAsync = (p, files) => {
          noResume: true,
          onentry: entry => p.add(entry),
        }).then(_ => addFilesAsync(p, files))
@@ -604,3 +612,36 @@ index 9c860d4..e08f859 100644
      } else {
        p.add(file)
      }
+diff --git a/lib/extract.js b/lib/extract.js
+index 5476798..10d926f 100644
+--- a/lib/extract.js
++++ b/lib/extract.js
+@@ -70,15 +70,19 @@ const extractFileSync = opt => {
+   const u = new Unpack.Sync(opt)
+ 
+   const file = opt.file
+-  const stat = fs.statSync(file)
+-  // This trades a zero-byte read() syscall for a stat
+-  // However, it will usually result in less memory allocation
+-  const readSize = opt.maxReadSize || 16 * 1024 * 1024
+-  const stream = new fsm.ReadStreamSync(file, {
+-    readSize: readSize,
+-    size: stat.size,
+-  })
+-  stream.pipe(u)
++  const fd = fs.openSync(file, 'r')
++  try {
++    const stat = fs.fstatSync(fd)
++    const stream = new fsm.ReadStreamSync(file, {
++      fd,
++      autoClose: false,
++      readSize: opt.maxReadSize || 16 * 1024 * 1024,
++      size: stat.size
++    })
++    stream.pipe(u)
++  } finally {
++    fs.closeSync(fd)
++  }
+ }
+ 
+ const extractFile = (opt, cb) => {
