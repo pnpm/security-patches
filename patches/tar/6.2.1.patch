@@ -1,5 +1,5 @@
 diff --git a/lib/create.js b/lib/create.js
-index 9c860d4..e137b82 100644
+index 9c860d4..f34b891 100644
 --- a/lib/create.js
 +++ b/lib/create.js
 @@ -45,7 +45,12 @@ const createFileSync = (opt, files) => {
@@ -28,29 +28,38 @@ index 9c860d4..e137b82 100644
      p.on('error', rej)
    })
  
-@@ -90,7 +100,7 @@ const addFilesAsync = (p, files) => {
-         file: path.resolve(p.cwd, file.slice(1)),
+@@ -91,6 +101,7 @@ const addFilesAsync = (p, files) => {
          noResume: true,
          onentry: entry => p.add(entry),
--      }).then(_ => addFilesAsync(p, files))
-+      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+       }).then(_ => addFilesAsync(p, files))
++        .catch(er => p.emit('error', er))
      } else {
        p.add(file)
      }
 diff --git a/lib/header.js b/lib/header.js
-index 411d5e4..ada86d7 100644
+index 411d5e4..e4d5729 100644
 --- a/lib/header.js
 +++ b/lib/header.js
-@@ -56,7 +56,7 @@ class Header {
+@@ -56,21 +56,19 @@ class Header {
      this.gid = decNumber(buf, off + 116, 8)
      this.size = decNumber(buf, off + 124, 12)
      this.mtime = decDate(buf, off + 136, 12)
 -    this.cksum = decNumber(buf, off + 148, 12)
 +    this.cksum = decCksum(buf, off + 148)
  
-     // if we have extended or global extended headers, apply them now
-     // See https://github.com/npm/node-tar/pull/187
-@@ -68,9 +68,6 @@ class Header {
+-    // if we have extended or global extended headers, apply them now
+-    // See https://github.com/npm/node-tar/pull/187
+-    this[SLURP](ex)
+-    this[SLURP](gex, true)
++    this[TYPE] = decString(buf, off + 156, 1)
++    // Pending PAX fields describe the next real entry, not a metadata record.
++    if (!/^[gxXKLN]$/.test(this[TYPE])) {
++      this[SLURP](ex)
++      this[SLURP](gex, true)
++    }
+ 
+     // old tar versions marked dirs as a file with a trailing /
+-    this[TYPE] = decString(buf, off + 156, 1)
      if (this[TYPE] === '') {
        this[TYPE] = '0'
      }
@@ -60,7 +69,7 @@ index 411d5e4..ada86d7 100644
  
      // tar implementations sometimes incorrectly put the stat(dir).size
      // as the size in the tarball, even though Directory entries are
-@@ -81,8 +78,16 @@ class Header {
+@@ -81,8 +79,16 @@ class Header {
        this.size = 0
      }
  
@@ -78,7 +87,7 @@ index 411d5e4..ada86d7 100644
        this.uname = decString(buf, off + 265, 32)
        this.gname = decString(buf, off + 297, 32)
        this.devmaj = decNumber(buf, off + 329, 8)
-@@ -260,6 +265,31 @@ const decNumber = (buf, off, size) =>
+@@ -260,6 +266,31 @@ const decNumber = (buf, off, size) =>
    buf[off] & 0x80 ? large.parse(buf.slice(off, off + size))
    : decSmallNumber(buf, off, size)
  
@@ -111,7 +120,7 @@ index 411d5e4..ada86d7 100644
  
  const decSmallNumber = (buf, off, size) =>
 diff --git a/lib/parse.js b/lib/parse.js
-index 94e5304..279bae3 100644
+index 94e5304..5c70a5a 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
 @@ -25,8 +25,11 @@ const Header = require('./header.js')
@@ -176,8 +185,17 @@ index 94e5304..279bae3 100644
        } else if (!header.path) {
          this.warn('TAR_ENTRY_INVALID', 'path is required', { header })
        } else {
-@@ -198,7 +221,11 @@ module.exports = warner(class Parser extends EE {
-               entry.resume()
+@@ -192,13 +215,16 @@ module.exports = warner(class Parser extends EE {
+ 
+           if (entry.meta) {
+             if (entry.size > this.maxMetaEntrySize) {
+-              entry.ignore = true
+-              this[EMIT]('ignoredEntry', entry)
+-              this[STATE] = 'ignore'
+-              entry.resume()
++              // The header can set the size and the name of the next entry, so the
++              // parser cannot continue without it.
++              this.abort(new Error(`${entry.type} entry larger than maxMetaEntrySize`))
              } else if (entry.size > 0) {
                this[META] = ''
 -              entry.on('data', c => this[META] += c)
@@ -189,7 +207,7 @@ index 94e5304..279bae3 100644
                this[STATE] = 'meta'
              }
            } else {
-@@ -226,11 +253,26 @@ module.exports = warner(class Parser extends EE {
+@@ -226,11 +252,26 @@ module.exports = warner(class Parser extends EE {
                }
              }
            }
@@ -216,7 +234,7 @@ index 94e5304..279bae3 100644
    [CLOSESTREAM] () {
      nextTick(() => this.emit('close'))
    }
-@@ -321,11 +363,19 @@ module.exports = warner(class Parser extends EE {
+@@ -321,11 +362,19 @@ module.exports = warner(class Parser extends EE {
      switch (entry.type) {
        case 'ExtendedHeader':
        case 'OldExtendedHeader':
@@ -238,7 +256,7 @@ index 94e5304..279bae3 100644
          break
  
        case 'NextFileHasLongPath':
-@@ -464,12 +514,21 @@ module.exports = warner(class Parser extends EE {
+@@ -464,12 +513,21 @@ module.exports = warner(class Parser extends EE {
            entry.write(this[BUFFER])
          }
          entry.end()
@@ -260,7 +278,7 @@ index 94e5304..279bae3 100644
      if (this[CONSUMING]) {
        this[BUFFERCONCAT](chunk)
      } else if (!chunk && !this[BUFFER]) {
-@@ -514,6 +573,11 @@ module.exports = warner(class Parser extends EE {
+@@ -514,6 +572,11 @@ module.exports = warner(class Parser extends EE {
            position += 512
            break
  
@@ -313,7 +331,7 @@ index 4a7ca85..cbcf0cd 100644
    string
      .replace(/\n$/, '')
 diff --git a/lib/replace.js b/lib/replace.js
-index 8db6800..7859749 100644
+index 8db6800..b116ebe 100644
 --- a/lib/replace.js
 +++ b/lib/replace.js
 @@ -15,6 +15,7 @@ const path = require('path')
@@ -418,12 +436,11 @@ index 8db6800..7859749 100644
            addFilesAsync(p, files)
          })
        })
-@@ -237,7 +282,7 @@ const addFilesAsync = (p, files) => {
-         file: path.resolve(p.cwd, file.slice(1)),
+@@ -238,6 +283,7 @@ const addFilesAsync = (p, files) => {
          noResume: true,
          onentry: entry => p.add(entry),
--      }).then(_ => addFilesAsync(p, files))
-+      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+       }).then(_ => addFilesAsync(p, files))
++        .catch(er => p.emit('error', er))
      } else {
        p.add(file)
      }
@@ -669,3 +686,20 @@ index 5476798..10d926f 100644
  }
  
  const extractFile = (opt, cb) => {
+diff --git a/lib/read-entry.js b/lib/read-entry.js
+index 6186266..7910e30 100644
+--- a/lib/read-entry.js
++++ b/lib/read-entry.js
+@@ -64,10 +64,10 @@ module.exports = class ReadEntry extends Minipass {
+     this.uname = header.uname
+     this.gname = header.gname
+ 
+-    if (ex) {
++    if (!this.meta && ex) {
+       this[SLURP](ex)
+     }
+-    if (gex) {
++    if (!this.meta && gex) {
+       this[SLURP](gex, true)
+     }
+   }
