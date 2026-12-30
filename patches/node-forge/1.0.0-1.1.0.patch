@@ -89,6 +89,50 @@ index fadfd64..e74e0e3 100644
        // only need to preserve session ID, version, and security params
        var session = {
          id: c.session.id,
+diff --git a/lib/rsa.js b/lib/rsa.js
+index 7c67917..f4a059d 100644
+--- a/lib/rsa.js
++++ b/lib/rsa.js
+@@ -600,6 +600,20 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+     bits = parseInt(bits, 10);
+   }
+   bits = bits || 2048;
++  // small or non-integer sizes can loop forever looking for primes
++  if(typeof bits !== 'number' || !isFinite(bits) || bits < 256 ||
++    Math.floor(bits) !== bits) {
++    throw new Error('Invalid RSA modulus size; it must be an integer of ' +
++      'at least 256 bits.');
++  }
++
++  // RFC 8017 3.1: e is an odd integer >= 3; an even e never yields a key
++  // (key generation loops forever), other values yield invalid keys
++  e = e || 65537;
++  if(typeof e !== 'number' || e < 3 || e > 0xffffffff || e % 2 !== 1) {
++    throw new Error('Invalid RSA public exponent; it must be an odd ' +
++      'integer from 3 to 2^32 - 1.');
++  }
+ 
+   // create prng with api that matches BigInteger secure random
+   options = options || {};
+@@ -624,7 +638,7 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+       state: 0,
+       bits: bits,
+       rng: rng,
+-      eInt: e || 65537,
++      eInt: e,
+       e: new BigInteger(null),
+       p: null,
+       q: null,
+@@ -634,7 +648,8 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+       num: null,
+       keys: null
+     };
+-    rval.e.fromInt(rval.eInt);
++    // fromInt() is only correct for values below one digit (DV, >= 2^26)
++    rval.e.fromString(e.toString(16), 16);
+   } else {
+     throw new Error('Invalid key generation algorithm: ' + algorithm);
+   }
 diff --git a/lib/util.js b/lib/util.js
 index db2341a..724e4ba 100644
 --- a/lib/util.js
