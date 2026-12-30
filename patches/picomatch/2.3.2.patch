@@ -1,8 +1,8 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index caa2b86aa5a567df33cef4bda3c7a97794f439f8..8dffbe2b34cc5dca79ccec88929970b32315a481 100644
+index caa2b86aa5a567df33cef4bda3c7a97794f439f8..1506cf8779a5396eeb9d2d5b8c1957e5e2afd3d5 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -316,6 +316,81 @@ const analyzeRepeatedExtglob = (body, options) => {
+@@ -316,6 +316,95 @@ const analyzeRepeatedExtglob = (body, options) => {
    return { risky: false };
  };
  
@@ -46,6 +46,20 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..8dffbe2b34cc5dca79ccec88929970b3
 +    return { risky: false };
 +  }
 +
++  // Each repeat consumes a separator. Keep the quantifier only when
++  // the rest of the body cannot consume that separator (including bash stars).
++  const slash = bodyTokens.findIndex(tok => tok.type === 'slash');
++  const star = constants.globChars(windows).STAR;
++  if (slash !== -1 && (slash === 0 || slash === bodyTokens.length - 1) &&
++    body.indexOf('/') === body.lastIndexOf('/') && !(windows && body.includes('\\\\')) &&
++    bodyTokens.every((tok, i) => {
++      if (i === slash) return true;
++      if (tok.type === 'star') return tok.output === star || tok.output === `(${star})`;
++      return staysInSegment(tok, windows);
++    })) {
++    return { risky: false };
++  }
++
 +  // A mandatory separator before the only star bounds each repetition
 +  // to a distinct segment. Keep the original quantifier in that case.
 +  if (windows && bodyTokens[0].type === 'bracket' && bodyTokens[0].value === '[\\\\]' &&
@@ -54,7 +68,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..8dffbe2b34cc5dca79ccec88929970b3
 +    return { risky: false };
 +  }
 +
-+  if (isWholeNegation(bodyTokens) || (!body.includes('/') && !(windows && body.includes('\\')) &&
++  if (isWholeNegation(bodyTokens) || (!body.includes('/') && !(windows && body.includes('\\\\')) &&
 +    bodyTokens.every(tok => staysInSegment(tok, windows)))) {
 +    return { risky: false, collapse: true };
 +  }
@@ -84,7 +98,18 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..8dffbe2b34cc5dca79ccec88929970b3
  /**
   * Parse the given input string.
   * @param {String} input
-@@ -510,7 +585,16 @@ const parse = (input, options) => {
+@@ -481,8 +570,9 @@ const parse = (input, options) => {
+ 
+     if (tok.value || tok.output) append(tok);
+     if (prev && prev.type === 'text' && tok.type === 'text') {
++      prev.output = (prev.output != null ? prev.output : prev.value) +
++        (tok.output != null ? tok.output : tok.value);
+       prev.value += tok.value;
+-      prev.output = (prev.output || '') + tok.value;
+       return;
+     }
+ 
+@@ -510,7 +600,16 @@ const parse = (input, options) => {
    const extglobClose = token => {
      const literal = input.slice(token.startIndex, state.index + 1);
      const body = input.slice(token.startIndex + 2, state.index);
@@ -102,7 +127,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..8dffbe2b34cc5dca79ccec88929970b3
  
      if ((token.type === 'plus' || token.type === 'star') && analysis.risky) {
        const safeOutput = analysis.safeOutput
-@@ -536,6 +620,10 @@ const parse = (input, options) => {
+@@ -536,6 +635,10 @@ const parse = (input, options) => {
        return;
      }
  
