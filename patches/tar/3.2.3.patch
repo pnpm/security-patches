@@ -25,18 +25,19 @@ index 1f5e70b..b63b2a5 100644
      })
    })
 diff --git a/lib/parse.js b/lib/parse.js
-index 63c7ee9..dc14987 100644
+index 63c7ee9..6432da5 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -39,6 +39,7 @@ const PROCESSENTRY = Symbol('processEntry')
+@@ -39,6 +39,8 @@ const PROCESSENTRY = Symbol('processEntry')
  const EX = Symbol('extendedHeader')
  const GEX = Symbol('globalExtendedHeader')
  const META = Symbol('meta')
++const METARAW = Symbol('metaRaw')
 +const GNUNAMES = Symbol('gnuNames')
  const EMITMETA = Symbol('emitMeta')
  const BUFFER = Symbol('buffer')
  const QUEUE = Symbol('queue')
-@@ -58,6 +59,43 @@ const WRITING = Symbol('writing')
+@@ -58,6 +60,43 @@ const WRITING = Symbol('writing')
  const ABORTED = Symbol('aborted')
  const DONE = Symbol('onDone')
  
@@ -46,8 +47,9 @@ index 63c7ee9..dc14987 100644
 +  ['OldGnuLongPath', 'path'],
 +  ['NextFileHasLongLinkpath', 'linkpath']
 +])
-+// True if the text of a PAX header has a record for `field`.
-+const hasPaxRecord = (meta, field) => {
++// True if a PAX header has a record for `field`. `raw` has one character
++// for each byte of the header.
++const hasPaxRecord = (meta, raw, field) => {
 +  const key = `${field}=`
 +  // `Pax.parse` reads each line as a record, also in a value that has more
 +  // than one line.
@@ -60,7 +62,6 @@ index 63c7ee9..dc14987 100644
 +    return true
 +  }
 +  // Other programs read the records by their length in bytes.
-+  const raw = Buffer.from(meta).toString('latin1')
 +  let pos = 0
 +  while (pos < raw.length) {
 +    const rest = raw.slice(pos)
@@ -80,15 +81,16 @@ index 63c7ee9..dc14987 100644
  const noop = _ => true
  
  module.exports = warner(class Parser extends EE {
-@@ -89,6 +127,7 @@ module.exports = warner(class Parser extends EE {
+@@ -89,6 +128,8 @@ module.exports = warner(class Parser extends EE {
      this[WRITEENTRY] = null
      this[STATE] = 'begin'
      this[META] = ''
++    this[METARAW] = ''
 +    this[GNUNAMES] = new Set()
      this[EX] = null
      this[GEX] = null
      this[ENDED] = false
-@@ -119,6 +158,9 @@ module.exports = warner(class Parser extends EE {
+@@ -119,18 +160,26 @@ module.exports = warner(class Parser extends EE {
          const entry = this[WRITEENTRY] = new Entry(header, this[EX], this[GEX])
  
          if (entry.meta) {
@@ -98,7 +100,17 @@ index 63c7ee9..dc14987 100644
            if (entry.size > this.maxMetaEntrySize) {
              entry.ignore = true
              this[EMIT]('ignoredEntry', entry)
-@@ -131,6 +173,7 @@ module.exports = warner(class Parser extends EE {
+             this[STATE] = 'ignore'
+           } else if (entry.size > 0) {
+             this[META] = ''
+-            entry.on('data', c => this[META] += c)
++            this[METARAW] = ''
++            entry.on('data', c => {
++              this[META] += c
++              this[METARAW] += c.toString('binary')
++            })
+             this[STATE] = 'meta'
+           }
          } else {
  
            this[EX] = null
@@ -106,14 +118,14 @@ index 63c7ee9..dc14987 100644
            entry.ignore = entry.ignore || !this.filter(entry.path, entry)
            if (entry.ignore) {
              this[EMIT]('ignoredEntry', entry)
-@@ -236,6 +279,17 @@ module.exports = warner(class Parser extends EE {
+@@ -236,6 +285,17 @@ module.exports = warner(class Parser extends EE {
      switch (entry.type) {
        case 'ExtendedHeader':
        case 'OldExtendedHeader':
 +        // GNU tar uses the PAX name. bsdtar and Python use the GNU long
 +        // name.
 +        for (const field of this[GNUNAMES]) {
-+          if (hasPaxRecord(this[META], field)) {
++          if (hasPaxRecord(this[META], this[METARAW], field)) {
 +            const er = new Error('PAX name after a GNU long name')
 +            this[ABORTED] = true
 +            this.emit('abort', er)
