@@ -1,0 +1,217 @@
+diff --git a/lib/exif_utils.js b/lib/exif_utils.js
+index b08062f..24ced04 100644
+--- a/lib/exif_utils.js
++++ b/lib/exif_utils.js
+@@ -250,16 +250,46 @@ ExifParser.prototype.scan_ifd = function (ifd_no, offset, on_entry) {
+ module.exports.ExifParser = ExifParser
+ 
+ // returns orientation stored in Exif (1-8), 0 if none was found, -1 if error
++//
++// Only IFD0 is scanned and only the orientation entry is decoded. Sub-IFD
++// links are not followed, so crafted files can't force repeated scans of
++// the same IFDs (GHSA-gvwc-5hr5-44p8).
++//
+ module.exports.get_orientation = function (data) {
+-  var orientation = 0
+   try {
+-    new ExifParser(data, 0, data.length).each(function (entry) {
+-      if (entry.ifd === 0 && entry.tag === 0x112 && Array.isArray(entry.value)) {
+-        orientation = entry.value[0]
+-        return false
+-      }
+-    })
+-    return orientation
++    var parser = new ExifParser(data, 0, data.length)
++    var offset = parser.read_uint32(4)
++
++    if (!offset) return 0
++
++    var entry_count = parser.read_uint16(offset)
++
++    offset += 2
++
++    for (var i = 0; i < entry_count; i++, offset += 12) {
++      var tag = parser.read_uint16(offset)
++      var format = parser.read_uint16(offset + 2)
++      var count = parser.read_uint32(offset + 4)
++
++      // keep the whole-entry bounds check for every entry, like the full IFD scan did
++      var data_length = count * parser.exif_format_length(format)
++      var data_offset = data_length <= 4 ? offset + 8 : parser.read_uint32(offset + 8)
++
++      if (data_offset + data_length > parser.input.length) return -1
++
++      if (tag !== 0x112) continue
++
++      // skip ascii and non-integer entries, like the full IFD scan did
++      if (format === 2) continue
++
++      if (count < 1) return 0
++
++      var value = parser.exif_format_read(format, data_offset)
++
++      if (value !== null) return value
++    }
++
++    return 0
+   } catch (err) {
+     return -1
+   }
+diff --git a/lib/parse_stream/avif.js b/lib/parse_stream/avif.js
+--- a/lib/parse_stream/avif.js
++++ b/lib/parse_stream/avif.js
+@@ -18,6 +18,11 @@
+ 
+ var SIG_FTYP = str2arr('ftyp')
+ 
++// Upper bounds for boxes buffered in memory, sizes come from untrusted input
++var MAX_FTYP_SIZE = 4096
++var MAX_META_SIZE = 1024 * 1024
++var MAX_EXIF_SIZE = 1024 * 1024
++
+ 
+ function safeSkip (parser, count, callback) {
+   if (count === 0) { // parser._skipBytes throws error if count === 0
+@@ -46,7 +51,7 @@
+         sandbox.offset += sig_offset
+         var byteCount = sandbox.exif_location.length - sig_offset - 4
+ 
+-        if (byteCount <= 0) {
++        if (byteCount <= 0 || byteCount > MAX_EXIF_SIZE) {
+           on_orientation(0)
+           return
+         }
+@@ -74,7 +79,7 @@
+       return
+     }
+ 
+-    if (size < 0) {
++    if (size < 0 || (type === 'meta' && size > MAX_META_SIZE)) {
+       parser._skipBytes(Infinity)
+       parser.push(null)
+       return
+@@ -142,7 +147,7 @@
+ 
+     var size = readUInt32BE(data, 0) - 8
+ 
+-    if (size <= 0) {
++    if (size <= 0 || size > MAX_FTYP_SIZE) {
+       parser._skipBytes(Infinity)
+       parser.push(null)
+       return
+diff --git a/lib/parse_stream/webp.js b/lib/parse_stream/webp.js
+index 51e648b..f972a79 100644
+--- a/lib/parse_stream/webp.js
++++ b/lib/parse_stream/webp.js
+@@ -4,7 +4,6 @@
+ var ParserStream = require('../common').ParserStream
+ var str2arr = require('../common').str2arr
+ var sliceEq = require('../common').sliceEq
+-var exif = require('../exif_utils')
+ 
+ 
+ var SIG_RIFF = str2arr('RIFF')
+@@ -88,13 +87,98 @@ function parseVP8X (parser, length, sandbox) {
+ }
+ 
+ 
++// Read EXIF orientation with bounded reads and skips. Buffering the whole
++// chunk would let a crafted file declare a huge EXIF chunk and exhaust memory.
++var EXIF_ENTRIES_PER_READ = 256
++// byte, short, long, sbyte, sshort, slong
++var EXIF_INT_FORMAT_SIZE = { 1: 1, 3: 2, 4: 4, 6: 1, 8: 2, 9: 4 }
++
++
++function finishExif (parser, sandbox, orientation) {
++  // exif is the last chunk we care about, stop after it
++  sandbox.offset = Infinity
++  sandbox.exif_orientation = orientation
++
++  getWebpSize(parser, sandbox)
++}
++
++
++function readExifEntries (parser, sandbox, big_endian, entries_left) {
++  var count = Math.min(entries_left, EXIF_ENTRIES_PER_READ)
++
++  parser._bytes(count * 12, function (data) {
++    for (var i = 0; i < count; i++) {
++      var offset = i * 12
++
++      if ((big_endian ? data.readUInt16BE(offset) : data.readUInt16LE(offset)) !== 0x0112) continue
++
++      var format = big_endian ? data.readUInt16BE(offset + 2) : data.readUInt16LE(offset + 2)
++      var components = big_endian ? data.readUInt32BE(offset + 4) : data.readUInt32LE(offset + 4)
++      var size = EXIF_INT_FORMAT_SIZE[format]
++
++      // only values stored inline in the entry are supported
++      if (size && components >= 1 && components * size <= 4) {
++        // signed and unsigned reads are equal for valid values (1-8)
++        var orientation = data[offset + 8]
++        if (size === 2) orientation = big_endian ? data.readUInt16BE(offset + 8) : data.readUInt16LE(offset + 8)
++        if (size === 4) orientation = big_endian ? data.readUInt32BE(offset + 8) : data.readUInt32LE(offset + 8)
++
++        if (orientation >= 1 && orientation <= 8) {
++          finishExif(parser, sandbox, orientation)
++          return
++        }
++      }
++    }
++
++    if (entries_left > count) {
++      readExifEntries(parser, sandbox, big_endian, entries_left - count)
++      return
++    }
++
++    finishExif(parser, sandbox, 0)
++  })
++}
++
++
+ function parseExif (parser, length, sandbox) {
+-  parser._bytes(length, function (data) {
+-    // exif is the last chunk we care about, stop after it
+-    sandbox.offset = Infinity
+-    sandbox.exif_orientation = exif.get_orientation(data)
++  if (length < 8) {
++    finishExif(parser, sandbox, 0)
++    return
++  }
++
++  parser._bytes(8, function (data) {
++    var big_endian
++
++    if (data[0] === 0x49 && data[1] === 0x49 && data[2] === 0x2A && data[3] === 0) {
++      big_endian = false
++    } else if (data[0] === 0x4D && data[1] === 0x4D && data[2] === 0 && data[3] === 0x2A) {
++      big_endian = true
++    } else {
++      finishExif(parser, sandbox, -1)
++      return
++    }
++
++    var ifd0_offset = big_endian ? data.readUInt32BE(4) : data.readUInt32LE(4)
++
++    if (ifd0_offset < 8 || ifd0_offset + 2 > length) {
++      finishExif(parser, sandbox, 0)
++      return
++    }
+ 
+-    getWebpSize(parser, sandbox)
++    safeSkip(parser, ifd0_offset - 8, function () {
++      parser._bytes(2, function (data) {
++        var entry_count = big_endian ? data.readUInt16BE(0) : data.readUInt16LE(0)
++        // don't read past the end of the EXIF chunk
++        var entries = Math.min(entry_count, Math.floor((length - ifd0_offset - 2) / 12))
++
++        if (entries === 0) {
++          finishExif(parser, sandbox, 0)
++          return
++        }
++
++        readExifEntries(parser, sandbox, big_endian, entries)
++      })
++    })
+   })
+ }
+ 

@@ -1,0 +1,111 @@
+diff --git a/dist/forge.all.min.js b/dist/forge.all.min.js
+deleted file mode 100644
+diff --git a/dist/forge.all.min.js.map b/dist/forge.all.min.js.map
+deleted file mode 100644
+diff --git a/dist/forge.min.js b/dist/forge.min.js
+deleted file mode 100644
+diff --git a/dist/forge.min.js.map b/dist/forge.min.js.map
+deleted file mode 100644
+diff --git a/lib/util.js b/lib/util.js
+index fdb2b7e..f248c45 100644
+--- a/lib/util.js
++++ b/lib/util.js
+@@ -1633,7 +1633,8 @@ util.decode64 = function(input) {
+     enc3 = _base64Idx[input.charCodeAt(i++) - 43];
+     enc4 = _base64Idx[input.charCodeAt(i++) - 43];
+ 
+-    output += String.fromCharCode((enc1 << 2) | (enc2 >> 4));
++    // a misplaced '=' has index 64, so keep the result within a byte
++    output += String.fromCharCode(((enc1 << 2) | (enc2 >> 4)) & 0xFF);
+     if(enc3 !== 64) {
+       // decoded at least 2 bytes
+       output += String.fromCharCode(((enc2 & 15) << 4) | (enc3 >> 2));
+diff --git a/lib/x509.js b/lib/x509.js
+index 11f22e2..ffdf4fb 100644
+--- a/lib/x509.js
++++ b/lib/x509.js
+@@ -1959,6 +1959,19 @@ pki.createCertificationRequest = function() {
+   return csr;
+ };
+ 
++/**
++ * Returns true if a name has a character above 0xFF. Only the low byte of such
++ * a character is written to DER, which can turn a name into another one, so
++ * the name must be encoded first.
++ *
++ * @param value the name.
++ *
++ * @return true if a character is above 0xFF, false if not.
++ */
++function _hasWideCharacter(value) {
++  return typeof value === 'string' && /[\u0100-\uffff]/.test(value);
++}
++
+ /**
+  * Converts an X.509 subject or issuer to an ASN.1 RDNSequence.
+  *
+@@ -1988,6 +2001,11 @@ function _dnToAsn1(obj) {
+       }
+       // FIXME: handle more encodings
+     }
++    // other types have one byte per character
++    if(valueTagClass !== asn1.Type.BMPSTRING && _hasWideCharacter(value)) {
++      valueTagClass = asn1.Type.UTF8;
++      value = forge.util.encodeUtf8(value);
++    }
+ 
+     // create a RelativeDistinguishedName set
+     // each value in the set is an AttributeTypeAndValue first
+@@ -2290,6 +2308,8 @@ function _fillMissingExtensionFields(e, options) {
+           // deprecated ... convert value to OID
+           value = asn1.oidToDer(value);
+         }
++      } else if(_hasWideCharacter(value)) {
++        value = forge.util.encodeUtf8(value);
+       }
+       e.value.value.push(asn1.create(
+         asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
+@@ -2372,6 +2392,8 @@ function _fillMissingExtensionFields(e, options) {
+           // deprecated ... convert value to OID
+           value = asn1.oidToDer(value);
+         }
++      } else if(_hasWideCharacter(value)) {
++        value = forge.util.encodeUtf8(value);
+       }
+       fullNameGeneralNames.value.push(asn1.create(
+         asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
+@@ -3147,10 +3169,11 @@ function _isHostName(value) {
+ /**
+  * Gets the names of a certificate's subject that name constraints apply to:
+  * the subject DN, any emailAddress attributes in the subject DN (as
+- * rfc822Name) and the subjectAltName entries. For an end-entity certificate
+- * without a dNSName subjectAltName, commonName values that look like host
+- * names are included as dNSNames, as OpenSSL does, because applications
+- * may match a host name against them.
++ * rfc822Name) and the subjectAltName entries, also those of the deprecated
++ * 2.5.29.7 extension. For an end-entity certificate without a dNSName in a
++ * 2.5.29.17 subjectAltName, commonName values that look like host names are
++ * included as dNSNames, as OpenSSL does, because applications may match a
++ * host name against them.
+  *
+  * @param cert the certificate.
+  * @param leaf true if cert is the end-entity certificate.
+@@ -3176,14 +3199,16 @@ function _getConstrainedNames(cert, leaf) {
+   var hasDnsName = false;
+   for(i = 0; i < cert.extensions.length; ++i) {
+     var san = cert.extensions[i];
+-    if(san.id !== '2.5.29.17') {
++    // the deprecated 2.5.29.7 is also parsed as subjectAltName, and
++    // getExtension('subjectAltName') may return it, so check its names too
++    if(san.id !== '2.5.29.17' && san.id !== '2.5.29.7') {
+       continue;
+     }
+     var altNames = san.altNames || [];
+     for(var n = 0; n < altNames.length; ++n) {
+       var altName = altNames[n];
+       var value = altName.value;
+-      if(altName.type === 2) {
++      if(altName.type === 2 && san.id === '2.5.29.17') {
+         hasDnsName = true;
+       }
+       switch(altName.type) {

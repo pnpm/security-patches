@@ -1,8 +1,50 @@
 diff --git a/lib/bridge.js b/lib/bridge.js
-index a1d973a..cff4483 100644
+index a1d973a..ce3b6e6 100644
 --- a/lib/bridge.js
 +++ b/lib/bridge.js
-@@ -978,6 +978,14 @@ function createBridge(otherInit, registerProxy) {
+@@ -70,6 +70,17 @@ const errorsList = [
+ 
+ const OPNA = 'Operation not allowed on contextified object.';
+ 
++// SECURITY (GHSA-j89j-5m6r-cr2q): cache THIS realm's global object at module
++// init. bridge.js is loaded in both the host and the sandbox realm, so this
++// constant resolves to the host global in the host copy and the sandbox global
++// in the sandbox copy. Each bridge publishes it (as `result.global`) so the
++// OTHER bridge can recognise — and refuse to deliver — the other realm's
++// global object across the boundary. `global` (Node's global object binding)
++// exists on every supported Node version, unlike `globalThis` (Node 12+), and
++// is identical to the object V8's OrdinaryCallBindThis substitutes for a
++// sloppy-mode function's nullish `this`.
++const thisRealmGlobal = global;
++
+ const thisGlobalPrototypes = {
+ 	__proto__: null,
+ 	Object: Object.prototype,
+@@ -795,6 +806,11 @@ function createBridge(otherInit, registerProxy) {
+ 	const result = {
+ 		__proto__: null,
+ 		globalPrototypes: thisGlobalPrototypes,
++		// SECURITY (GHSA-j89j-5m6r-cr2q): expose THIS realm's global object so the
++		// OTHER bridge can identify it and refuse to wrap-and-deliver it across the
++		// boundary (see the `otherGlobal` denial in thisFromOtherWithFactory /
++		// thisEnsureThis / thisFromOtherForThrow).
++		global: thisRealmGlobal,
+ 		safeGetOwnPropertyDescriptor: thisSafeGetOwnPropertyDescriptor,
+ 		fromArguments: thisFromOtherArguments,
+ 		from: thisFromOther,
+@@ -837,6 +853,11 @@ function createBridge(otherInit, registerProxy) {
+ 
+ 	const {
+ 		globalPrototypes: otherGlobalPrototypes,
++		// SECURITY (GHSA-j89j-5m6r-cr2q): the OTHER realm's global object. On the
++		// sandbox-side bridge (`!isHost`) this is the HOST global — the object V8
++		// substitutes for a sloppy host function's nullish `this`. Read-side
++		// chokepoints below refuse to deliver it into the sandbox.
++		global: otherGlobal,
+ 		safeGetOwnPropertyDescriptor: otherSafeGetOwnPropertyDescriptor,
+ 		fromArguments: otherFromThisArguments,
+ 		from: otherFromThis,
+@@ -978,6 +999,14 @@ function createBridge(otherInit, registerProxy) {
  	// nested array. Populated in the primitive-registration block below.
  	let otherFunctionCall;
  	let otherFunctionApply;
@@ -17,7 +59,7 @@ index a1d973a..cff4483 100644
  	try {
  		if (otherGlobalPrototypes.Promise) {
  			const dt = otherSafeGetOwnPropertyDescriptor(otherGlobalPrototypes.Promise, 'then');
-@@ -1259,6 +1267,9 @@ function createBridge(otherInit, registerProxy) {
+@@ -1259,6 +1288,9 @@ function createBridge(otherInit, registerProxy) {
  		// host Reflect.apply — `otherInit.reflectApply` (already exported).
  		if (typeof otherInit.reflectApply === 'function') {
  			addReflectApplyPrimitive(otherInit.reflectApply);
@@ -27,7 +69,7 @@ index a1d973a..cff4483 100644
  		}
  		if (typeof otherInit.reflectConstruct === 'function') {
  			addReflectApplyPrimitive(otherInit.reflectConstruct);
-@@ -1359,6 +1370,12 @@ function createBridge(otherInit, registerProxy) {
+@@ -1359,6 +1391,12 @@ function createBridge(otherInit, registerProxy) {
  		return otherFunctionApply !== undefined && value === otherFunctionApply;
  	}
  
@@ -40,7 +82,7 @@ index a1d973a..cff4483 100644
  	// SECURITY (GHSA-55hx): sanitizer hooks installed by setup-sandbox.js via
  	// thisSetHostPromiseSanitizers(handleException, ensureThis).
  	let hostPromiseSanitizeReject = null;
-@@ -1465,13 +1482,25 @@ function createBridge(otherInit, registerProxy) {
+@@ -1465,13 +1503,25 @@ function createBridge(otherInit, registerProxy) {
  	// the host machinery cannot observe a different value than the one we vetted.
  	const MAX_PROMISE_PEEL = 64; // bound stacked-indirection unwinding (see NOTES)
  	function isRelevantPromisePeelFn(fn) {
@@ -73,7 +115,7 @@ index a1d973a..cff4483 100644
  		let curFn = object;    // @other(host-realm) function actually being applied
  		let curThis = context; // @this(sandbox-realm) `this` for curFn
  		let container = args;  // @this current effective-arg container (trap-owned or a fresh copy)
-@@ -1481,26 +1510,20 @@ function createBridge(otherInit, registerProxy) {
+@@ -1481,26 +1531,20 @@ function createBridge(otherInit, registerProxy) {
  		while (true) {
  			if (guard++ >= MAX_PROMISE_PEEL) {
  				// A pathologically deep stacked-indirection chain. We cannot have
@@ -108,7 +150,7 @@ index a1d973a..cff4483 100644
  				curThis = readPromiseSlot(container, base);
  				curFn = underlying;
  				base = base + 1;
-@@ -1511,12 +1534,12 @@ function createBridge(otherInit, registerProxy) {
+@@ -1511,12 +1555,12 @@ function createBridge(otherInit, registerProxy) {
  				// its `this` is container[base], its args are the ELEMENTS of the
  				// nested array container[base+1].
  				let underlying;
@@ -124,7 +166,7 @@ index a1d973a..cff4483 100644
  				writePromiseSlot(container, base + 1, freshInner);
  				container = freshInner;
  				base = 0;
-@@ -1524,9 +1547,168 @@ function createBridge(otherInit, registerProxy) {
+@@ -1524,9 +1568,168 @@ function createBridge(otherInit, registerProxy) {
  				curFn = underlying;
  				continue;
  			}
@@ -296,7 +338,7 @@ index a1d973a..cff4483 100644
  		}
  	}
  
-@@ -2266,9 +2448,13 @@ function createBridge(otherInit, registerProxy) {
+@@ -2266,9 +2469,13 @@ function createBridge(otherInit, registerProxy) {
  			// gate missed. `.finally` needs no callback wrapping (its callback
  			// receives no value); downstream chained then/catch on the returned
  			// promise are intercepted recursively when they are invoked.
@@ -311,7 +353,7 @@ index a1d973a..cff4483 100644
  			try {
  				context = otherFromThis(context);
  				args = otherFromThisArguments(args);
-@@ -2295,6 +2481,15 @@ function createBridge(otherInit, registerProxy) {
+@@ -2295,6 +2502,15 @@ function createBridge(otherInit, registerProxy) {
  				// callback argument to `host_array.map(sandboxCb)` (issue #567).
  				if (!isHost) {
  					savedSpecies = neutralizeArraySpeciesBatch(context, args);
@@ -327,7 +369,7 @@ index a1d973a..cff4483 100644
  				}
  				ret = otherReflectApply(object, context, args);
  			} catch (e) {
-@@ -2302,8 +2497,9 @@ function createBridge(otherInit, registerProxy) {
+@@ -2302,8 +2518,9 @@ function createBridge(otherInit, registerProxy) {
  				throw thisFromOtherForThrow(e);
  			} finally {
  				// SECURITY: restore the pre-call species state even if the host call
@@ -338,3 +380,59 @@ index a1d973a..cff4483 100644
  			}
  			// SECURITY (GHSA-47x8-96vw-5wg6): Defense-in-depth scrub on host-produced
  			// container results (arrays or plain objects) before wrapping. The
+@@ -2934,6 +3151,14 @@ function createBridge(otherInit, registerProxy) {
+ 				}
+ 			// fallthrough
+ 			case 'function':
++				// SECURITY (GHSA-j89j-5m6r-cr2q): symmetric denial on the re-entry
++				// chokepoint. thisEnsureThis coerces host values into the sandbox on
++				// catch bindings / `this`-coercion sites; the host global must never
++				// surface here either. Delivered as `undefined`, matching
++				// thisFromOtherWithFactory. Placed before the cache lookup.
++				if (!isHost && other === otherGlobal) {
++					return undefined;
++				}
+ 				// SECURITY (GHSA-v6mx-mf47-r5wg): Invariant B — no host-realm
+ 				// object reaches sandbox code unwrapped. Cache check FIRST,
+ 				// before the proto-chain walk: if `other` has ever crossed the
+@@ -3047,6 +3272,14 @@ function createBridge(otherInit, registerProxy) {
+ 					}
+ 				// fallthrough
+ 				case 'function':
++					// SECURITY (GHSA-j89j-5m6r-cr2q): symmetric denial on the throw
++					// path. A host function invoked from the sandbox could throw the
++					// host global (or a value carrying it); it must never reach a
++					// sandbox catch binding. Delivered as `undefined`, matching the
++					// read chokepoints. Placed before the cache lookup.
++					if (!isHost && other === otherGlobal) {
++						return undefined;
++					}
+ 					const mapped = thisReflectApply(thisWeakMapGet, mappingOtherToThis, [other]);
+ 					if (mapped) return mapped;
+ 					// SECURITY (GHSA-cfcw-xp6x-25gj): Defense-in-depth — even on the
+@@ -3120,6 +3353,25 @@ function createBridge(otherInit, registerProxy) {
+ 				}
+ 			// fallthrough
+ 			case 'function':
++				// SECURITY (GHSA-j89j-5m6r-cr2q): the host realm's global object must
++				// NEVER be wrapped and delivered into the sandbox. When sandbox code
++				// invokes a sloppy-mode host function with a nullish receiver, V8's
++				// OrdinaryCallBindThis substitutes the host global for the function's
++				// `this`; the value then surfaces here as a return value, as a value
++				// written into a sandbox object (stashed `this`), or as an explicit
++				// `return globalThis`. Delivering it would hand the sandbox a live
++				// proxy of the host global → `this.process.getBuiltinModule(...)` RCE.
++				// Return `undefined` (not a proxy sentinel) so the sandbox observes
++				// the same `this` a strict/ESM host function already exposes — this is
++				// the single chokepoint covering every host→sandbox delivery path
++				// (apply-trap return, set-into-sandbox-object, callback argument),
++				// while strict functions are untouched because their `this` stays
++				// undefined and never reaches the global. Placed BEFORE the cache
++				// lookup: the host global must not be delivered even if some path had
++				// previously registered a proxy for it.
++				if (!isHost && other === otherGlobal) {
++					return undefined;
++				}
+ 				// Block the other realm's Function constructors from crossing the bridge.
+ 				if (!isHost && isDangerousFunctionConstructor(other)) {
+ 					return emptyFrozenObject;
