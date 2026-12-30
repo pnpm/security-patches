@@ -73,10 +73,31 @@ index 4d7843a..325c036 100644
        if(n == names.length - 1) {
          // more than one value, so convert into an array
 diff --git a/lib/tls.js b/lib/tls.js
-index c56d58e..73a4127 100644
+index c56d58e..a56bd01 100644
 --- a/lib/tls.js
 +++ b/lib/tls.js
-@@ -3744,25 +3744,32 @@ tls.createConnection = function(options) {
+@@ -1068,6 +1068,12 @@ tls.handleClientHello = function(c, record, length) {
+       // if session version is incompatible with client version, do not resume
+       session = null;
+       sessionId = '';
++    } else if(c.verifyClient === true && session.clientVerified !== true) {
++      // this server requires a client certificate, but the session was
++      // established without one; keep it for servers that don't
++      c.sessionCache.setSession(session.id, session);
++      session = null;
++      sessionId = '';
+     }
+   }
+ 
+@@ -1084,6 +1090,7 @@ tls.handleClientHello = function(c, record, length) {
+     // use version and security parameters from resumed session
+     c.version = c.session.version = session.version;
+     c.session.sp = session.sp;
++    c.session.clientVerified = session.clientVerified;
+   } else {
+     // use highest compatible minor version
+     var version;
+@@ -3744,25 +3751,32 @@ tls.createConnection = function(options) {
        ex.origin = ex.origin ||
          ((c.entity === tls.ConnectionEnd.client) ? 'client' : 'server');
  
@@ -117,6 +138,28 @@ index c56d58e..73a4127 100644
        }
      },
      deflate: options.deflate || null,
+@@ -4173,11 +4187,19 @@ tls.createConnection = function(options) {
+   c.close = function(clearFail) {
+     // save session if connection didn't fail
+     if(!c.fail && c.sessionCache && c.session) {
+-      // only need to preserve session ID, version, and security params
++      // a resumed session has no peer certificate
++      var clientVerified = c.session.resuming ?
++        c.session.clientVerified === true : !!c.peerCertificate;
++      if(c.entity !== tls.ConnectionEnd.server) {
++        clientVerified = false;
++      }
++      // only need to preserve session ID, version, security params, and
++      // whether the client sent a certificate
+       var session = {
+         id: c.session.id,
+         version: c.session.version,
+-        sp: c.session.sp
++        sp: c.session.sp,
++        clientVerified: clientVerified
+       };
+       session.sp.keys = null;
+       c.sessionCache.setSession(session.id, session);
 diff --git a/lib/util.js b/lib/util.js
 index db2341a..724e4ba 100644
 --- a/lib/util.js
@@ -198,7 +241,7 @@ diff --git a/lib/rsa.js b/lib/rsa.js
 index 65f6e84..bfee2a5 100644
 --- a/lib/rsa.js
 +++ b/lib/rsa.js
-@@ -650,6 +650,20 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+@@ -666,6 +666,20 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
      bits = parseInt(bits, 10);
    }
    bits = bits || 2048;
@@ -219,7 +262,7 @@ index 65f6e84..bfee2a5 100644
  
    // create prng with api that matches BigInteger secure random
    options = options || {};
-@@ -674,7 +688,7 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+@@ -690,7 +704,7 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
        state: 0,
        bits: bits,
        rng: rng,
@@ -228,7 +271,7 @@ index 65f6e84..bfee2a5 100644
        e: new BigInteger(null),
        p: null,
        q: null,
-@@ -684,7 +698,8 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+@@ -700,7 +714,8 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
        num: null,
        keys: null
      };
