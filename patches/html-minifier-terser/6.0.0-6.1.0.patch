@@ -1,0 +1,70 @@
+diff --git a/src/htmlminifier.js b/src/htmlminifier.js
+index f59851c..fd094ec 100644
+--- a/src/htmlminifier.js
++++ b/src/htmlminifier.js
+@@ -396,11 +396,25 @@ async function cleanConditionalComment(comment, options) {
+   }) : comment;
+ }
+ 
+-async function processScript(text, options, currentAttrs) {
++// Whether content would end the `script` or `style` element holding it or,
++// by way of `<!--` and `<script`, keep a `script` element from ending at its end tag
++function breaksRawText(content, tag) {
++  if (tag !== 'script') {
++    return /<\/style/i.test(content);
++  }
++  if (/<\/script/i.test(content)) {
++    return true;
++  }
++  var commentStart = content.indexOf('<!--');
++  return commentStart !== -1 && /<script/i.test(content.slice(commentStart));
++}
++
++async function processScript(text, options, currentTag, currentAttrs) {
+   for (var i = 0, len = currentAttrs.length; i < len; i++) {
+     if (currentAttrs[i].name.toLowerCase() === 'type' &&
+         options.processScripts.indexOf(currentAttrs[i].value) > -1) {
+-      return await minify(text, options);
++      var minified = await minify(text, options);
++      return breaksRawText(minified, currentTag) ? text : minified;
+     }
+   }
+   return text;
+@@ -734,7 +748,27 @@ function processOptions(values) {
+       }
+       options.minifyURLs = function(text) {
+         try {
+-          return RelateUrl.relate(text, value);
++          // Keep URLs that browsers may not read the way relateurl does (GHSA-64vc-xmc6-68xc)
++          var url = text.trim();
++          // Browsers trim only C0 controls and spaces at the edges.
++          var left = 0;
++          var right = text.length;
++          while (left < right && text.charCodeAt(left) <= 32) left++;
++          while (right > left && text.charCodeAt(right - 1) <= 32) right--;
++          if (url !== text.slice(left, right)) return text;
++          if (/[\\\x00-\x1f]/.test(text) || (/^(?:[^/?#]*:|\/\/)/.test(url) &&
++            !/^(?:[a-z][a-z\d+.-]*:)?\/\/[\w.:@-]+(?:[/?#]|$)/i.test(url))) {
++            return text;
++          }
++          var result = RelateUrl.relate(text, value);
++          if (/^[\x00-\x20]/.test(result)) return text;
++          // relateurl can drop the host and keep the `//`. Without a host, the path must not turn into a scheme
++          // or a host once character references are decoded and custom fragments (`<id><index><id>`) are restored
++          if (!/^(?:[a-z][a-z\d+.-]*:)?\/\/(?:[^/?#]*@)?[^/?#@:]/i.test(result) &&
++            /^(?:\/\/|(?:\/|[^/?#]*)(?::|&(?!amp;)|([a-z][\da-z]{5,20})\d{1,9}\1))/.test(result)) {
++            return text;
++          }
++          return result;
+         }
+         catch (err) {
+           options.log(err);
+@@ -1206,7 +1240,7 @@ async function minify(value, options, partialMarkup) {
+         }
+       }
+       if (options.processScripts && specialContentTags(currentTag)) {
+-        text = await processScript(text, options, currentAttrs);
++        text = await processScript(text, options, currentTag, currentAttrs);
+       }
+       if (isExecutableScript(currentTag, currentAttrs)) {
+         text = await options.minifyJS(text);
