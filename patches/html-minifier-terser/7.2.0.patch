@@ -1,5 +1,5 @@
 diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
-index c876d72..c7bdb0f 100644
+index c876d72..1c2c02f 100644
 --- a/dist/htmlminifier.cjs
 +++ b/dist/htmlminifier.cjs
 @@ -793,16 +793,18 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
@@ -52,7 +52,7 @@ index c876d72..c7bdb0f 100644
      attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
    }
  
-@@ -1122,6 +1128,210 @@ function identityAsync(value) {
+@@ -1122,6 +1128,304 @@ function identityAsync(value) {
    return Promise.resolve(value);
  }
  
@@ -72,18 +72,35 @@ index c876d72..c7bdb0f 100644
 +  return count;
 +}
 +
++// Custom fragments that do not start with one of the delimiters above
++function findCustomFragments(options) {
++  return (options.ignoreCustomFragments || []).filter(function (re) {
++    return re.source.indexOf('|') !== -1 || !templateDelimiters.some(function (pair) {
++      return new RegExp('^' + pair[0].replace(/[^]/g, function (char) {
++        return (/[[(?$*]/.test(char) ? '\\\\' : '\\\\?') + '\\' + char;
++      }) + '(?![?*+{])').test(re.source);
++    });
++  }).map(function (re) {
++    return new RegExp(re.source, 'g');
++  });
++}
++
 +function matchCustomFragments(text, options) {
-+  return options.ignoreCustomFragments.reduce(function (matches, re) {
-+    // The default fragments are among the delimiters above
-+    return /^<(?:%\[\\s\\S]\*\?%|\\\?\[\\s\\S]\*\?\\\?)>$/.test(re.source) ? matches : matches.concat(text.match(new RegExp(re.source, 'g')) || []);
++  return options.customFragments.reduce(function (matches, re) {
++    return matches.concat(text.match(re) || []);
 +  }, []).filter(Boolean);
 +}
 +
 +// Whether decoding `source` or removing whitespace from it wrote template delimiters
 +function formsDelimiters(source, output, options) {
-+  return source !== output && (templateDelimiters.some(function (pair) {
++  if (source === output) {
++    return false;
++  }
++  source = options.restoreFragments(source);
++  output = options.restoreFragments(output);
++  return templateDelimiters.some(function (pair) {
 +    return countOccurrences(output, pair[0]) > countOccurrences(source, pair[0]);
-+  }) || matchCustomFragments(output, options).length > matchCustomFragments(source, options).length);
++  }) || matchCustomFragments(output, options).length > matchCustomFragments(source, options).length;
 +}
 +
 +// Whether a delimiter starts in `before` and ends in `after`
@@ -126,10 +143,24 @@ index c876d72..c7bdb0f 100644
 +// Whether strings of minified code hold template code that is not, or only escaped, in the source
 +function revealsTemplateCode(strings, source, output, options, decode) {
 +  let texts;
++  // Checks search all of the code, so there is a limit to them, past which the source is to be kept
++  let budget = 2e9;
++  const checked = new Map();
++  source = options.restoreFragments(source);
++  output = options.restoreFragments(output);
++
 +  function countEscaped(index, code) {
 +    return countOccurrences(texts[index + 1], code) - countOccurrences(texts[index], code);
 +  }
 +  function isRevealed(code, end) {
++    const key = end + code;
++    if (!checked.has(key)) {
++      budget -= source.length + output.length;
++      checked.set(key, budget < 0 || check(code, end));
++    }
++    return checked.get(key);
++  }
++  function check(code, end) {
 +    texts = texts || [source, decode(source, true), decode(source, false), decode(output, true), decode(output, false)].map(function (text) {
 +      return text + '\0';
 +    });
@@ -137,18 +168,27 @@ index c876d72..c7bdb0f 100644
 +    const codes = end ? ['"', '\'', '`', '/', ')', '${', '\0'].map(function (char) {
 +      return code + char;
 +    }) : [code];
-+    // The same code may be in the source both as is and escaped, which it has to remain
-+    return !codes.some(function (code) {
++    if (!codes.some(function (code) {
 +      return texts[0].indexOf(code) !== -1 || texts[1].indexOf(code) !== -1;
-+    }) || countEscaped(1, code) > Math.max(0, countEscaped(3, code));
++    })) {
++      return true;
++    }
++    // The same code may be in the source both as is and escaped, which it has to remain
++    const escaped = countEscaped(1, code);
++    return escaped > 0 && escaped > countEscaped(3, code);
 +  }
++
 +  const pairs = templateDelimiters.filter(function (pair) {
 +    return output.indexOf(pair[0]) !== -1;
 +  });
 +  return strings.some(function (string) {
++    string = options.restoreFragments(string);
 +    return pairs.some(function (pair) {
++      let close = 0;
 +      for (let index = string.indexOf(pair[0]); index !== -1; index = string.indexOf(pair[0], index + 1)) {
-+        const close = string.indexOf(pair[1], index + pair[0].length);
++        if (close !== -1 && close < index + pair[0].length) {
++          close = string.indexOf(pair[1], index + pair[0].length);
++        }
 +        const code = close === -1 ? string.substr(index, 32) : string.slice(index, close + pair[1].length);
 +        if (isRevealed(code, close === -1 && index + 32 >= string.length)) {
 +          return true;
@@ -212,24 +252,34 @@ index c876d72..c7bdb0f 100644
 +  const minifyJS = options.minifyJS;
 +  const minifyURLs = options.minifyURLs;
 +
++  options.customFragments = findCustomFragments(options);
++  // Fragments are placeholders while minifying
++  options.restoreFragments = identity;
++
 +  options.minifyCSS = async function (text, type) {
 +    const output = await minifyCSS(text, type);
 +    if (typeof output !== 'string' || output === text) {
 +      return output;
 +    }
 +    // Outside of strings, ordinary CSS holds `*{` and `{#`
++    const source = options.restoreFragments(text);
++    const restored = options.restoreFragments(output);
 +    const forms = templateDelimiters.some(function (pair) {
-+      return pair[0] !== '*{' && (pair[0] !== '{#' || output.indexOf('#}') !== -1) &&
-+        countOccurrences(output, pair[0]) > countOccurrences(text, pair[0]);
++      return pair[0] !== '*{' && (pair[0] !== '{#' || restored.indexOf('#}') !== -1) &&
++        countOccurrences(restored, pair[0]) > countOccurrences(source, pair[0]);
 +    });
 +    return forms || revealsTemplateCode(findStringsCSS(output), text, output, options, decodeEscapesCSS) ? text : output;
 +  };
 +
 +  options.minifyJS = async function (text, inline) {
 +    const output = await minifyJS(text, inline);
-+    if (typeof output !== 'string' || output === text || !(matchCustomFragments(output, options).length || templateDelimiters.some(function (pair) {
-+      return output.indexOf(pair[0]) !== -1;
-+    }))) {
++    if (typeof output !== 'string' || output === text) {
++      return output;
++    }
++    const restored = options.restoreFragments(output);
++    if (!matchCustomFragments(restored, options).length && !templateDelimiters.some(function (pair) {
++      return restored.indexOf(pair[0]) !== -1;
++    })) {
 +      return output;
 +    }
 +    return revealsTemplateCode(await findStringsJS(output), text, output, options, decodeEscapesJS) ? text : output;
@@ -241,29 +291,73 @@ index c876d72..c7bdb0f 100644
 +  };
 +}
 +
-+// Keep text apart that would form a template delimiter now that what was in between is gone
++// Trimming fragments must not write delimiters either
++function keepsApart(text, index, length, fragment) {
++  return !joinsDelimiter(text.slice(Math.max(0, index - 4), index), fragment) && !joinsDelimiter(fragment, text.substr(index + length, 4));
++}
++
++// Keep text apart that would form template code now that what was in between is gone
 +function separateDelimiters(buffer, options, restoreIgnore) {
-+  const reach = 200;
-+  let before = '';
-+  buffer.forEach(function (segment, i) {
-+    segment = restoreIgnore(segment);
++  const junctions = [];
++  let output = '';
++  let last = -1;
++  let afterTag = false;
++  let inTag = false;
++  let inRawText = false;
++  buffer.forEach(function (raw, i) {
++    const segment = options.restoreFragments(restoreIgnore(raw));
 +    if (!segment) {
 +      return;
 +    }
-+    const after = segment.slice(0, reach);
-+    const forms = joinsDelimiter(before, after) || (before && matchCustomFragments(before + after, options).length >
-+      matchCustomFragments(before, options).length + matchCustomFragments(after, options).length);
-+    if (forms) {
-+      buffer[i] = '<!---->' + buffer[i];
++    const isTag = inTag || /^<\/?[a-z_:]/i.test(raw);
++    if (isTag) {
++      if (!inTag) {
++        inRawText = /^<(?:textarea|title)\b/i.test(raw);
++      }
++      inTag = !/>$/.test(raw);
++    } else if (last !== -1 && !afterTag) {
++      junctions.push({ last, i, index: output.length, inRawText, forms: joinsDelimiter(output.slice(-4), segment.slice(0, 4)) });
 +    }
-+    before = (before + segment).slice(-reach);
++    afterTag = isTag;
++    output += segment;
++    last = i;
++  });
++
++  // Anything custom fragments match by now has not been there before
++  options.customFragments.forEach(function (re) {
++    let start = 0;
++    output.replace(re, function (match) {
++      const index = Array.from(arguments).filter(function (argument) {
++        return typeof argument === 'number';
++      }).pop();
++      while (start < junctions.length && junctions[start].index <= index) {
++        start++;
++      }
++      while (start < junctions.length && junctions[start].index < index + match.length) {
++        junctions[start++].forms = true;
++      }
++      return match;
++    });
++  });
++
++  junctions.forEach(function (junction) {
++    if (!junction.forms) {
++      return;
++    }
++    // Comments are text in these elements
++    const before = restoreIgnore(buffer[junction.last]);
++    if (junction.inRawText && /[^\w\s;&>]$/.test(before)) {
++      buffer[junction.last] = before.slice(0, -1) + '&#' + before.charCodeAt(before.length - 1) + ';';
++    } else {
++      buffer[junction.i] = '<!---->' + buffer[junction.i];
++    }
 +  });
 +}
 +
  const processOptions = (inputOptions) => {
    const options = {
      name: function (name) {
-@@ -1233,6 +1443,7 @@ const processOptions = (inputOptions) => {
+@@ -1233,6 +1537,7 @@ const processOptions = (inputOptions) => {
        options[key] = option;
      }
    });
@@ -271,7 +365,20 @@ index c876d72..c7bdb0f 100644
    return options;
  };
  
-@@ -1643,8 +1854,12 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1382,6 +1687,12 @@ async function minifyHTML(value, options, partialMarkup) {
+       if (!uidAttr) {
+         uidAttr = uniqueId(value);
+         uidPattern = new RegExp('(\\s*)' + uidAttr + '([0-9]+)' + uidAttr + '(\\s*)', 'g');
++        const restoreFragments = options.restoreFragments;
++        options.restoreFragments = function (str) {
++          return restoreFragments(str.replace(uidPattern, function (match, prefix, index) {
++            return ignoredCustomMarkupChunks[+index][0];
++          }));
++        };
+ 
+         if (options.minifyCSS) {
+           options.minifyCSS = (function (fn) {
+@@ -1643,8 +1954,12 @@ async function minifyHTML(value, options, partialMarkup) {
      chars: async function (text, prevTag, nextTag) {
        prevTag = prevTag === '' ? 'comment' : prevTag;
        nextTag = nextTag === '' ? 'comment' : nextTag;
@@ -285,7 +392,7 @@ index c876d72..c7bdb0f 100644
        }
        if (options.collapseWhitespace) {
          if (!stackNoTrimWhitespace.length) {
-@@ -1713,7 +1928,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1713,7 +2028,7 @@ async function minifyHTML(value, options, partialMarkup) {
          optionalEndTag = '';
        }
        charsPrevTag = /^\s*$/.test(text) ? prevTag : 'comment';
@@ -294,7 +401,7 @@ index c876d72..c7bdb0f 100644
          // Escape any `&` symbols that start either:
          // 1) a legacy named character reference (i.e. one that doesn't end with `;`)
          // 2) or any other character reference (i.e. one that does end with `;`)
-@@ -1778,6 +1993,12 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1778,9 +2093,15 @@ async function minifyHTML(value, options, partialMarkup) {
      squashTrailingWhitespace('br');
    }
  
@@ -306,9 +413,26 @@ index c876d72..c7bdb0f 100644
 +
    return joinResultSegments(buffer, options, uidPattern
      ? function (str) {
-       return str.replace(uidPattern, function (match, prefix, index, suffix) {
+-      return str.replace(uidPattern, function (match, prefix, index, suffix) {
++      return str.replace(uidPattern, function (match, prefix, index, suffix, offset, text) {
+         let chunk = ignoredCustomMarkupChunks[+index][0];
+         if (options.collapseWhitespace) {
+           if (prefix !== '\t') {
+@@ -1789,10 +2110,11 @@ async function minifyHTML(value, options, partialMarkup) {
+           if (suffix !== '\t') {
+             chunk += suffix;
+           }
+-          return collapseWhitespace(chunk, {
++          const collapsed = collapseWhitespace(chunk, {
+             preserveLineBreaks: options.preserveLineBreaks,
+             conservativeCollapse: !options.trimCustomFragments
+           }, /^[ \n\r\t\f]/.test(chunk), /[ \n\r\t\f]$/.test(chunk));
++          return keepsApart(text, offset, match.length, collapsed) ? collapsed : chunk;
+         }
+         return chunk;
+       });
 diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
-index df6bee1..1998075 100644
+index df6bee1..a65bfd0 100644
 --- a/dist/htmlminifier.esm.bundle.js
 +++ b/dist/htmlminifier.esm.bundle.js
 @@ -56446,16 +56446,18 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
@@ -361,7 +485,7 @@ index df6bee1..1998075 100644
      attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
    }
  
-@@ -56775,6 +56781,210 @@ function identityAsync(value) {
+@@ -56775,6 +56781,304 @@ function identityAsync(value) {
    return Promise.resolve(value);
  }
  
@@ -381,18 +505,35 @@ index df6bee1..1998075 100644
 +  return count;
 +}
 +
++// Custom fragments that do not start with one of the delimiters above
++function findCustomFragments(options) {
++  return (options.ignoreCustomFragments || []).filter(function (re) {
++    return re.source.indexOf('|') !== -1 || !templateDelimiters.some(function (pair) {
++      return new RegExp('^' + pair[0].replace(/[^]/g, function (char) {
++        return (/[[(?$*]/.test(char) ? '\\\\' : '\\\\?') + '\\' + char;
++      }) + '(?![?*+{])').test(re.source);
++    });
++  }).map(function (re) {
++    return new RegExp(re.source, 'g');
++  });
++}
++
 +function matchCustomFragments(text, options) {
-+  return options.ignoreCustomFragments.reduce(function (matches, re) {
-+    // The default fragments are among the delimiters above
-+    return /^<(?:%\[\\s\\S]\*\?%|\\\?\[\\s\\S]\*\?\\\?)>$/.test(re.source) ? matches : matches.concat(text.match(new RegExp(re.source, 'g')) || []);
++  return options.customFragments.reduce(function (matches, re) {
++    return matches.concat(text.match(re) || []);
 +  }, []).filter(Boolean);
 +}
 +
 +// Whether decoding `source` or removing whitespace from it wrote template delimiters
 +function formsDelimiters(source, output, options) {
-+  return source !== output && (templateDelimiters.some(function (pair) {
++  if (source === output) {
++    return false;
++  }
++  source = options.restoreFragments(source);
++  output = options.restoreFragments(output);
++  return templateDelimiters.some(function (pair) {
 +    return countOccurrences(output, pair[0]) > countOccurrences(source, pair[0]);
-+  }) || matchCustomFragments(output, options).length > matchCustomFragments(source, options).length);
++  }) || matchCustomFragments(output, options).length > matchCustomFragments(source, options).length;
 +}
 +
 +// Whether a delimiter starts in `before` and ends in `after`
@@ -435,10 +576,24 @@ index df6bee1..1998075 100644
 +// Whether strings of minified code hold template code that is not, or only escaped, in the source
 +function revealsTemplateCode(strings, source, output, options, decode) {
 +  let texts;
++  // Checks search all of the code, so there is a limit to them, past which the source is to be kept
++  let budget = 2e9;
++  const checked = new Map();
++  source = options.restoreFragments(source);
++  output = options.restoreFragments(output);
++
 +  function countEscaped(index, code) {
 +    return countOccurrences(texts[index + 1], code) - countOccurrences(texts[index], code);
 +  }
 +  function isRevealed(code, end) {
++    const key = end + code;
++    if (!checked.has(key)) {
++      budget -= source.length + output.length;
++      checked.set(key, budget < 0 || check(code, end));
++    }
++    return checked.get(key);
++  }
++  function check(code, end) {
 +    texts = texts || [source, decode(source, true), decode(source, false), decode(output, true), decode(output, false)].map(function (text) {
 +      return text + '\0';
 +    });
@@ -446,18 +601,27 @@ index df6bee1..1998075 100644
 +    const codes = end ? ['"', '\'', '`', '/', ')', '${', '\0'].map(function (char) {
 +      return code + char;
 +    }) : [code];
-+    // The same code may be in the source both as is and escaped, which it has to remain
-+    return !codes.some(function (code) {
++    if (!codes.some(function (code) {
 +      return texts[0].indexOf(code) !== -1 || texts[1].indexOf(code) !== -1;
-+    }) || countEscaped(1, code) > Math.max(0, countEscaped(3, code));
++    })) {
++      return true;
++    }
++    // The same code may be in the source both as is and escaped, which it has to remain
++    const escaped = countEscaped(1, code);
++    return escaped > 0 && escaped > countEscaped(3, code);
 +  }
++
 +  const pairs = templateDelimiters.filter(function (pair) {
 +    return output.indexOf(pair[0]) !== -1;
 +  });
 +  return strings.some(function (string) {
++    string = options.restoreFragments(string);
 +    return pairs.some(function (pair) {
++      let close = 0;
 +      for (let index = string.indexOf(pair[0]); index !== -1; index = string.indexOf(pair[0], index + 1)) {
-+        const close = string.indexOf(pair[1], index + pair[0].length);
++        if (close !== -1 && close < index + pair[0].length) {
++          close = string.indexOf(pair[1], index + pair[0].length);
++        }
 +        const code = close === -1 ? string.substr(index, 32) : string.slice(index, close + pair[1].length);
 +        if (isRevealed(code, close === -1 && index + 32 >= string.length)) {
 +          return true;
@@ -521,24 +685,34 @@ index df6bee1..1998075 100644
 +  const minifyJS = options.minifyJS;
 +  const minifyURLs = options.minifyURLs;
 +
++  options.customFragments = findCustomFragments(options);
++  // Fragments are placeholders while minifying
++  options.restoreFragments = identity;
++
 +  options.minifyCSS = async function (text, type) {
 +    const output = await minifyCSS(text, type);
 +    if (typeof output !== 'string' || output === text) {
 +      return output;
 +    }
 +    // Outside of strings, ordinary CSS holds `*{` and `{#`
++    const source = options.restoreFragments(text);
++    const restored = options.restoreFragments(output);
 +    const forms = templateDelimiters.some(function (pair) {
-+      return pair[0] !== '*{' && (pair[0] !== '{#' || output.indexOf('#}') !== -1) &&
-+        countOccurrences(output, pair[0]) > countOccurrences(text, pair[0]);
++      return pair[0] !== '*{' && (pair[0] !== '{#' || restored.indexOf('#}') !== -1) &&
++        countOccurrences(restored, pair[0]) > countOccurrences(source, pair[0]);
 +    });
 +    return forms || revealsTemplateCode(findStringsCSS(output), text, output, options, decodeEscapesCSS) ? text : output;
 +  };
 +
 +  options.minifyJS = async function (text, inline) {
 +    const output = await minifyJS(text, inline);
-+    if (typeof output !== 'string' || output === text || !(matchCustomFragments(output, options).length || templateDelimiters.some(function (pair) {
-+      return output.indexOf(pair[0]) !== -1;
-+    }))) {
++    if (typeof output !== 'string' || output === text) {
++      return output;
++    }
++    const restored = options.restoreFragments(output);
++    if (!matchCustomFragments(restored, options).length && !templateDelimiters.some(function (pair) {
++      return restored.indexOf(pair[0]) !== -1;
++    })) {
 +      return output;
 +    }
 +    return revealsTemplateCode(await findStringsJS(output), text, output, options, decodeEscapesJS) ? text : output;
@@ -550,29 +724,73 @@ index df6bee1..1998075 100644
 +  };
 +}
 +
-+// Keep text apart that would form a template delimiter now that what was in between is gone
++// Trimming fragments must not write delimiters either
++function keepsApart(text, index, length, fragment) {
++  return !joinsDelimiter(text.slice(Math.max(0, index - 4), index), fragment) && !joinsDelimiter(fragment, text.substr(index + length, 4));
++}
++
++// Keep text apart that would form template code now that what was in between is gone
 +function separateDelimiters(buffer, options, restoreIgnore) {
-+  const reach = 200;
-+  let before = '';
-+  buffer.forEach(function (segment, i) {
-+    segment = restoreIgnore(segment);
++  const junctions = [];
++  let output = '';
++  let last = -1;
++  let afterTag = false;
++  let inTag = false;
++  let inRawText = false;
++  buffer.forEach(function (raw, i) {
++    const segment = options.restoreFragments(restoreIgnore(raw));
 +    if (!segment) {
 +      return;
 +    }
-+    const after = segment.slice(0, reach);
-+    const forms = joinsDelimiter(before, after) || (before && matchCustomFragments(before + after, options).length >
-+      matchCustomFragments(before, options).length + matchCustomFragments(after, options).length);
-+    if (forms) {
-+      buffer[i] = '<!---->' + buffer[i];
++    const isTag = inTag || /^<\/?[a-z_:]/i.test(raw);
++    if (isTag) {
++      if (!inTag) {
++        inRawText = /^<(?:textarea|title)\b/i.test(raw);
++      }
++      inTag = !/>$/.test(raw);
++    } else if (last !== -1 && !afterTag) {
++      junctions.push({ last, i, index: output.length, inRawText, forms: joinsDelimiter(output.slice(-4), segment.slice(0, 4)) });
 +    }
-+    before = (before + segment).slice(-reach);
++    afterTag = isTag;
++    output += segment;
++    last = i;
++  });
++
++  // Anything custom fragments match by now has not been there before
++  options.customFragments.forEach(function (re) {
++    let start = 0;
++    output.replace(re, function (match) {
++      const index = Array.from(arguments).filter(function (argument) {
++        return typeof argument === 'number';
++      }).pop();
++      while (start < junctions.length && junctions[start].index <= index) {
++        start++;
++      }
++      while (start < junctions.length && junctions[start].index < index + match.length) {
++        junctions[start++].forms = true;
++      }
++      return match;
++    });
++  });
++
++  junctions.forEach(function (junction) {
++    if (!junction.forms) {
++      return;
++    }
++    // Comments are text in these elements
++    const before = restoreIgnore(buffer[junction.last]);
++    if (junction.inRawText && /[^\w\s;&>]$/.test(before)) {
++      buffer[junction.last] = before.slice(0, -1) + '&#' + before.charCodeAt(before.length - 1) + ';';
++    } else {
++      buffer[junction.i] = '<!---->' + buffer[junction.i];
++    }
 +  });
 +}
 +
  const processOptions = (inputOptions) => {
    const options = {
      name: function (name) {
-@@ -56886,6 +57096,7 @@ const processOptions = (inputOptions) => {
+@@ -56886,6 +57190,7 @@ const processOptions = (inputOptions) => {
        options[key] = option;
      }
    });
@@ -580,7 +798,20 @@ index df6bee1..1998075 100644
    return options;
  };
  
-@@ -57296,8 +57507,12 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57035,6 +57340,12 @@ async function minifyHTML(value, options, partialMarkup) {
+       if (!uidAttr) {
+         uidAttr = uniqueId(value);
+         uidPattern = new RegExp('(\\s*)' + uidAttr + '([0-9]+)' + uidAttr + '(\\s*)', 'g');
++        const restoreFragments = options.restoreFragments;
++        options.restoreFragments = function (str) {
++          return restoreFragments(str.replace(uidPattern, function (match, prefix, index) {
++            return ignoredCustomMarkupChunks[+index][0];
++          }));
++        };
+ 
+         if (options.minifyCSS) {
+           options.minifyCSS = (function (fn) {
+@@ -57296,8 +57607,12 @@ async function minifyHTML(value, options, partialMarkup) {
      chars: async function (text, prevTag, nextTag) {
        prevTag = prevTag === '' ? 'comment' : prevTag;
        nextTag = nextTag === '' ? 'comment' : nextTag;
@@ -594,7 +825,7 @@ index df6bee1..1998075 100644
        }
        if (options.collapseWhitespace) {
          if (!stackNoTrimWhitespace.length) {
-@@ -57366,7 +57581,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57366,7 +57681,7 @@ async function minifyHTML(value, options, partialMarkup) {
          optionalEndTag = '';
        }
        charsPrevTag = /^\s*$/.test(text) ? prevTag : 'comment';
@@ -603,7 +834,7 @@ index df6bee1..1998075 100644
          // Escape any `&` symbols that start either:
          // 1) a legacy named character reference (i.e. one that doesn't end with `;`)
          // 2) or any other character reference (i.e. one that does end with `;`)
-@@ -57431,6 +57646,12 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57431,9 +57746,15 @@ async function minifyHTML(value, options, partialMarkup) {
      squashTrailingWhitespace('br');
    }
  
@@ -615,9 +846,26 @@ index df6bee1..1998075 100644
 +
    return joinResultSegments(buffer, options, uidPattern
      ? function (str) {
-       return str.replace(uidPattern, function (match, prefix, index, suffix) {
+-      return str.replace(uidPattern, function (match, prefix, index, suffix) {
++      return str.replace(uidPattern, function (match, prefix, index, suffix, offset, text) {
+         let chunk = ignoredCustomMarkupChunks[+index][0];
+         if (options.collapseWhitespace) {
+           if (prefix !== '\t') {
+@@ -57442,10 +57763,11 @@ async function minifyHTML(value, options, partialMarkup) {
+           if (suffix !== '\t') {
+             chunk += suffix;
+           }
+-          return collapseWhitespace(chunk, {
++          const collapsed = collapseWhitespace(chunk, {
+             preserveLineBreaks: options.preserveLineBreaks,
+             conservativeCollapse: !options.trimCustomFragments
+           }, /^[ \n\r\t\f]/.test(chunk), /[ \n\r\t\f]$/.test(chunk));
++          return keepsApart(text, offset, match.length, collapsed) ? collapsed : chunk;
+         }
+         return chunk;
+       });
 diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
-index bfba9df..46099fc 100644
+index bfba9df..f050cba 100644
 --- a/dist/htmlminifier.umd.bundle.js
 +++ b/dist/htmlminifier.umd.bundle.js
 @@ -56452,16 +56452,18 @@
@@ -670,7 +918,7 @@ index bfba9df..46099fc 100644
  	    attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
  	  }
  
-@@ -56781,6 +56787,210 @@
+@@ -56781,6 +56787,304 @@
  	  return Promise.resolve(value);
  	}
  
@@ -690,18 +938,35 @@ index bfba9df..46099fc 100644
 +	  return count;
 +	}
 +
++	// Custom fragments that do not start with one of the delimiters above
++	function findCustomFragments(options) {
++	  return (options.ignoreCustomFragments || []).filter(function (re) {
++	    return re.source.indexOf('|') !== -1 || !templateDelimiters.some(function (pair) {
++	      return new RegExp('^' + pair[0].replace(/[^]/g, function (char) {
++	        return (/[[(?$*]/.test(char) ? '\\\\' : '\\\\?') + '\\' + char;
++	      }) + '(?![?*+{])').test(re.source);
++	    });
++	  }).map(function (re) {
++	    return new RegExp(re.source, 'g');
++	  });
++	}
++
 +	function matchCustomFragments(text, options) {
-+	  return options.ignoreCustomFragments.reduce(function (matches, re) {
-+	    // The default fragments are among the delimiters above
-+	    return /^<(?:%\[\\s\\S]\*\?%|\\\?\[\\s\\S]\*\?\\\?)>$/.test(re.source) ? matches : matches.concat(text.match(new RegExp(re.source, 'g')) || []);
++	  return options.customFragments.reduce(function (matches, re) {
++	    return matches.concat(text.match(re) || []);
 +	  }, []).filter(Boolean);
 +	}
 +
 +	// Whether decoding `source` or removing whitespace from it wrote template delimiters
 +	function formsDelimiters(source, output, options) {
-+	  return source !== output && (templateDelimiters.some(function (pair) {
++	  if (source === output) {
++	    return false;
++	  }
++	  source = options.restoreFragments(source);
++	  output = options.restoreFragments(output);
++	  return templateDelimiters.some(function (pair) {
 +	    return countOccurrences(output, pair[0]) > countOccurrences(source, pair[0]);
-+	  }) || matchCustomFragments(output, options).length > matchCustomFragments(source, options).length);
++	  }) || matchCustomFragments(output, options).length > matchCustomFragments(source, options).length;
 +	}
 +
 +	// Whether a delimiter starts in `before` and ends in `after`
@@ -744,10 +1009,24 @@ index bfba9df..46099fc 100644
 +	// Whether strings of minified code hold template code that is not, or only escaped, in the source
 +	function revealsTemplateCode(strings, source, output, options, decode) {
 +	  let texts;
++	  // Checks search all of the code, so there is a limit to them, past which the source is to be kept
++	  let budget = 2e9;
++	  const checked = new Map();
++	  source = options.restoreFragments(source);
++	  output = options.restoreFragments(output);
++
 +	  function countEscaped(index, code) {
 +	    return countOccurrences(texts[index + 1], code) - countOccurrences(texts[index], code);
 +	  }
 +	  function isRevealed(code, end) {
++	    const key = end + code;
++	    if (!checked.has(key)) {
++	      budget -= source.length + output.length;
++	      checked.set(key, budget < 0 || check(code, end));
++	    }
++	    return checked.get(key);
++	  }
++	  function check(code, end) {
 +	    texts = texts || [source, decode(source, true), decode(source, false), decode(output, true), decode(output, false)].map(function (text) {
 +	      return text + '\0';
 +	    });
@@ -755,18 +1034,27 @@ index bfba9df..46099fc 100644
 +	    const codes = end ? ['"', '\'', '`', '/', ')', '${', '\0'].map(function (char) {
 +	      return code + char;
 +	    }) : [code];
-+	    // The same code may be in the source both as is and escaped, which it has to remain
-+	    return !codes.some(function (code) {
++	    if (!codes.some(function (code) {
 +	      return texts[0].indexOf(code) !== -1 || texts[1].indexOf(code) !== -1;
-+	    }) || countEscaped(1, code) > Math.max(0, countEscaped(3, code));
++	    })) {
++	      return true;
++	    }
++	    // The same code may be in the source both as is and escaped, which it has to remain
++	    const escaped = countEscaped(1, code);
++	    return escaped > 0 && escaped > countEscaped(3, code);
 +	  }
++
 +	  const pairs = templateDelimiters.filter(function (pair) {
 +	    return output.indexOf(pair[0]) !== -1;
 +	  });
 +	  return strings.some(function (string) {
++	    string = options.restoreFragments(string);
 +	    return pairs.some(function (pair) {
++	      let close = 0;
 +	      for (let index = string.indexOf(pair[0]); index !== -1; index = string.indexOf(pair[0], index + 1)) {
-+	        const close = string.indexOf(pair[1], index + pair[0].length);
++	        if (close !== -1 && close < index + pair[0].length) {
++	          close = string.indexOf(pair[1], index + pair[0].length);
++	        }
 +	        const code = close === -1 ? string.substr(index, 32) : string.slice(index, close + pair[1].length);
 +	        if (isRevealed(code, close === -1 && index + 32 >= string.length)) {
 +	          return true;
@@ -830,24 +1118,34 @@ index bfba9df..46099fc 100644
 +	  const minifyJS = options.minifyJS;
 +	  const minifyURLs = options.minifyURLs;
 +
++	  options.customFragments = findCustomFragments(options);
++	  // Fragments are placeholders while minifying
++	  options.restoreFragments = identity;
++
 +	  options.minifyCSS = async function (text, type) {
 +	    const output = await minifyCSS(text, type);
 +	    if (typeof output !== 'string' || output === text) {
 +	      return output;
 +	    }
 +	    // Outside of strings, ordinary CSS holds `*{` and `{#`
++	    const source = options.restoreFragments(text);
++	    const restored = options.restoreFragments(output);
 +	    const forms = templateDelimiters.some(function (pair) {
-+	      return pair[0] !== '*{' && (pair[0] !== '{#' || output.indexOf('#}') !== -1) &&
-+	        countOccurrences(output, pair[0]) > countOccurrences(text, pair[0]);
++	      return pair[0] !== '*{' && (pair[0] !== '{#' || restored.indexOf('#}') !== -1) &&
++	        countOccurrences(restored, pair[0]) > countOccurrences(source, pair[0]);
 +	    });
 +	    return forms || revealsTemplateCode(findStringsCSS(output), text, output, options, decodeEscapesCSS) ? text : output;
 +	  };
 +
 +	  options.minifyJS = async function (text, inline) {
 +	    const output = await minifyJS(text, inline);
-+	    if (typeof output !== 'string' || output === text || !(matchCustomFragments(output, options).length || templateDelimiters.some(function (pair) {
-+	      return output.indexOf(pair[0]) !== -1;
-+	    }))) {
++	    if (typeof output !== 'string' || output === text) {
++	      return output;
++	    }
++	    const restored = options.restoreFragments(output);
++	    if (!matchCustomFragments(restored, options).length && !templateDelimiters.some(function (pair) {
++	      return restored.indexOf(pair[0]) !== -1;
++	    })) {
 +	      return output;
 +	    }
 +	    return revealsTemplateCode(await findStringsJS(output), text, output, options, decodeEscapesJS) ? text : output;
@@ -859,29 +1157,73 @@ index bfba9df..46099fc 100644
 +	  };
 +	}
 +
-+	// Keep text apart that would form a template delimiter now that what was in between is gone
++	// Trimming fragments must not write delimiters either
++	function keepsApart(text, index, length, fragment) {
++	  return !joinsDelimiter(text.slice(Math.max(0, index - 4), index), fragment) && !joinsDelimiter(fragment, text.substr(index + length, 4));
++	}
++
++	// Keep text apart that would form template code now that what was in between is gone
 +	function separateDelimiters(buffer, options, restoreIgnore) {
-+	  const reach = 200;
-+	  let before = '';
-+	  buffer.forEach(function (segment, i) {
-+	    segment = restoreIgnore(segment);
++	  const junctions = [];
++	  let output = '';
++	  let last = -1;
++	  let afterTag = false;
++	  let inTag = false;
++	  let inRawText = false;
++	  buffer.forEach(function (raw, i) {
++	    const segment = options.restoreFragments(restoreIgnore(raw));
 +	    if (!segment) {
 +	      return;
 +	    }
-+	    const after = segment.slice(0, reach);
-+	    const forms = joinsDelimiter(before, after) || (before && matchCustomFragments(before + after, options).length >
-+	      matchCustomFragments(before, options).length + matchCustomFragments(after, options).length);
-+	    if (forms) {
-+	      buffer[i] = '<!---->' + buffer[i];
++	    const isTag = inTag || /^<\/?[a-z_:]/i.test(raw);
++	    if (isTag) {
++	      if (!inTag) {
++	        inRawText = /^<(?:textarea|title)\b/i.test(raw);
++	      }
++	      inTag = !/>$/.test(raw);
++	    } else if (last !== -1 && !afterTag) {
++	      junctions.push({ last, i, index: output.length, inRawText, forms: joinsDelimiter(output.slice(-4), segment.slice(0, 4)) });
 +	    }
-+	    before = (before + segment).slice(-reach);
++	    afterTag = isTag;
++	    output += segment;
++	    last = i;
++	  });
++
++	  // Anything custom fragments match by now has not been there before
++	  options.customFragments.forEach(function (re) {
++	    let start = 0;
++	    output.replace(re, function (match) {
++	      const index = Array.from(arguments).filter(function (argument) {
++	        return typeof argument === 'number';
++	      }).pop();
++	      while (start < junctions.length && junctions[start].index <= index) {
++	        start++;
++	      }
++	      while (start < junctions.length && junctions[start].index < index + match.length) {
++	        junctions[start++].forms = true;
++	      }
++	      return match;
++	    });
++	  });
++
++	  junctions.forEach(function (junction) {
++	    if (!junction.forms) {
++	      return;
++	    }
++	    // Comments are text in these elements
++	    const before = restoreIgnore(buffer[junction.last]);
++	    if (junction.inRawText && /[^\w\s;&>]$/.test(before)) {
++	      buffer[junction.last] = before.slice(0, -1) + '&#' + before.charCodeAt(before.length - 1) + ';';
++	    } else {
++	      buffer[junction.i] = '<!---->' + buffer[junction.i];
++	    }
 +	  });
 +	}
 +
  	const processOptions = (inputOptions) => {
  	  const options = {
  	    name: function (name) {
-@@ -56892,6 +57102,7 @@
+@@ -56892,6 +57196,7 @@
  	      options[key] = option;
  	    }
  	  });
@@ -889,7 +1231,20 @@ index bfba9df..46099fc 100644
  	  return options;
  	};
  
-@@ -57302,8 +57513,12 @@
+@@ -57041,6 +57346,12 @@
+ 	      if (!uidAttr) {
+ 	        uidAttr = uniqueId(value);
+ 	        uidPattern = new RegExp('(\\s*)' + uidAttr + '([0-9]+)' + uidAttr + '(\\s*)', 'g');
++	        const restoreFragments = options.restoreFragments;
++	        options.restoreFragments = function (str) {
++	          return restoreFragments(str.replace(uidPattern, function (match, prefix, index) {
++	            return ignoredCustomMarkupChunks[+index][0];
++	          }));
++	        };
+ 
+ 	        if (options.minifyCSS) {
+ 	          options.minifyCSS = (function (fn) {
+@@ -57302,8 +57613,12 @@
  	    chars: async function (text, prevTag, nextTag) {
  	      prevTag = prevTag === '' ? 'comment' : prevTag;
  	      nextTag = nextTag === '' ? 'comment' : nextTag;
@@ -903,7 +1258,7 @@ index bfba9df..46099fc 100644
  	      }
  	      if (options.collapseWhitespace) {
  	        if (!stackNoTrimWhitespace.length) {
-@@ -57372,7 +57587,7 @@
+@@ -57372,7 +57687,7 @@
  	        optionalEndTag = '';
  	      }
  	      charsPrevTag = /^\s*$/.test(text) ? prevTag : 'comment';
@@ -912,7 +1267,7 @@ index bfba9df..46099fc 100644
  	        // Escape any `&` symbols that start either:
  	        // 1) a legacy named character reference (i.e. one that doesn't end with `;`)
  	        // 2) or any other character reference (i.e. one that does end with `;`)
-@@ -57437,6 +57652,12 @@
+@@ -57437,9 +57752,15 @@
  	    squashTrailingWhitespace('br');
  	  }
  
@@ -924,9 +1279,26 @@ index bfba9df..46099fc 100644
 +
  	  return joinResultSegments(buffer, options, uidPattern
  	    ? function (str) {
- 	      return str.replace(uidPattern, function (match, prefix, index, suffix) {
+-	      return str.replace(uidPattern, function (match, prefix, index, suffix) {
++	      return str.replace(uidPattern, function (match, prefix, index, suffix, offset, text) {
+ 	        let chunk = ignoredCustomMarkupChunks[+index][0];
+ 	        if (options.collapseWhitespace) {
+ 	          if (prefix !== '\t') {
+@@ -57448,10 +57769,11 @@
+ 	          if (suffix !== '\t') {
+ 	            chunk += suffix;
+ 	          }
+-	          return collapseWhitespace(chunk, {
++	          const collapsed = collapseWhitespace(chunk, {
+ 	            preserveLineBreaks: options.preserveLineBreaks,
+ 	            conservativeCollapse: !options.trimCustomFragments
+ 	          }, /^[ \n\r\t\f]/.test(chunk), /[ \n\r\t\f]$/.test(chunk));
++	          return keepsApart(text, offset, match.length, collapsed) ? collapsed : chunk;
+ 	        }
+ 	        return chunk;
+ 	      });
 diff --git a/src/htmlminifier.js b/src/htmlminifier.js
-index 6c2d6dd..e52d1e5 100644
+index 6c2d6dd..148e16a 100644
 --- a/src/htmlminifier.js
 +++ b/src/htmlminifier.js
 @@ -305,16 +305,18 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
@@ -979,7 +1351,7 @@ index 6c2d6dd..e52d1e5 100644
      attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
    }
  
-@@ -634,6 +640,210 @@ function identityAsync(value) {
+@@ -634,6 +640,304 @@ function identityAsync(value) {
    return Promise.resolve(value);
  }
  
@@ -999,18 +1371,35 @@ index 6c2d6dd..e52d1e5 100644
 +  return count;
 +}
 +
++// Custom fragments that do not start with one of the delimiters above
++function findCustomFragments(options) {
++  return (options.ignoreCustomFragments || []).filter(function (re) {
++    return re.source.indexOf('|') !== -1 || !templateDelimiters.some(function (pair) {
++      return new RegExp('^' + pair[0].replace(/[^]/g, function (char) {
++        return (/[[(?$*]/.test(char) ? '\\\\' : '\\\\?') + '\\' + char;
++      }) + '(?![?*+{])').test(re.source);
++    });
++  }).map(function (re) {
++    return new RegExp(re.source, 'g');
++  });
++}
++
 +function matchCustomFragments(text, options) {
-+  return options.ignoreCustomFragments.reduce(function (matches, re) {
-+    // The default fragments are among the delimiters above
-+    return /^<(?:%\[\\s\\S]\*\?%|\\\?\[\\s\\S]\*\?\\\?)>$/.test(re.source) ? matches : matches.concat(text.match(new RegExp(re.source, 'g')) || []);
++  return options.customFragments.reduce(function (matches, re) {
++    return matches.concat(text.match(re) || []);
 +  }, []).filter(Boolean);
 +}
 +
 +// Whether decoding `source` or removing whitespace from it wrote template delimiters
 +function formsDelimiters(source, output, options) {
-+  return source !== output && (templateDelimiters.some(function (pair) {
++  if (source === output) {
++    return false;
++  }
++  source = options.restoreFragments(source);
++  output = options.restoreFragments(output);
++  return templateDelimiters.some(function (pair) {
 +    return countOccurrences(output, pair[0]) > countOccurrences(source, pair[0]);
-+  }) || matchCustomFragments(output, options).length > matchCustomFragments(source, options).length);
++  }) || matchCustomFragments(output, options).length > matchCustomFragments(source, options).length;
 +}
 +
 +// Whether a delimiter starts in `before` and ends in `after`
@@ -1053,10 +1442,24 @@ index 6c2d6dd..e52d1e5 100644
 +// Whether strings of minified code hold template code that is not, or only escaped, in the source
 +function revealsTemplateCode(strings, source, output, options, decode) {
 +  let texts;
++  // Checks search all of the code, so there is a limit to them, past which the source is to be kept
++  let budget = 2e9;
++  const checked = new Map();
++  source = options.restoreFragments(source);
++  output = options.restoreFragments(output);
++
 +  function countEscaped(index, code) {
 +    return countOccurrences(texts[index + 1], code) - countOccurrences(texts[index], code);
 +  }
 +  function isRevealed(code, end) {
++    const key = end + code;
++    if (!checked.has(key)) {
++      budget -= source.length + output.length;
++      checked.set(key, budget < 0 || check(code, end));
++    }
++    return checked.get(key);
++  }
++  function check(code, end) {
 +    texts = texts || [source, decode(source, true), decode(source, false), decode(output, true), decode(output, false)].map(function (text) {
 +      return text + '\0';
 +    });
@@ -1064,18 +1467,27 @@ index 6c2d6dd..e52d1e5 100644
 +    const codes = end ? ['"', '\'', '`', '/', ')', '${', '\0'].map(function (char) {
 +      return code + char;
 +    }) : [code];
-+    // The same code may be in the source both as is and escaped, which it has to remain
-+    return !codes.some(function (code) {
++    if (!codes.some(function (code) {
 +      return texts[0].indexOf(code) !== -1 || texts[1].indexOf(code) !== -1;
-+    }) || countEscaped(1, code) > Math.max(0, countEscaped(3, code));
++    })) {
++      return true;
++    }
++    // The same code may be in the source both as is and escaped, which it has to remain
++    const escaped = countEscaped(1, code);
++    return escaped > 0 && escaped > countEscaped(3, code);
 +  }
++
 +  const pairs = templateDelimiters.filter(function (pair) {
 +    return output.indexOf(pair[0]) !== -1;
 +  });
 +  return strings.some(function (string) {
++    string = options.restoreFragments(string);
 +    return pairs.some(function (pair) {
++      let close = 0;
 +      for (let index = string.indexOf(pair[0]); index !== -1; index = string.indexOf(pair[0], index + 1)) {
-+        const close = string.indexOf(pair[1], index + pair[0].length);
++        if (close !== -1 && close < index + pair[0].length) {
++          close = string.indexOf(pair[1], index + pair[0].length);
++        }
 +        const code = close === -1 ? string.substr(index, 32) : string.slice(index, close + pair[1].length);
 +        if (isRevealed(code, close === -1 && index + 32 >= string.length)) {
 +          return true;
@@ -1139,24 +1551,34 @@ index 6c2d6dd..e52d1e5 100644
 +  const minifyJS = options.minifyJS;
 +  const minifyURLs = options.minifyURLs;
 +
++  options.customFragments = findCustomFragments(options);
++  // Fragments are placeholders while minifying
++  options.restoreFragments = identity;
++
 +  options.minifyCSS = async function (text, type) {
 +    const output = await minifyCSS(text, type);
 +    if (typeof output !== 'string' || output === text) {
 +      return output;
 +    }
 +    // Outside of strings, ordinary CSS holds `*{` and `{#`
++    const source = options.restoreFragments(text);
++    const restored = options.restoreFragments(output);
 +    const forms = templateDelimiters.some(function (pair) {
-+      return pair[0] !== '*{' && (pair[0] !== '{#' || output.indexOf('#}') !== -1) &&
-+        countOccurrences(output, pair[0]) > countOccurrences(text, pair[0]);
++      return pair[0] !== '*{' && (pair[0] !== '{#' || restored.indexOf('#}') !== -1) &&
++        countOccurrences(restored, pair[0]) > countOccurrences(source, pair[0]);
 +    });
 +    return forms || revealsTemplateCode(findStringsCSS(output), text, output, options, decodeEscapesCSS) ? text : output;
 +  };
 +
 +  options.minifyJS = async function (text, inline) {
 +    const output = await minifyJS(text, inline);
-+    if (typeof output !== 'string' || output === text || !(matchCustomFragments(output, options).length || templateDelimiters.some(function (pair) {
-+      return output.indexOf(pair[0]) !== -1;
-+    }))) {
++    if (typeof output !== 'string' || output === text) {
++      return output;
++    }
++    const restored = options.restoreFragments(output);
++    if (!matchCustomFragments(restored, options).length && !templateDelimiters.some(function (pair) {
++      return restored.indexOf(pair[0]) !== -1;
++    })) {
 +      return output;
 +    }
 +    return revealsTemplateCode(await findStringsJS(output), text, output, options, decodeEscapesJS) ? text : output;
@@ -1168,29 +1590,73 @@ index 6c2d6dd..e52d1e5 100644
 +  };
 +}
 +
-+// Keep text apart that would form a template delimiter now that what was in between is gone
++// Trimming fragments must not write delimiters either
++function keepsApart(text, index, length, fragment) {
++  return !joinsDelimiter(text.slice(Math.max(0, index - 4), index), fragment) && !joinsDelimiter(fragment, text.substr(index + length, 4));
++}
++
++// Keep text apart that would form template code now that what was in between is gone
 +function separateDelimiters(buffer, options, restoreIgnore) {
-+  const reach = 200;
-+  let before = '';
-+  buffer.forEach(function (segment, i) {
-+    segment = restoreIgnore(segment);
++  const junctions = [];
++  let output = '';
++  let last = -1;
++  let afterTag = false;
++  let inTag = false;
++  let inRawText = false;
++  buffer.forEach(function (raw, i) {
++    const segment = options.restoreFragments(restoreIgnore(raw));
 +    if (!segment) {
 +      return;
 +    }
-+    const after = segment.slice(0, reach);
-+    const forms = joinsDelimiter(before, after) || (before && matchCustomFragments(before + after, options).length >
-+      matchCustomFragments(before, options).length + matchCustomFragments(after, options).length);
-+    if (forms) {
-+      buffer[i] = '<!---->' + buffer[i];
++    const isTag = inTag || /^<\/?[a-z_:]/i.test(raw);
++    if (isTag) {
++      if (!inTag) {
++        inRawText = /^<(?:textarea|title)\b/i.test(raw);
++      }
++      inTag = !/>$/.test(raw);
++    } else if (last !== -1 && !afterTag) {
++      junctions.push({ last, i, index: output.length, inRawText, forms: joinsDelimiter(output.slice(-4), segment.slice(0, 4)) });
 +    }
-+    before = (before + segment).slice(-reach);
++    afterTag = isTag;
++    output += segment;
++    last = i;
++  });
++
++  // Anything custom fragments match by now has not been there before
++  options.customFragments.forEach(function (re) {
++    let start = 0;
++    output.replace(re, function (match) {
++      const index = Array.from(arguments).filter(function (argument) {
++        return typeof argument === 'number';
++      }).pop();
++      while (start < junctions.length && junctions[start].index <= index) {
++        start++;
++      }
++      while (start < junctions.length && junctions[start].index < index + match.length) {
++        junctions[start++].forms = true;
++      }
++      return match;
++    });
++  });
++
++  junctions.forEach(function (junction) {
++    if (!junction.forms) {
++      return;
++    }
++    // Comments are text in these elements
++    const before = restoreIgnore(buffer[junction.last]);
++    if (junction.inRawText && /[^\w\s;&>]$/.test(before)) {
++      buffer[junction.last] = before.slice(0, -1) + '&#' + before.charCodeAt(before.length - 1) + ';';
++    } else {
++      buffer[junction.i] = '<!---->' + buffer[junction.i];
++    }
 +  });
 +}
 +
  const processOptions = (inputOptions) => {
    const options = {
      name: function (name) {
-@@ -745,6 +955,7 @@ const processOptions = (inputOptions) => {
+@@ -745,6 +1049,7 @@ const processOptions = (inputOptions) => {
        options[key] = option;
      }
    });
@@ -1198,7 +1664,20 @@ index 6c2d6dd..e52d1e5 100644
    return options;
  };
  
-@@ -1155,8 +1366,12 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -894,6 +1199,12 @@ async function minifyHTML(value, options, partialMarkup) {
+       if (!uidAttr) {
+         uidAttr = uniqueId(value);
+         uidPattern = new RegExp('(\\s*)' + uidAttr + '([0-9]+)' + uidAttr + '(\\s*)', 'g');
++        const restoreFragments = options.restoreFragments;
++        options.restoreFragments = function (str) {
++          return restoreFragments(str.replace(uidPattern, function (match, prefix, index) {
++            return ignoredCustomMarkupChunks[+index][0];
++          }));
++        };
+ 
+         if (options.minifyCSS) {
+           options.minifyCSS = (function (fn) {
+@@ -1155,8 +1466,12 @@ async function minifyHTML(value, options, partialMarkup) {
      chars: async function (text, prevTag, nextTag) {
        prevTag = prevTag === '' ? 'comment' : prevTag;
        nextTag = nextTag === '' ? 'comment' : nextTag;
@@ -1212,7 +1691,7 @@ index 6c2d6dd..e52d1e5 100644
        }
        if (options.collapseWhitespace) {
          if (!stackNoTrimWhitespace.length) {
-@@ -1225,7 +1440,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1225,7 +1540,7 @@ async function minifyHTML(value, options, partialMarkup) {
          optionalEndTag = '';
        }
        charsPrevTag = /^\s*$/.test(text) ? prevTag : 'comment';
@@ -1221,7 +1700,7 @@ index 6c2d6dd..e52d1e5 100644
          // Escape any `&` symbols that start either:
          // 1) a legacy named character reference (i.e. one that doesn't end with `;`)
          // 2) or any other character reference (i.e. one that does end with `;`)
-@@ -1290,6 +1505,12 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1290,9 +1605,15 @@ async function minifyHTML(value, options, partialMarkup) {
      squashTrailingWhitespace('br');
    }
  
@@ -1233,6 +1712,23 @@ index 6c2d6dd..e52d1e5 100644
 +
    return joinResultSegments(buffer, options, uidPattern
      ? function (str) {
-       return str.replace(uidPattern, function (match, prefix, index, suffix) {
+-      return str.replace(uidPattern, function (match, prefix, index, suffix) {
++      return str.replace(uidPattern, function (match, prefix, index, suffix, offset, text) {
+         let chunk = ignoredCustomMarkupChunks[+index][0];
+         if (options.collapseWhitespace) {
+           if (prefix !== '\t') {
+@@ -1301,10 +1622,11 @@ async function minifyHTML(value, options, partialMarkup) {
+           if (suffix !== '\t') {
+             chunk += suffix;
+           }
+-          return collapseWhitespace(chunk, {
++          const collapsed = collapseWhitespace(chunk, {
+             preserveLineBreaks: options.preserveLineBreaks,
+             conservativeCollapse: !options.trimCustomFragments
+           }, /^[ \n\r\t\f]/.test(chunk), /[ \n\r\t\f]$/.test(chunk));
++          return keepsApart(text, offset, match.length, collapsed) ? collapsed : chunk;
+         }
+         return chunk;
+       });
 diff --git a/dist/htmlminifier.umd.bundle.min.js b/dist/htmlminifier.umd.bundle.min.js
 deleted file mode 100644
