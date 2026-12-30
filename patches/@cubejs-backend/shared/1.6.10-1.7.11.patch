@@ -1,0 +1,261 @@
+diff --git a/dist/src/index.d.ts b/dist/src/index.d.ts
+index 967dc23..7d5f039 100644
+--- a/dist/src/index.d.ts
++++ b/dist/src/index.d.ts
+@@ -22,4 +22,5 @@ export * from './PerfTracker';
+ export * from './disposedProxy';
+ export * from './logger';
+ export * from './pool';
++export * from './sql-escape';
+ //# sourceMappingURL=index.d.ts.map
+\ No newline at end of file
+diff --git a/dist/src/index.js b/dist/src/index.js
+index 5b855c1..40673f0 100644
+--- a/dist/src/index.js
++++ b/dist/src/index.js
+@@ -45,4 +45,5 @@ __exportStar(require("./PerfTracker"), exports);
+ __exportStar(require("./disposedProxy"), exports);
+ __exportStar(require("./logger"), exports);
+ __exportStar(require("./pool"), exports);
++__exportStar(require("./sql-escape"), exports);
+ //# sourceMappingURL=index.js.map
+\ No newline at end of file
+diff --git a/dist/src/sql-escape.d.ts b/dist/src/sql-escape.d.ts
+new file mode 100644
+index 0000000..8f464b1
+--- /dev/null
++++ b/dist/src/sql-escape.d.ts
+@@ -0,0 +1,45 @@
++export interface SqlDialectEscapeRules {
++    /** Character that delimits string literals. Standard SQL uses a single quote. */
++    readonly stringQuoteChar: string;
++    /**
++     * When `true`, a quote inside a literal is escaped by doubling it (`''`).
++     * Every standards-tracking engine supports this, so it is the safe default.
++     */
++    readonly doubleQuoteToEscape: boolean;
++    /**
++     * When `true`, the backslash is an escape character inside string literals and
++     * a literal backslash must be doubled (`\\`). MySQL behaves this way; Presto,
++     * Trino and standard SQL do NOT.
++     */
++    readonly escapeBackslash: boolean;
++    /** Character that delimits identifiers (`"` for standard SQL, `` ` `` for MySQL). */
++    readonly identifierQuoteChar: string;
++}
++/**
++ * Escaping dialect of the target engine:
++ *   - `ansi`  — standard SQL: Presto, Trino, Athena, Dremio, ksqlDB, Pinot, ...
++ *   - `mysql` — MySQL / MariaDB: quotes doubled, backslash is an escape char
++ *   - `spark` — Spark SQL / Hive / Databricks: backslash escapes only
++ */
++export type EscapeDialect = 'ansi' | 'mysql' | 'spark';
++/**
++ * Format a query for the given engine dialect: `?` -> escaped value,
++ * `??` -> escaped identifier.
++ */
++export declare function format(dialect: EscapeDialect, sql: string, values?: unknown): string;
++/**
++ * Format a query for standard-SQL engines (Presto, Trino, Postgres, ...):
++ * `?` -> escaped value, `??` -> escaped identifier.
++ */
++export declare function formatAnsi(sql: string, values?: unknown): string;
++/**
++ * Format a query for MySQL / MariaDB: `?` -> escaped value, `??` -> escaped
++ * identifier.
++ */
++export declare function formatMySql(sql: string, values?: unknown): string;
++/**
++ * Format a query for Spark SQL / Hive / Databricks: `?` -> escaped value,
++ * `??` -> escaped identifier.
++ */
++export declare function formatSparkSql(sql: string, values?: unknown): string;
++export declare function escapeStringLiteral(value: string): string;
+diff --git a/dist/src/sql-escape.js b/dist/src/sql-escape.js
+new file mode 100644
+index 0000000..6a7d32f
+--- /dev/null
++++ b/dist/src/sql-escape.js
+@@ -0,0 +1,182 @@
++"use strict";
++Object.defineProperty(exports, "__esModule", { value: true });
++exports.escapeStringLiteral = exports.formatSparkSql = exports.formatMySql = exports.formatAnsi = exports.format = void 0;
++const AnsiSqlDialect = {
++    stringQuoteChar: '\'',
++    doubleQuoteToEscape: true,
++    escapeBackslash: false,
++    identifierQuoteChar: '"',
++};
++const MySqlDialect = {
++    stringQuoteChar: '\'',
++    doubleQuoteToEscape: true,
++    escapeBackslash: true,
++    identifierQuoteChar: '`',
++};
++/**
++ * Spark SQL / Hive / Databricks. Their lexers know backslash escapes only — a
++ * doubled quote is NOT an escape, it closes the literal and opens the next one.
++ * Because adjacent literals are concatenated, `'O''Brien'` silently evaluates to
++ * `OBrien` instead of raising, so quotes MUST be escaped as `\'` here.
++ */
++const SparkSqlDialect = {
++    stringQuoteChar: '\'',
++    doubleQuoteToEscape: false,
++    escapeBackslash: true,
++    identifierQuoteChar: '`',
++};
++class SqlEscaper {
++    rules;
++    constructor(rules) {
++        this.rules = rules;
++    }
++    static forDialect(dialect) {
++        return new SqlEscaper(dialect);
++    }
++    escapeString(value) {
++        const { stringQuoteChar, escapeBackslash, doubleQuoteToEscape } = this.rules;
++        let escaped = value;
++        // Backslash MUST be doubled first (before quote handling) so we do not double
++        // the backslashes we ourselves introduce when escaping quotes.
++        if (escapeBackslash) {
++            escaped = escaped.split('\\').join('\\\\');
++        }
++        escaped = doubleQuoteToEscape
++            ? escaped.split(stringQuoteChar).join(stringQuoteChar + stringQuoteChar)
++            : escaped.split(stringQuoteChar).join(`\\${stringQuoteChar}`);
++        return `${stringQuoteChar}${escaped}${stringQuoteChar}`;
++    }
++    escapeIdentifier(identifier) {
++        if (Array.isArray(identifier)) {
++            return identifier.map((item) => this.escapeIdentifier(item)).join(', ');
++        }
++        const q = this.rules.identifierQuoteChar;
++        return String(identifier).split('.').map((part) => q + part.split(q).join(q + q) + q).join('.');
++    }
++    escapeValue(value) {
++        return this.escapeValueInternal(value, false);
++    }
++    escapeValueInternal(value, stringifyObjects) {
++        if (value === null || value === undefined) {
++            return 'NULL';
++        }
++        switch (typeof value) {
++            case 'boolean':
++                return value ? 'TRUE' : 'FALSE';
++            case 'bigint':
++                return value.toString();
++            case 'number':
++                return String(value);
++            case 'string':
++                return this.escapeString(value);
++            case 'object': {
++                const obj = value;
++                if (value instanceof Date) {
++                    return Number.isNaN(value.getTime()) ? 'NULL' : this.escapeString(value.toISOString());
++                }
++                if (Array.isArray(value)) {
++                    return value
++                        .map((v) => (Array.isArray(v)
++                        ? `(${this.escapeValueInternal(v, true)})`
++                        : this.escapeValueInternal(v, true)))
++                        .join(', ');
++                }
++                if (Buffer.isBuffer(value)) {
++                    return `X${this.escapeString(value.toString('hex'))}`;
++                }
++                if (typeof obj.toSqlString === 'function') {
++                    return String(obj.toSqlString());
++                }
++                if (stringifyObjects) {
++                    return this.escapeString(String(value));
++                }
++                return Object.keys(value)
++                    .filter((key) => typeof value[key] !== 'function')
++                    .map((key) => (`${this.escapeIdentifier(key)} = ${this.escapeValueInternal(value[key], true)}`))
++                    .join(', ');
++            }
++            default:
++                throw new Error(`Unsupported parameter type for SQL escaping: ${typeof value}`);
++        }
++    }
++    /**
++     * Substitutes positional placeholders in `sql` with escaped `values`:
++     *   - `?`  is replaced by an escaped value ({@link escapeValue})
++     *   - `??` is replaced by an escaped identifier ({@link escapeIdentifier})
++     * Longer runs of `?` are left untouched. This mirrors `sqlstring.format`'s
++     * placeholder semantics so it can be a drop-in replacement in drivers.
++     */
++    format(sql, values) {
++        if (values === null || values === undefined) {
++            return sql;
++        }
++        const valueList = Array.isArray(values) ? values : [values];
++        if (valueList.length === 0) {
++            return sql;
++        }
++        const placeholders = /\?+/g;
++        let result = '';
++        let chunkIndex = 0;
++        let valuesIndex = 0;
++        let match = placeholders.exec(sql);
++        while (valuesIndex < valueList.length && match !== null) {
++            const len = match[0].length;
++            // `?` -> value, `??` -> identifier. Longer runs (`???`+) are not placeholders
++            // we understand, so we leave them verbatim and consume no value.
++            if (len <= 2) {
++                const rendered = len === 2
++                    ? this.escapeIdentifier(valueList[valuesIndex])
++                    : this.escapeValue(valueList[valuesIndex]);
++                result += sql.slice(chunkIndex, match.index) + rendered;
++                chunkIndex = placeholders.lastIndex;
++                valuesIndex += 1;
++            }
++            match = placeholders.exec(sql);
++        }
++        if (chunkIndex === 0) {
++            return sql;
++        }
++        return chunkIndex < sql.length ? result + sql.slice(chunkIndex) : result;
++    }
++}
++const Dialects = {
++    ansi: AnsiSqlDialect,
++    mysql: MySqlDialect,
++    spark: SparkSqlDialect,
++};
++/**
++ * Format a query for the given engine dialect: `?` -> escaped value,
++ * `??` -> escaped identifier.
++ */
++function format(dialect, sql, values) {
++    return new SqlEscaper(Dialects[dialect]).format(sql, values);
++}
++exports.format = format;
++/**
++ * Format a query for standard-SQL engines (Presto, Trino, Postgres, ...):
++ * `?` -> escaped value, `??` -> escaped identifier.
++ */
++function formatAnsi(sql, values) {
++    return format('ansi', sql, values);
++}
++exports.formatAnsi = formatAnsi;
++/**
++ * Format a query for MySQL / MariaDB: `?` -> escaped value, `??` -> escaped
++ * identifier.
++ */
++function formatMySql(sql, values) {
++    return format('mysql', sql, values);
++}
++exports.formatMySql = formatMySql;
++/**
++ * Format a query for Spark SQL / Hive / Databricks: `?` -> escaped value,
++ * `??` -> escaped identifier.
++ */
++function formatSparkSql(sql, values) {
++    return format('spark', sql, values);
++}
++exports.formatSparkSql = formatSparkSql;
++function escapeStringLiteral(value) {
++    return new SqlEscaper(AnsiSqlDialect).escapeString(String(value));
++}
++exports.escapeStringLiteral = escapeStringLiteral;
