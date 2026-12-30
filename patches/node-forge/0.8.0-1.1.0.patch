@@ -113,22 +113,193 @@ index 4d7843a..325c036 100644
        if(n == names.length - 1) {
          // more than one value, so convert into an array
 diff --git a/lib/tls.js b/lib/tls.js
-index fadfd64..e74e0e3 100644
+index fadfd64..f2ea098 100644
 --- a/lib/tls.js
 +++ b/lib/tls.js
-@@ -4119,8 +4119,10 @@ tls.createConnection = function(options) {
+@@ -1056,9 +1056,10 @@ tls.handleClientHello = function(c, record, length) {
+   // get the session ID from the message
+   var sessionId = msg.session_id.bytes();
+ 
+-  // see if the given session ID is in the cache
++  // see if the given session ID is in the cache; an empty session ID asks
++  // for a new session (RFC 5246 7.4.1.2)
+   var session = null;
+-  if(c.sessionCache) {
++  if(c.sessionCache && sessionId.length > 0) {
+     session = c.sessionCache.getSession(sessionId);
+     if(session === null) {
+       // session ID not found
+@@ -1068,6 +1069,12 @@ tls.handleClientHello = function(c, record, length) {
+       // if session version is incompatible with client version, do not resume
+       session = null;
+       sessionId = '';
++    } else if(c.verifyClient === true && session.clientVerified !== true) {
++      // this server requires a client certificate, but the session was
++      // established without one; keep it for servers that don't
++      c.sessionCache.setSession(session.id, session);
++      session = null;
++      sessionId = '';
+     }
+   }
+ 
+@@ -1084,6 +1091,7 @@ tls.handleClientHello = function(c, record, length) {
+     // use version and security parameters from resumed session
+     c.version = c.session.version = session.version;
+     c.session.sp = session.sp;
++    c.session.clientVerified = session.clientVerified;
+   } else {
+     // use highest compatible minor version
+     var version;
+@@ -3659,13 +3667,18 @@ tls.createSessionCache = function(cache, capacity) {
+ 
+     // set a session in the cache
+     rval.setSession = function(sessionId, session) {
++      var key = forge.util.bytesToHex(sessionId);
++      // replace a session with the same ID; a connection that is closed by
++      // both sides sets its session twice
++      var index = rval.order.indexOf(key);
++      if(index !== -1) {
++        rval.order.splice(index, 1);
++      }
+       // remove session from cache if at capacity
+       if(rval.order.length === rval.capacity) {
+-        var key = rval.order.shift();
+-        delete rval.cache[key];
++        delete rval.cache[rval.order.shift()];
+       }
+       // add session to cache
+-      var key = forge.util.bytesToHex(sessionId);
+       rval.order.push(key);
+       rval.cache[key] = session;
+     };
+@@ -3742,25 +3755,32 @@ tls.createConnection = function(options) {
+       ex.origin = ex.origin ||
+         ((c.entity === tls.ConnectionEnd.client) ? 'client' : 'server');
+ 
+-      // send TLS alert
++      // queue TLS alert (nothing is queued once the fail flag is set)
+       if(ex.send) {
+         tls.queue(c, tls.createAlert(c, ex.alert));
+-        tls.flush(c);
+       }
+ 
+       // error is fatal by default
+       var fatal = (ex.fatal !== false);
+       if(fatal) {
+-        // set fail flag
++        // set fail flag before sending the alert; tlsDataReady may pass the
++        // peer's reply to c.process(), which must not continue
+         c.fail = true;
+       }
+ 
+-      // call error handler first
+-      options.error(c, ex);
++      try {
++        // send TLS alert
++        if(ex.send) {
++          tls.flush(c);
++        }
++      } finally {
++        // call error handler first
++        options.error(c, ex);
+ 
+-      if(fatal) {
+-        // fatal error, close connection, do not clear fail
+-        c.close(false);
++        if(fatal) {
++          // fatal error, close connection, do not clear fail
++          c.close(false);
++        }
+       }
+     },
+     deflate: options.deflate || null,
+@@ -3928,6 +3948,28 @@ tls.createConnection = function(options) {
+     return rval;
+   };
+ 
++  /**
++   * Takes the first session that was established with the virtualHost of this
++   * client from the session cache.
++   *
++   * @return the session or null if there is none.
++   */
++  var _findSession = function() {
++    // getSession() removes the first session and setSession() appends it
++    var count = Math.max(c.sessionCache.order.length || 0, 1);
++    for(var i = 0; i < count; ++i) {
++      var session = c.sessionCache.getSession();
++      if(!session) {
++        break;
++      }
++      if(session.virtualHost === c.virtualHost) {
++        return session;
++      }
++      c.sessionCache.setSession(session.id, session);
++    }
++    return null;
++  };
++
+   /**
+    * Performs a handshake using the TLS Handshake Protocol, as a client.
+    *
+@@ -3968,15 +4010,24 @@ tls.createConnection = function(options) {
+           session = c.sessionCache.getSession(sessionId);
+         }
+ 
++        // the server certificate is not verified for a resumed session, so
++        // only resume a session with the host it was established with
++        if(session && (session.virtualHost || null) !== c.virtualHost) {
++          c.sessionCache.setSession(sessionId, session);
++          session = null;
++        }
++
+         // matching session not found in cache, clear session ID
+-        if(session === null) {
++        if(!session) {
++          session = null;
+           sessionId = '';
+         }
+       }
+ 
+-      // no session given, grab a session from the cache, if available
+-      if(sessionId.length === 0 && c.sessionCache) {
+-        session = c.sessionCache.getSession();
++      // no session given, grab a session for the same host from the cache, if
++      // available; without a virtualHost, the host is not known
++      if(sessionId.length === 0 && c.sessionCache && c.virtualHost) {
++        session = _findSession();
+         if(session !== null) {
+           sessionId = session.id;
+         }
+@@ -4119,13 +4170,24 @@ tls.createConnection = function(options) {
     * @param clearFail true to clear the fail flag (default: true).
     */
    c.close = function(clearFail) {
 -    // save session if connection didn't fail
 -    if(!c.fail && c.sessionCache && c.session) {
+-      // only need to preserve session ID, version, and security params
 +    // save session if connection didn't fail and its handshake completed
 +    // (RFC 5246 7.4.1.2)
 +    if(!c.fail && c.sessionCache && c.session &&
 +      !c.handshaking && c.handshakes > 0) {
-       // only need to preserve session ID, version, and security params
++      // a resumed session has no peer certificate
++      var clientVerified = c.session.resuming ?
++        c.session.clientVerified === true : !!c.peerCertificate;
++      if(c.entity !== tls.ConnectionEnd.server) {
++        clientVerified = false;
++      }
++      // only need to preserve session ID, version, security params, and what
++      // is checked before the session is resumed
        var session = {
          id: c.session.id,
+         version: c.session.version,
+-        sp: c.session.sp
++        sp: c.session.sp,
++        virtualHost: c.virtualHost,
++        clientVerified: clientVerified
+       };
+       session.sp.keys = null;
+       c.sessionCache.setSession(session.id, session);
 diff --git a/lib/util.js b/lib/util.js
 index 3e31690..3ab1d80 100644
 --- a/lib/util.js
@@ -251,7 +422,7 @@ index 7c67917..f4a059d 100644
      throw new Error('Invalid key generation algorithm: ' + algorithm);
    }
 diff --git a/lib/x509.js b/lib/x509.js
-index 5dce82d..78b4c35 100644
+index 5dce82d..1dd4a62 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -183,6 +183,7 @@ var x509CertificateValidator = {
@@ -405,11 +576,11 @@ index 5dce82d..78b4c35 100644
 -  } else {
 -    e.value = ext.value[1].value;
 +    extnValue = ext.value[2];
-   }
++  }
 +  if(!extnValue || extnValue.tagClass !== asn1.Class.UNIVERSAL ||
 +    extnValue.type !== asn1.Type.OCTETSTRING || extnValue.constructed) {
 +    throw new Error('Extension value is not an OCTET STRING.');
-+  }
+   }
 +  e.value = extnValue.value;
    // if the oid is known, get its name
    if(e.id in oids) {
@@ -491,7 +662,52 @@ index 5dce82d..78b4c35 100644
        }
        fullNameGeneralNames.value.push(asn1.create(
          asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
-@@ -3090,7 +3150,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -2945,6 +3005,44 @@ pki.certificateError = {
+   unknown_ca: 'forge.pki.UnknownCertificateAuthority'
+ };
+ 
++/**
++ * Checks that a certificate from the CA store, which is not in the chain, may
++ * issue the last certificate in the chain. Missing extensions are accepted
++ * (RFC 5280 6.2 leaves the checks of a trust anchor to the implementation).
++ *
++ * @param issuer the certificate from the CA store.
++ * @param certs the certificate chain.
++ * @param depth the depth of the last certificate in the chain.
++ *
++ * @return null if the issuer is acceptable, an error if not.
++ */
++function _checkStoreIssuer(issuer, certs, depth) {
++  var message = null;
++  // by id, as deprecated OIDs are also named 'basicConstraints'
++  var bcExt = issuer.getExtension({id: '2.5.29.19'});
++  var keyUsageExt = issuer.getExtension({id: '2.5.29.15'});
++  if((bcExt !== null && !bcExt.cA) ||
++    (keyUsageExt !== null && !keyUsageExt.keyCertSign)) {
++    message = 'Certificate issuer in the CA store is not a CA.';
++  } else if(bcExt !== null && 'pathLenConstraint' in bcExt) {
++    // self-issued certificates don't count (RFC 5280 4.2.1.9)
++    var pathLen = 0;
++    for(var i = 1; i <= depth; ++i) {
++      if(!certs[i].isIssuer(certs[i])) {
++        ++pathLen;
++      }
++    }
++    if(pathLen > bcExt.pathLenConstraint) {
++      message =
++        'Certificate basicConstraints pathLenConstraint violated.';
++    }
++  }
++  return message === null ? null : {
++    message: message,
++    error: pki.certificateError.bad_certificate
++  };
++}
++
+ /**
+  * Verifies a certificate chain against the given Certificate Authority store
+  * with an optional custom verify callback.
+@@ -3090,7 +3188,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
      7. The other steps in the algorithm for basic path processing involve
         handling the policy extension which is not presently supported in this
         implementation. Instead, if a critical policy extension is found, the
@@ -501,7 +717,52 @@ index 5dce82d..78b4c35 100644
      8. If the certificate is not the first or if its the only certificate in
         the chain (having no parent from the CA store or is self-signed) and it
         has a critical key usage extension, verify that the keyCertSign bit is
-@@ -3220,22 +3281,34 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3130,10 +3229,13 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+   var first = true;
+   var error = null;
+   var depth = 0;
++  // not passed to the verify callback, which could change it
++  var issuerCerts = chain.slice(0);
+   do {
+     var cert = chain.shift();
+     var parent = null;
+     var selfSigned = false;
++    var issuerError = null;
+ 
+     if(validityCheckDate) {
+       // 1. check valid time
+@@ -3171,17 +3273,23 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+         // where an old intermediate certificate seems to have a matching parent
+         // but none of the parents actually verify ... but the intermediate
+         // is in the CA and it should pass this check; needs investigation
+-        var parents = parent;
+-        if(!forge.util.isArray(parents)) {
+-          parents = [parents];
+-        }
++        // copy the CA store's array so that shift() below does not remove
++        // certificates from the store
++        var parents = forge.util.isArray(parent) ? parent.slice() : [parent];
+ 
+         // try to verify with each possible parent (typically only one)
+         var verified = false;
+-        while(!verified && parents.length > 0) {
+-          parent = parents.shift();
++        while((!verified || issuerError) && parents.length > 0) {
++          var candidate = parents.shift();
+           try {
+-            verified = parent.verify(cert);
++            if(candidate.verify(cert)) {
++              verified = true;
++              parent = candidate;
++              // an issuer from the CA store is not checked as part of the
++              // chain below
++              issuerError = (chain.length === 0 && !selfSigned) ?
++                _checkStoreIssuer(candidate, issuerCerts, depth) : null;
++            }
+           } catch(ex) {
+             // failure to verify, don't care why, try next one
+           }
+@@ -3220,22 +3328,34 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
  
      // 6. TODO: check names against excluded names tree
  
@@ -538,8 +799,21 @@ index 5dce82d..78b4c35 100644
        }
      }
  
+@@ -3293,6 +3413,12 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+       }
+     }
+ 
++    // report a problem with the issuer from the CA store, unless cert is
++    // trusted itself
++    if(error === null && issuerError && !caStore.hasCertificate(cert)) {
++      error = issuerError;
++    }
++
+     // call application callback
+     var vfd = (error === null) ? true : error.error;
+     var ret = options.verify ? options.verify(vfd, depth, certs) : vfd;
 diff --git a/lib/pkcs12.js b/lib/pkcs12.js
-index cd06c49..c35b4f0 100644
+index cd06c49..1d7561d 100644
 --- a/lib/pkcs12.js
 +++ b/lib/pkcs12.js
 @@ -261,7 +261,7 @@ var certBagValidator = {
@@ -551,7 +825,22 @@ index cd06c49..c35b4f0 100644
        constructed: false,
        capture: 'cert'
      }]
-@@ -498,7 +498,13 @@ function _decodePkcs7Data(data) {
+@@ -465,6 +465,14 @@ p12.pkcs12FromAsn1 = function(obj, strict, password) {
+     var macSalt = new forge.util.ByteBuffer(capture.macSalt);
+     var macIterations = (('macIterations' in capture) ?
+       parseInt(forge.util.bytesToHex(capture.macIterations), 16) : 1);
++    // a long INTEGER parses as Infinity or an inexact number
++    if(macIterations > 0x1fffffffffffff) {
++      throw new Error('PKCS#12 MAC iteration count is too large.');
++    }
++    if(macIterations > pki.pbe.maxIterations) {
++      throw new Error('PKCS#12 MAC iteration count is greater than the ' +
++        'maximum of ' + pki.pbe.maxIterations + ' (pbe.maxIterations).');
++    }
+     var macKey = p12.generateKey(
+       password, macSalt, 3, macIterations, macKeyBytes, md);
+     var mac = forge.hmac.create();
+@@ -498,7 +506,13 @@ function _decodePkcs7Data(data) {
    if(data.composed || data.constructed) {
      var value = forge.util.createBuffer();
      for(var i = 0; i < data.value.length; ++i) {
@@ -566,3 +855,54 @@ index cd06c49..c35b4f0 100644
      }
      data.composed = data.constructed = false;
      data.value = value.getBytes();
+diff --git a/lib/pbe.js b/lib/pbe.js
+index cf8456b..07fa71c 100644
+--- a/lib/pbe.js
++++ b/lib/pbe.js
+@@ -42,6 +42,30 @@ var pki = forge.pki = forge.pki || {};
+ module.exports = pki.pbe = forge.pbe = forge.pbe || {};
+ var oids = pki.oids;
+ 
++/**
++ * Sets the maximum iteration count accepted when reading password-based
++ * encryption parameters (PBES2, PKCS#12 PBE) and PKCS#12 MACs. The count
++ * comes from the data being read, and key derivation runs synchronously,
++ * so an unbounded count lets a small file block for hours. Raise it to
++ * read data that uses more iterations. Counts chosen when encrypting are
++ * not limited.
++ */
++pki.pbe.maxIterations = 1000000;
++
++/**
++ * Throws if an iteration count read from encrypted data is above
++ * pbe.maxIterations.
++ *
++ * @param count the iteration count.
++ * @param name the name of the count for the error message.
++ */
++function _checkMaxIterations(count, name) {
++  if(count > pki.pbe.maxIterations) {
++    throw new Error(name + ' iteration count is greater than the maximum ' +
++      'of ' + pki.pbe.maxIterations + ' (pbe.maxIterations).');
++  }
++}
++
+ // validator for an EncryptedPrivateKeyInfo structure
+ // Note: Currently only works w/algorithm params
+ var encryptedPrivateKeyValidator = {
+@@ -822,6 +846,7 @@ pki.pbe.getCipherForPBES2 = function(oid, params, password) {
+   var salt = capture.kdfSalt;
+   var count = forge.util.createBuffer(capture.kdfIterationCount);
+   count = count.getInt(count.length() << 3);
++  _checkMaxIterations(count, 'PBES2');
+   var dkLen;
+   var cipherFn;
+   switch(pki.oids[oid]) {
+@@ -885,6 +910,7 @@ pki.pbe.getCipherForPKCS12PBE = function(oid, params, password) {
+   var salt = forge.util.createBuffer(capture.salt);
+   var count = forge.util.createBuffer(capture.iterations);
+   count = count.getInt(count.length() << 3);
++  _checkMaxIterations(count, 'PKCS#12 PBE');
+ 
+   var dkLen, dIvLen, cipherFn;
+   switch(oid) {

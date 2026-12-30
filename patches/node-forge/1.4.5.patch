@@ -117,6 +117,175 @@ index 4faaa1d..099b646 100644
          };
        }
      }
+diff --git a/lib/tls.js b/lib/tls.js
+index bdf5c8a..a14d96c 100644
+--- a/lib/tls.js
++++ b/lib/tls.js
+@@ -1080,6 +1080,12 @@ tls.handleClientHello = function(c, record, length) {
+       // if session version is incompatible with client version, do not resume
+       session = null;
+       sessionId = '';
++    } else if(c.verifyClient === true && session.clientVerified !== true) {
++      // this server requires a client certificate, but the session was
++      // established without one; keep it for servers that don't
++      c.sessionCache.setSession(session.id, session);
++      session = null;
++      sessionId = '';
+     }
+   }
+ 
+@@ -1096,6 +1102,7 @@ tls.handleClientHello = function(c, record, length) {
+     // use version and security parameters from resumed session
+     c.version = c.session.version = session.version;
+     c.session.sp = session.sp;
++    c.session.clientVerified = session.clientVerified;
+   } else {
+     // use highest compatible minor version
+     var version;
+@@ -3691,13 +3698,18 @@ tls.createSessionCache = function(cache, capacity) {
+ 
+     // set a session in the cache
+     rval.setSession = function(sessionId, session) {
++      var key = forge.util.bytesToHex(sessionId);
++      // replace a session with the same ID; a connection that is closed by
++      // both sides sets its session twice
++      var index = rval.order.indexOf(key);
++      if(index !== -1) {
++        rval.order.splice(index, 1);
++      }
+       // remove session from cache if at capacity
+       if(rval.order.length === rval.capacity) {
+-        var key = rval.order.shift();
+-        delete rval.cache[key];
++        delete rval.cache[rval.order.shift()];
+       }
+       // add session to cache
+-      var key = forge.util.bytesToHex(sessionId);
+       rval.order.push(key);
+       rval.cache[key] = session;
+     };
+@@ -3774,25 +3786,32 @@ tls.createConnection = function(options) {
+       ex.origin = ex.origin ||
+         ((c.entity === tls.ConnectionEnd.client) ? 'client' : 'server');
+ 
+-      // send TLS alert
++      // queue TLS alert (nothing is queued once the fail flag is set)
+       if(ex.send) {
+         tls.queue(c, tls.createAlert(c, ex.alert));
+-        tls.flush(c);
+       }
+ 
+       // error is fatal by default
+       var fatal = (ex.fatal !== false);
+       if(fatal) {
+-        // set fail flag
++        // set fail flag before sending the alert; tlsDataReady may pass the
++        // peer's reply to c.process(), which must not continue
+         c.fail = true;
+       }
+ 
+-      // call error handler first
+-      options.error(c, ex);
++      try {
++        // send TLS alert
++        if(ex.send) {
++          tls.flush(c);
++        }
++      } finally {
++        // call error handler first
++        options.error(c, ex);
+ 
+-      if(fatal) {
+-        // fatal error, close connection, do not clear fail
+-        c.close(false);
++        if(fatal) {
++          // fatal error, close connection, do not clear fail
++          c.close(false);
++        }
+       }
+     },
+     deflate: options.deflate || null,
+@@ -3962,6 +3981,28 @@ tls.createConnection = function(options) {
+     return rval;
+   };
+ 
++  /**
++   * Takes the first session that was established with the virtualHost of this
++   * client from the session cache.
++   *
++   * @return the session or null if there is none.
++   */
++  var _findSession = function() {
++    // getSession() removes the first session and setSession() appends it
++    var count = Math.max(c.sessionCache.order.length || 0, 1);
++    for(var i = 0; i < count; ++i) {
++      var session = c.sessionCache.getSession();
++      if(!session) {
++        break;
++      }
++      if(session.virtualHost === c.virtualHost) {
++        return session;
++      }
++      c.sessionCache.setSession(session.id, session);
++    }
++    return null;
++  };
++
+   /**
+    * Performs a handshake using the TLS Handshake Protocol, as a client.
+    *
+@@ -4002,15 +4043,24 @@ tls.createConnection = function(options) {
+           session = c.sessionCache.getSession(sessionId);
+         }
+ 
++        // the server certificate is not verified for a resumed session, so
++        // only resume a session with the host it was established with
++        if(session && (session.virtualHost || null) !== c.virtualHost) {
++          c.sessionCache.setSession(sessionId, session);
++          session = null;
++        }
++
+         // matching session not found in cache, clear session ID
+-        if(session === null) {
++        if(!session) {
++          session = null;
+           sessionId = '';
+         }
+       }
+ 
+-      // no session given, grab a session from the cache, if available
+-      if(sessionId.length === 0 && c.sessionCache) {
+-        session = c.sessionCache.getSession();
++      // no session given, grab a session for the same host from the cache, if
++      // available; without a virtualHost, the host is not known
++      if(sessionId.length === 0 && c.sessionCache && c.virtualHost) {
++        session = _findSession();
+         if(session !== null) {
+           sessionId = session.id;
+         }
+@@ -4205,11 +4255,20 @@ tls.createConnection = function(options) {
+     // (RFC 5246 7.4.1.2)
+     if(!c.fail && c.sessionCache && c.session &&
+       !c.handshaking && c.handshakes > 0) {
+-      // only need to preserve session ID, version, and security params
++      // a resumed session has no peer certificate
++      var clientVerified = c.session.resuming ?
++        c.session.clientVerified === true : !!c.peerCertificate;
++      if(c.entity !== tls.ConnectionEnd.server) {
++        clientVerified = false;
++      }
++      // only need to preserve session ID, version, security params, and what
++      // is checked before the session is resumed
+       var session = {
+         id: c.session.id,
+         version: c.session.version,
+-        sp: c.session.sp
++        sp: c.session.sp,
++        virtualHost: c.virtualHost,
++        clientVerified: clientVerified
+       };
+       session.sp.keys = null;
+       c.sessionCache.setSession(session.id, session);
 diff --git a/lib/util.js b/lib/util.js
 index fdb2b7e..f248c45 100644
 --- a/lib/util.js
@@ -132,7 +301,7 @@ index fdb2b7e..f248c45 100644
        // decoded at least 2 bytes
        output += String.fromCharCode(((enc2 & 15) << 4) | (enc3 >> 2));
 diff --git a/lib/x509.js b/lib/x509.js
-index 5aecd5a..87087b3 100644
+index 5aecd5a..8ccb7f9 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -334,7 +334,7 @@ var rsassaPssParameterValidator = {
@@ -211,11 +380,11 @@ index 5aecd5a..87087b3 100644
 -  } else {
 -    e.value = ext.value[1].value;
 +    extnValue = ext.value[2];
-+  }
+   }
 +  if(!extnValue || extnValue.tagClass !== asn1.Class.UNIVERSAL ||
 +    extnValue.type !== asn1.Type.OCTETSTRING || extnValue.constructed) {
 +    throw new Error('Extension value is not an OCTET STRING.');
-   }
++  }
 +  e.value = extnValue.value;
    // if the oid is known, get its name
    if(e.id in oids) {
@@ -270,7 +439,14 @@ index 5aecd5a..87087b3 100644
        }
        fullNameGeneralNames.value.push(asn1.create(
          asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
-@@ -3041,8 +3074,8 @@ function _prepareSubtrees(subtrees) {
+@@ -3037,12 +3070,15 @@ function _prepareSubtrees(subtrees) {
+           st.host = subtree.value.substr(at + 1).toLowerCase();
+           break;
+         case 2:
++          st.host = subtree.value.toLowerCase();
++          st.parent = _parentDomain(st.host);
++          break;
+         case 6:
            st.host = subtree.value.toLowerCase();
            break;
          case 4:
@@ -281,7 +457,7 @@ index 5aecd5a..87087b3 100644
            break;
          case 7:
            st.value = subtree.value;
-@@ -3137,33 +3170,91 @@ function _decodeAttributeValue(value, type) {
+@@ -3137,33 +3173,91 @@ function _decodeAttributeValue(value, type) {
   *
   * @param attrs the attributes.
   *
@@ -392,7 +568,31 @@ index 5aecd5a..87087b3 100644
  /**
   * Returns true if a commonName value looks like a host name: letters,
   * digits, '_', and '-' and '.' only inside labels, with at least two
-@@ -3314,8 +3405,8 @@ function _addConstrainedName(names, type, value) {
+@@ -3182,11 +3276,12 @@ function _isHostName(value) {
+     value = value.substr(0, value.length - 1);
+   }
+   var labels = false;
++  var dot = value.indexOf('.');
+   for(var i = 0; i < value.length; ++i) {
+     var c = value.charAt(i);
+     // '*' only in the left-most label (a wildcard, which host name matching
+     // may apply to a commonName)
+-    if(/[a-zA-Z0-9_]/.test(c) || (c === '*' && value.indexOf('.') > i)) {
++    if(/[a-zA-Z0-9_]/.test(c) || (c === '*' && i < dot)) {
+       continue;
+     }
+     if(i > 0 && i < value.length - 1) {
+@@ -3310,12 +3405,18 @@ function _addConstrainedName(names, type, value) {
+       ok = (typeof value === 'string');
+       if(ok) {
+         name.host = value.toLowerCase();
++        // set for a wildcard only, see _wildcardMatchesConstraint
++        var star = name.host.indexOf('*');
++        var dot = name.host.indexOf('.');
++        if(star !== -1 && (dot === -1 || star < dot)) {
++          name.wildcardParent = _parentDomain(name.host);
++        }
+       }
        break;
      case 4:
        if(forge.util.isArray(value)) {
@@ -403,7 +603,27 @@ index 5aecd5a..87087b3 100644
        }
        break;
      case 6:
-@@ -3408,10 +3499,11 @@ function _hostMatchesConstraint(host, base) {
+@@ -3371,6 +3472,19 @@ function _trimHost(host) {
+   return host;
+ }
+ 
++/**
++ * Gets what follows the left-most label of a host name, with its leading '.'
++ * and without a trailing one, e.g. ".example.com" for "bank.example.com".
++ *
++ * @param host the host name.
++ *
++ * @return the parent domain, or '' if there is only one label.
++ */
++function _parentDomain(host) {
++  var dot = host.indexOf('.');
++  return (dot === -1) ? '' : _trimHost(host.substr(dot));
++}
++
+ /**
+  * Returns true if a host name can't be compared with name constraints even
+  * without a trailing '.': it is '.' or ends with '..'.
+@@ -3408,10 +3522,11 @@ function _hostMatchesConstraint(host, base) {
   *
   * @param name the name from _getConstrainedNames.
   * @param subtree the subtree from _prepareSubtrees.
@@ -416,7 +636,7 @@ index 5aecd5a..87087b3 100644
    var value = _trimHost(name.host);
    var base = _trimHost(subtree.host);
    var i;
-@@ -3438,15 +3530,14 @@ function _nameMatchesConstraint(name, subtree) {
+@@ -3438,15 +3553,14 @@ function _nameMatchesConstraint(name, subtree) {
        // uniformResourceIdentifier: constraint applies to the host part
        return value !== null && _hostMatchesConstraint(value, base);
      case 4:
@@ -438,7 +658,54 @@ index 5aecd5a..87087b3 100644
            return false;
          }
        }
-@@ -3626,7 +3717,7 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+@@ -3473,11 +3587,14 @@ function _nameMatchesConstraint(name, subtree) {
+  * Returns true if a dNSName with a wildcard in its left-most label, such as
+  * "*.example.com" or "ba*.example.com", can match a name within an excluded
+  * subtree. Host name matching (RFC 6125 6.4.3) lets the left-most label
+- * match one label of a host name, so the wildcard is checked as the name
+- * made of the subtree base's first label and the wildcard's parent domain,
+- * e.g. "bank.example.com" for the base "bank.example.com". The rest of the
+- * wildcard label is ignored, which can only exclude more names. Wildcards
+- * whose parent domain is within the subtree already match it as written.
++ * match one label of a host name, so the wildcard can match the subtree's
++ * base if both have the same parent domain, e.g. "bank.example.com" for
++ * "*.example.com". The rest of the wildcard label is ignored, which can only
++ * exclude more names. Wildcards whose parent domain is within the subtree
++ * already match it as written.
++ *
++ * This runs for each pair of names and subtrees, so the parent domains are
++ * prepared once.
+  *
+  * @param name the name from _getConstrainedNames.
+  * @param subtree the excluded subtree from _prepareSubtrees.
+@@ -3485,23 +3602,9 @@ function _nameMatchesConstraint(name, subtree) {
+  * @return true if the wildcard can match a name within the subtree.
+  */
+ function _wildcardMatchesConstraint(name, subtree) {
+-  var host = name.host;
+-  if(name.type !== 2 || typeof host !== 'string') {
+-    return false;
+-  }
+-  var dot = host.indexOf('.');
+-  var label = (dot === -1) ? host : host.substr(0, dot);
+-  if(label.indexOf('*') === -1) {
+-    return false;
+-  }
+-  var base = subtree.host;
+-  var bdot = base.indexOf('.');
+-  var blabel = (bdot === -1) ? base : base.substr(0, bdot);
+-  if(blabel.length === 0) {
+-    return false;
+-  }
+-  return _nameMatchesConstraint(
+-    {type: 2, host: blabel + host.substr(label.length)}, subtree);
++  // a base that is empty or starts with '.' has no label to match
++  return name.wildcardParent !== undefined && subtree.host.length > 0 &&
++    subtree.host.charAt(0) !== '.' && name.wildcardParent === subtree.parent;
+ }
+ 
+ /**
+@@ -3626,7 +3729,7 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
        for(n = 0; n < nc.excluded.length; ++n) {
          subtree = nc.excluded[n];
          if(subtree.type === name.type &&

@@ -324,6 +324,51 @@ index 4a7ca85..67dbf9d 100644
      : v
    return set
  }
+diff --git a/lib/read-entry.js b/lib/read-entry.js
+index 6186266..f798675 100644
+--- a/lib/read-entry.js
++++ b/lib/read-entry.js
+@@ -64,12 +64,29 @@ module.exports = class ReadEntry extends Minipass {
+     this.uname = header.uname
+     this.gname = header.gname
+ 
+-    if (ex) {
++    if (!this.meta && ex) {
+       this[SLURP](ex)
+     }
+-    if (gex) {
++    if (!this.meta && gex) {
+       this[SLURP](gex, true)
+     }
++
++    // A PAX size of 0 means that there is no body. It is not for a meta entry,
++    // and a global one is used only if the entry has no PAX size.
++    const sized = ex && ex.size !== null && ex.size !== undefined ? ex : gex
++    if (sized && sized.size === 0 && !this.meta) {
++      this.size = this.remain = this.blockRemain = this.startBlockSize = 0
++    }
++
++    // The linkpath of a global header does not replace that of this entry.
++    if (!this.meta && ex && ex.linkpath !== null && ex.linkpath !== undefined) {
++      this.linkpath = normPath(ex.linkpath)
++    }
++    // Only a link has a linkpath. Other tar programs do not use the
++    // link name of an entry of a different type.
++    if (this.linkpath && this.type !== 'Link' && this.type !== 'SymbolicLink') {
++      this.linkpath = ''
++    }
+   }
+ 
+   write (data) {
+@@ -99,7 +116,7 @@ module.exports = class ReadEntry extends Minipass {
+       // we slurp in everything except for the path attribute in
+       // a global extended header, because that's weird.
+       if (ex[k] !== null && ex[k] !== undefined &&
+-          !(global && k === 'path')) {
++          !(global && k === 'path') && !(k === 'size' && ex[k] === 0)) {
+         this[k] = k === 'path' || k === 'linkpath' ? normPath(ex[k]) : ex[k]
+       }
+     }
 diff --git a/lib/replace.js b/lib/replace.js
 index 8db6800..d2fe170 100644
 --- a/lib/replace.js
@@ -406,7 +451,7 @@ index 8db6800..d2fe170 100644
        position += entryBlockSize + 512
 diff --git a/lib/sparse.js b/lib/sparse.js
 new file mode 100644
-index 0000000..d75d8e1
+index 0000000..d5781d3
 --- /dev/null
 +++ b/lib/sparse.js
 @@ -0,0 +1,53 @@
@@ -444,9 +489,9 @@ index 0000000..d75d8e1
 +  if (!gnu || !extentsUsed(buf, off + 386, 4)) {
 +    throw new Error('GNU sparse extension without the GNU magic and 4 extents')
 +  }
-+  // Such a header is refused, and it is not known what follows it.
-+  if (!header.path) {
-+    throw new Error('GNU sparse extension in a header without a path')
++  // The parser refuses such a header, but does not skip what follows it.
++  if (!header.path || header.linkpath) {
++    throw new Error('GNU sparse extension in an invalid header')
 +  }
 +  return true
 +}
@@ -463,53 +508,6 @@ index 0000000..d75d8e1
 +}
 +
 +module.exports = { hasSparseExtension, hasNextSparseExtension }
-diff --git a/lib/unpack.js b/lib/unpack.js
-index 03172e2..ecd1711 100644
---- a/lib/unpack.js
-+++ b/lib/unpack.js
-@@ -49,6 +49,8 @@ const getFlag = require('./get-write-flag.js')
- const platform = process.env.TESTING_TAR_FAKE_PLATFORM || process.platform
- const isWindows = platform === 'win32'
- const DEFAULT_MAX_DEPTH = 1024
-+// Longer than any path that a supported platform can create.
-+const MAX_PATH_LENGTH = 32768
- 
- // Unlinks on Windows are not atomic.
- //
-@@ -274,6 +276,33 @@ class Unpack extends Parser {
-       return false
-     }
- 
-+    // The path reservation system does work for each parent
-+    // directory of the path and of the linkpath.
-+    const { linkpath } = entry
-+    if (linkpath &&
-+      isFinite(this.maxDepth) &&
-+      normPath(linkpath).split('/').length > this.maxDepth) {
-+      this.warn('TAR_ENTRY_ERROR', 'linkpath excessively deep', {
-+        entry,
-+        path: p,
-+        linkpath,
-+        maxDepth: this.maxDepth,
-+      })
-+      return false
-+    }
-+    for (const field of ['path', 'linkpath']) {
-+      const { length } = entry[field] || ''
-+      if (length > MAX_PATH_LENGTH) {
-+        this.warn('TAR_ENTRY_ERROR', `${field} excessively long`, {
-+          entry,
-+          path: p,
-+          length,
-+          maxLength: MAX_PATH_LENGTH,
-+        })
-+        return false
-+      }
-+    }
-+
-     if (!this.preservePaths) {
-       if (parts.includes('..') || isWindows && /^[a-z]:\.\.$/i.test(parts[0])) {
-         this.warn('TAR_ENTRY_ERROR', `path contains '..'`, {
 diff --git a/lib/strip-absolute-path.js b/lib/strip-absolute-path.js
 index 185e2de..01b34e2 100644
 --- a/lib/strip-absolute-path.js
@@ -579,6 +577,53 @@ index 185e2de..01b34e2 100644
    }
    return [r, path]
  }
+diff --git a/lib/unpack.js b/lib/unpack.js
+index 03172e2..ecd1711 100644
+--- a/lib/unpack.js
++++ b/lib/unpack.js
+@@ -49,6 +49,8 @@ const getFlag = require('./get-write-flag.js')
+ const platform = process.env.TESTING_TAR_FAKE_PLATFORM || process.platform
+ const isWindows = platform === 'win32'
+ const DEFAULT_MAX_DEPTH = 1024
++// Longer than any path that a supported platform can create.
++const MAX_PATH_LENGTH = 32768
+ 
+ // Unlinks on Windows are not atomic.
+ //
+@@ -274,6 +276,33 @@ class Unpack extends Parser {
+       return false
+     }
+ 
++    // The path reservation system does work for each parent
++    // directory of the path and of the linkpath.
++    const { linkpath } = entry
++    if (linkpath &&
++      isFinite(this.maxDepth) &&
++      normPath(linkpath).split('/').length > this.maxDepth) {
++      this.warn('TAR_ENTRY_ERROR', 'linkpath excessively deep', {
++        entry,
++        path: p,
++        linkpath,
++        maxDepth: this.maxDepth,
++      })
++      return false
++    }
++    for (const field of ['path', 'linkpath']) {
++      const { length } = entry[field] || ''
++      if (length > MAX_PATH_LENGTH) {
++        this.warn('TAR_ENTRY_ERROR', `${field} excessively long`, {
++          entry,
++          path: p,
++          length,
++          maxLength: MAX_PATH_LENGTH,
++        })
++        return false
++      }
++    }
++
+     if (!this.preservePaths) {
+       if (parts.includes('..') || isWindows && /^[a-z]:\.\.$/i.test(parts[0])) {
+         this.warn('TAR_ENTRY_ERROR', `path contains '..'`, {
 diff --git a/lib/write-entry.js b/lib/write-entry.js
 index 7d2f3eb..8836f07 100644
 --- a/lib/write-entry.js
@@ -613,48 +658,3 @@ index 7d2f3eb..8836f07 100644
      this.absolute = normPath(opt.absolute || path.resolve(this.cwd, p))
  
      if (this.path === '') {
-diff --git a/lib/read-entry.js b/lib/read-entry.js
-index 6186266..f798675 100644
---- a/lib/read-entry.js
-+++ b/lib/read-entry.js
-@@ -64,12 +64,29 @@ module.exports = class ReadEntry extends Minipass {
-     this.uname = header.uname
-     this.gname = header.gname
- 
--    if (ex) {
-+    if (!this.meta && ex) {
-       this[SLURP](ex)
-     }
--    if (gex) {
-+    if (!this.meta && gex) {
-       this[SLURP](gex, true)
-     }
-+
-+    // A PAX size of 0 means that there is no body. It is not for a meta entry,
-+    // and a global one is used only if the entry has no PAX size.
-+    const sized = ex && ex.size !== null && ex.size !== undefined ? ex : gex
-+    if (sized && sized.size === 0 && !this.meta) {
-+      this.size = this.remain = this.blockRemain = this.startBlockSize = 0
-+    }
-+
-+    // The linkpath of a global header does not replace that of this entry.
-+    if (!this.meta && ex && ex.linkpath !== null && ex.linkpath !== undefined) {
-+      this.linkpath = normPath(ex.linkpath)
-+    }
-+    // Only a link has a linkpath. Other tar programs do not use the
-+    // link name of an entry of a different type.
-+    if (this.linkpath && this.type !== 'Link' && this.type !== 'SymbolicLink') {
-+      this.linkpath = ''
-+    }
-   }
- 
-   write (data) {
-@@ -99,7 +116,7 @@ module.exports = class ReadEntry extends Minipass {
-       // we slurp in everything except for the path attribute in
-       // a global extended header, because that's weird.
-       if (ex[k] !== null && ex[k] !== undefined &&
--          !(global && k === 'path')) {
-+          !(global && k === 'path') && !(k === 'size' && ex[k] === 0)) {
-         this[k] = k === 'path' || k === 'linkpath' ? normPath(ex[k]) : ex[k]
-       }
-     }

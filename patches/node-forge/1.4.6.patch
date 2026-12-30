@@ -7,7 +7,7 @@ deleted file mode 100644
 diff --git a/dist/forge.min.js.map b/dist/forge.min.js.map
 deleted file mode 100644
 diff --git a/lib/asn1.js b/lib/asn1.js
-index cc54599..d4ca01b 100644
+index cc545990c..d4ca01b44 100644
 --- a/lib/asn1.js
 +++ b/lib/asn1.js
 @@ -495,6 +495,9 @@ function _fromDer(bytes, remaining, depth, options) {
@@ -158,7 +158,7 @@ index 4faaa1d..099b646 100644
        }
      }
 diff --git a/lib/x509.js b/lib/x509.js
-index 9b8daac..c3e2451 100644
+index 9b8daac..f54c1d4 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -198,6 +198,7 @@ var x509CertificateValidator = {
@@ -369,3 +369,114 @@ index 9b8daac..c3e2451 100644
  /**
   * Removes the trailing '.' of a fully qualified host name ("example.com."),
   * which host name matching ignores, so that names and name constraint bases
+@@ -3776,6 +3857,44 @@ function _isInvalidDate(date) {
+     isNaN(date.getTime());
+ }
+ 
++/**
++ * Checks that a certificate from the CA store, which is not in the chain, may
++ * issue the last certificate in the chain. Missing extensions are accepted
++ * (RFC 5280 6.2 leaves the checks of a trust anchor to the implementation).
++ *
++ * @param issuer the certificate from the CA store.
++ * @param certs the certificate chain.
++ * @param depth the depth of the last certificate in the chain.
++ *
++ * @return null if the issuer is acceptable, an error if not.
++ */
++function _checkStoreIssuer(issuer, certs, depth) {
++  var message = null;
++  // by id, as deprecated OIDs are also named 'basicConstraints'
++  var bcExt = issuer.getExtension({id: '2.5.29.19'});
++  var keyUsageExt = issuer.getExtension({id: '2.5.29.15'});
++  if((bcExt !== null && !bcExt.cA) ||
++    (keyUsageExt !== null && !keyUsageExt.keyCertSign)) {
++    message = 'Certificate issuer in the CA store is not a CA.';
++  } else if(bcExt !== null && 'pathLenConstraint' in bcExt) {
++    // self-issued certificates don't count (RFC 5280 4.2.1.9)
++    var pathLen = 0;
++    for(var i = 1; i <= depth; ++i) {
++      if(!certs[i].isIssuer(certs[i])) {
++        ++pathLen;
++      }
++    }
++    if(pathLen > bcExt.pathLenConstraint) {
++      message =
++        'Certificate basicConstraints pathLenConstraint violated.';
++    }
++  }
++  return message === null ? null : {
++    message: message,
++    error: pki.certificateError.bad_certificate
++  };
++}
++
+ /**
+  * Verifies a certificate chain against the given Certificate Authority store
+  * with an optional custom verify callback.
+@@ -3944,7 +4063,13 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+        chain (typically the end-entity one), isn't greater than the
+        pathLenConstraint. This constraint limits the number of intermediate
+        CAs that may appear below a CA before only end-entity certificates
+-       may be issued. */
++       may be issued.
++       (If the last certificate in the chain was issued by a certificate from
++       the CA store that is not in the chain, and is not in the CA store
++       itself, that issuer is rejected if its basicConstraints has no cA flag,
++       its keyUsage has no keyCertSign bit, or its pathLenConstraint is
++       exceeded. Its validity period is not checked, and it may lack both
++       extensions. An error is reported for the last certificate.) */
+ 
+   // if a verify callback is passed as the third parameter, package it within
+   // the options object. This is to support a legacy function signature that
+@@ -3958,6 +4083,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+   // in verify callback
+   chain = chain.slice(0);
+   var certs = chain.slice(0);
++  // not passed to the verify callback, which could change it
++  var issuerCerts = chain.slice(0);
+ 
+   var validityCheckDate = options.validityCheckDate;
+   // if no validityCheckDate is specified, default to the current date. Make
+@@ -4018,6 +4145,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+     var cert = chain.shift();
+     var parent = null;
+     var selfSigned = false;
++    var issuerError = null;
+ 
+     if(validityCheckDate) {
+       // 1. check valid time
+@@ -4068,10 +4196,17 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+ 
+         // try to verify with each possible parent (typically only one)
+         var verified = false;
+-        while(!verified && parents.length > 0) {
+-          parent = parents.shift();
++        while((!verified || issuerError) && parents.length > 0) {
++          var candidate = parents.shift();
+           try {
+-            verified = parent.verify(cert);
++            if(candidate.verify(cert)) {
++              verified = true;
++              parent = candidate;
++              // an issuer from the CA store is not checked as part of the
++              // chain below
++              issuerError = (chain.length === 0 && !selfSigned) ?
++                _checkStoreIssuer(candidate, issuerCerts, depth) : null;
++            }
+           } catch(ex) {
+             // failure to verify, don't care why, try next one
+           }
+@@ -4211,6 +4346,12 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+       }
+     }
+ 
++    // report a problem with the issuer from the CA store, unless cert is
++    // trusted itself
++    if(error === null && issuerError && !caStore.hasCertificate(cert)) {
++      error = issuerError;
++    }
++
+     // call application callback
+     var vfd = (error === null) ? true : error.error;
+     var ret = options.verify ? options.verify(vfd, depth, certs) : vfd;
