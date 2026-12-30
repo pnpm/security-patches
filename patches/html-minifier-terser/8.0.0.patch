@@ -1,0 +1,1477 @@
+diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
+--- a/dist/htmlminifier.cjs
++++ b/dist/htmlminifier.cjs
+@@ -53,11 +53,11 @@ var CaseInsensitiveSet = class extends Set {
+ 		return super.has(str.toLowerCase());
+ 	}
+ };
+-const singleAttrIdentifier = /([^\s"'<>/=]+)/;
++const singleAttrIdentifier = /([^ \t\n\f\r"'<>/=]+)/;
+ const singleAttrAssigns = [/=/];
+ const singleAttrValues = [
+-	/"([^"]*)"+/.source,
+-	/'([^']*)'+/.source,
++	/"([^"]*)"(?:"+(?=[\s/>]))?/.source,
++	/'([^']*)'(?:'+(?=[\s/>]))?/.source,
+ 	/([^ \t\n\f\r"'`=<>]+)/.source
+ ];
+ const qnameCapture = (function() {
+@@ -68,9 +68,12 @@ const qnameCapture = (function() {
+ 	const ncname = "[" + letter + "_][" + letter + digit + "\\.\\-_" + combiningChar + extender + "]*";
+ 	return "((?:" + ncname + "\\:)?" + ncname + ")";
+ })();
+-const startTagOpen = new RegExp("^<" + qnameCapture);
+-const startTagClose = /^\s*(\/?)>/;
+-const endTag = new RegExp("^<\\/" + qnameCapture + "[^>]*>");
++// Browsers end a tag name only at whitespace, a slash, or `>` (`<textarea@x>` is no `textarea`)
++const tagNameRest = "([^ \\t\\n\\f\\r/>]*)";
++const startTagOpen = new RegExp("^<" + qnameCapture + tagNameRest);
++const endTagOpen = new RegExp("^</" + qnameCapture + tagNameRest);
++const startTagClose = /^[ \t\n\f\r]*(\/?)>/;
++const endTag = new RegExp("^<\\/" + qnameCapture + tagNameRest + "[^>]*>");
+ const doctype = /^<!DOCTYPE\s?[^>]+>/i;
+ let IS_REGEX_CAPTURING_BROKEN = false;
+ "x".replace(/x(.)?/g, function(m, g) {
+@@ -225,6 +228,42 @@ const nonPhrasing = new CaseInsensitiveSet([
+ 	"track",
+ 	"ul"
+ ]);
++// Find the `>` that ends the tag at `pos` as browsers do, where only a quote right after a `=`
++// opens a value; returns -1 if the tag is never closed
++// https://html.spec.whatwg.org/multipage/parsing.html#before-attribute-name-state
++function findTagEnd(html, pos) {
++	function skip(pattern) {
++		while (pos < html.length && pattern.test(html.charAt(pos))) {
++			pos++;
++		}
++	}
++	pos += 2;
++	skip(/[^ \t\n\f\r/>]/);
++	while (pos < html.length) {
++		skip(/[ \t\n\f\r/]/);
++		if (html.charAt(pos) === ">") {
++			return pos;
++		}
++		// A name may start with a `=`
++		pos++;
++		skip(/[^ \t\n\f\r/>=]/);
++		skip(/[ \t\n\f\r]/);
++		if (html.charAt(pos) === "=") {
++			pos++;
++			skip(/[ \t\n\f\r]/);
++			const quote = html.charAt(pos);
++			if (/["']/.test(quote)) {
++				pos = html.indexOf(quote, pos + 1) + 1;
++				if (!pos) {
++					return -1;
++				}
++			} else {
++				skip(/[^ \t\n\f\r>]/);
++			}
++		}
++	}
++	return -1;
++}
+ const reCache = {};
+ function attrForHandler(handler) {
+ 	let pattern = singleAttrIdentifier.source + "(?:\\s*(" + joinSingleAttrAssigns(handler) + ")[ \\t\\n\\f\\r]*(?:" + singleAttrValues.join("|") + "))?";
+@@ -234,7 +273,7 @@ function attrForHandler(handler) {
+ 		attrClauses.push("(?:" + pattern + ")");
+ 		pattern = "(?:" + attrClauses.join("|") + ")";
+ 	}
+-	return new RegExp("^\\s*" + pattern);
++	return new RegExp("^[ \\t\\n\\f\\r]*" + pattern);
+ }
+ function joinSingleAttrAssigns(handler) {
+ 	return singleAttrAssigns.concat(handler.customAttrAssign || []).map(function(assign) {
+@@ -258,19 +297,30 @@ var HTMLParser = class {
+ 			if (!lastTag || !special.has(lastTag)) {
+ 				let textEnd = html.indexOf("<");
+ 				if (textEnd === 0) {
+-					if (html.startsWith("<!--")) {
+-						const commentEnd = html.indexOf("-->");
+-						if (commentEnd >= 0) {
+-							if (handler.comment) await handler.comment(html.substring(4, commentEnd));
+-							html = html.substring(commentEnd + 3);
+-							prevTag = "";
+-							continue;
++					const commentMatch = /^<!--(?:-?>|([\s\S]*?)--!?>)/.exec(html);
++					if (commentMatch) {
++						if (handler.comment) {
++							await handler.comment(commentMatch[1] || "");
+ 						}
++						html = html.substring(commentMatch[0].length);
++						prevTag = "";
++						continue;
+ 					}
+-					if (html.startsWith("<![")) {
++					if (/^<!\[/.test(html)) {
+ 						const conditionalEnd = html.indexOf("]>");
+ 						if (conditionalEnd >= 0) {
+-							if (handler.comment) await handler.comment(html.substring(2, conditionalEnd + 1), true);
++							// Browsers end this at the first `>` (unless it's CDATA in SVG or MathML), so what follows must not go with it
++							const firstEnd = html.indexOf(">");
++							if (firstEnd < conditionalEnd) {
++								const keptEnd = /^<!\[CDATA\[/.test(html) ? conditionalEnd + 2 : firstEnd + 1;
++								keepAsWritten(html.substring(0, keptEnd));
++								html = html.substring(keptEnd);
++								prevTag = "";
++								continue;
++							}
++							if (handler.comment) {
++								await handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
++							}
+ 							html = html.substring(conditionalEnd + 2);
+ 							prevTag = "";
+ 							continue;
+@@ -283,11 +333,11 @@ var HTMLParser = class {
+ 						prevTag = "";
+ 						continue;
+ 					}
+-					const endTagMatch = html.match(endTag);
++					const endTagMatch = matchEndTag(html);
+ 					if (endTagMatch) {
+-						html = html.substring(endTagMatch[0].length);
+-						await replaceAsync(endTagMatch[0], endTag, parseEndTag);
+-						prevTag = "/" + endTagMatch[1].toLowerCase();
++						html = endTagMatch.rest;
++						await parseEndTag(endTagMatch.tag, endTagMatch.tagName);
++						prevTag = "/" + endTagMatch.tagName.toLowerCase();
+ 						continue;
+ 					}
+ 					const startTagMatch = parseStartTag(html);
+@@ -297,7 +347,22 @@ var HTMLParser = class {
+ 						prevTag = startTagMatch.tagName.toLowerCase();
+ 						continue;
+ 					}
+-					if (handler.continueOnParseError) textEnd = html.indexOf("<", 1);
++					if (handler.continueOnParseError) {
++						// Browsers read these as comments up to the next `>`
++						const bogusComment = /^<(?:\?|!(?!--|\[|doctype)|\/(?![a-z]))[^>]*>/i.exec(html);
++						if (bogusComment) {
++							keepAsWritten(bogusComment[0]);
++							html = html.substring(bogusComment[0].length);
++							prevTag = "";
++							continue;
++						}
++						// Changing what follows markup that is never closed or can't be parsed could turn it into tags
++						if (/^<[a-z!?/]/i.test(html)) {
++							keepRest();
++							continue;
++						}
++						textEnd = html.indexOf("<", 1);
++					}
+ 				}
+ 				let text;
+ 				if (textEnd >= 0) {
+@@ -307,33 +372,69 @@ var HTMLParser = class {
+ 					text = html;
+ 					html = "";
+ 				}
++				// Without the node after it, which may be removed, this `<` could start a tag
++				if (/^<\s*$/.test(text)) {
++					text = "&lt;" + text.substring(1);
++				}
+ 				let nextTagMatch = parseStartTag(html);
+ 				if (nextTagMatch) nextTag = nextTagMatch.tagName;
+ 				else {
+-					nextTagMatch = html.match(endTag);
+-					if (nextTagMatch) nextTag = "/" + nextTagMatch[1];
++					nextTagMatch = matchEndTag(html);
++					if (nextTagMatch) nextTag = "/" + nextTagMatch.tagName;
+ 					else nextTag = "";
+ 				}
+ 				if (handler.chars) await handler.chars(text, prevTag, nextTag);
+ 				prevTag = "";
+ 			} else {
+ 				const stackedTag = lastTag.toLowerCase();
+-				const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp("([\\s\\S]*?)</" + stackedTag + "[^>]*>", "i"));
+-				html = await replaceAsync(html, reStackedTag, async (_, text) => {
++				const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp("</" + stackedTag + "(?=[ \\t\\n\\f\\r/>])", "i"));
++				const stackedTagEnd = html.search(reStackedTag);
++				if (stackedTagEnd >= 0) {
++					const tagEnd = findTagEnd(html, stackedTagEnd);
++					if (tagEnd < 0) {
++						keepRest();
++						continue;
++					}
++					let text = html.substring(0, stackedTagEnd);
++					html = html.substring(tagEnd + 1);
+ 					if (stackedTag !== "script" && stackedTag !== "style" && stackedTag !== "noscript") text = text.replace(/<!--([\s\S]*?)-->/g, "$1").replace(/<!\[CDATA\[([\s\S]*?)]]>/g, "$1");
+-					if (handler.chars) await handler.chars(text);
+-					return "";
+-				});
++					if (handler.chars) {
++						await handler.chars(text);
++					}
++				}
+ 				await parseEndTag("</" + stackedTag + ">", stackedTag);
+ 			}
+ 			if (html === last) throw new Error("Parse Error: " + html);
+ 		}
+ 		if (!handler.partialMarkup) await parseEndTag();
++		function keepAsWritten(text) {
++			if (handler.raw) {
++				handler.raw(text);
++			}
++		}
++		// Without end tags for what is open, as browsers take these as part of the unclosed markup, too
++		function keepRest() {
++			keepAsWritten(html);
++			html = "";
++			stack.length = 0;
++			lastTag = "";
++		}
++		function matchEndTag(input) {
++			const open = input.match(endTagOpen);
++			const end = open ? findTagEnd(input, 0) : -1;
++			if (end >= 0) {
++				return {
++					tag: input.slice(0, end + 1),
++					tagName: open[1] + open[2],
++					rest: input.slice(end + 1)
++				};
++			}
++		}
+ 		function parseStartTag(input) {
+ 			const start = input.match(startTagOpen);
+ 			if (start) {
+ 				const match = {
+-					tagName: start[1],
++					tagName: start[1] + start[2],
+ 					attrs: []
+ 				};
+ 				input = input.slice(start[0].length);
+@@ -1548,6 +1649,17 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+ 		};
+ 	}
+ }
++const ignoreMarker = "<!-- htmlmin:ignore -->";
++// Text whose first `<` that browsers read as the start of a tag leaves that tag, but no attribute value, open
++const reTagOpen = /^(?:[^<]|<(?![a-z!/?]))*<(?=[a-z!/?])(?!!--)(?:[^=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*$/i;
++// Whether a `<` or an unfinished tag name stands right before `pos`
++function splitsTag(text, pos) {
++	let start = pos;
++	while (start > 0 && !/[\s>]/.test(text.charAt(start - 1))) {
++		start--;
++	}
++	return /<(?:[a-z/!?]|$)/i.test(text.slice(start, pos));
++}
+ async function minifyHTML(value, options, partialMarkup) {
+ 	if (options.collapseWhitespace) value = collapseWhitespace(value, options, true, true);
+ 	const buffer = [];
+@@ -1565,7 +1677,11 @@ async function minifyHTML(value, options, partialMarkup) {
+ 	let uidIgnore;
+ 	let uidAttr;
+ 	let uidPattern;
+-	value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function(match, group1) {
++	value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function(match, group1, offset) {
++		// Without the comments, what stands around them would become one tag
++		if (splitsTag(value, offset) || splitsTag(value, offset + match.length - ignoreMarker.length) || reTagOpen.test(group1.slice(group1.lastIndexOf(">") + 1))) {
++			return match;
++		}
+ 		if (!uidIgnore) {
+ 			uidIgnore = uniqueId(value);
+ 			const pattern = new RegExp("^" + uidIgnore + "([0-9]+)$");
+@@ -1827,6 +1943,13 @@ async function minifyHTML(value, options, partialMarkup) {
+ 			}
+ 			buffer.push(text);
+ 		},
++		// Markup that has to stay as it is
++		raw: function (text) {
++			optionalStartTag = "";
++			optionalEndTag = "";
++			hasChars = true;
++			buffer.push(text);
++		},
+ 		doctype: function(doctype) {
+ 			buffer.push(options.useShortDoctype ? "<!doctype" + (options.removeTagWhitespace ? "" : " ") + "html>" : collapseWhitespaceAll(doctype));
+ 		}
+diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
+--- a/dist/htmlminifier.esm.bundle.js
++++ b/dist/htmlminifier.esm.bundle.js
+@@ -45688,11 +45688,11 @@ var CaseInsensitiveSet = class extends Set {
+ 		return super.has(str.toLowerCase());
+ 	}
+ };
+-const singleAttrIdentifier = /([^\s"'<>/=]+)/;
++const singleAttrIdentifier = /([^ \t\n\f\r"'<>/=]+)/;
+ const singleAttrAssigns = [/=/];
+ const singleAttrValues = [
+-	/"([^"]*)"+/.source,
+-	/'([^']*)'+/.source,
++	/"([^"]*)"(?:"+(?=[\s/>]))?/.source,
++	/'([^']*)'(?:'+(?=[\s/>]))?/.source,
+ 	/([^ \t\n\f\r"'`=<>]+)/.source
+ ];
+ const qnameCapture = (function() {
+@@ -45703,9 +45703,12 @@ const qnameCapture = (function() {
+ 	const ncname = "[" + letter + "_][" + letter + digit + "\\.\\-_" + combiningChar + extender + "]*";
+ 	return "((?:" + ncname + "\\:)?" + ncname + ")";
+ })();
+-const startTagOpen = new RegExp("^<" + qnameCapture);
+-const startTagClose = /^\s*(\/?)>/;
+-const endTag = new RegExp("^<\\/" + qnameCapture + "[^>]*>");
++// Browsers end a tag name only at whitespace, a slash, or `>` (`<textarea@x>` is no `textarea`)
++const tagNameRest = "([^ \\t\\n\\f\\r/>]*)";
++const startTagOpen = new RegExp("^<" + qnameCapture + tagNameRest);
++const endTagOpen = new RegExp("^</" + qnameCapture + tagNameRest);
++const startTagClose = /^[ \t\n\f\r]*(\/?)>/;
++const endTag = new RegExp("^<\\/" + qnameCapture + tagNameRest + "[^>]*>");
+ const doctype = /^<!DOCTYPE\s?[^>]+>/i;
+ let IS_REGEX_CAPTURING_BROKEN = false;
+ "x".replace(/x(.)?/g, function(m, g) {
+@@ -45860,6 +45863,42 @@ const nonPhrasing = new CaseInsensitiveSet([
+ 	"track",
+ 	"ul"
+ ]);
++// Find the `>` that ends the tag at `pos` as browsers do, where only a quote right after a `=`
++// opens a value; returns -1 if the tag is never closed
++// https://html.spec.whatwg.org/multipage/parsing.html#before-attribute-name-state
++function findTagEnd(html, pos) {
++	function skip(pattern) {
++		while (pos < html.length && pattern.test(html.charAt(pos))) {
++			pos++;
++		}
++	}
++	pos += 2;
++	skip(/[^ \t\n\f\r/>]/);
++	while (pos < html.length) {
++		skip(/[ \t\n\f\r/]/);
++		if (html.charAt(pos) === ">") {
++			return pos;
++		}
++		// A name may start with a `=`
++		pos++;
++		skip(/[^ \t\n\f\r/>=]/);
++		skip(/[ \t\n\f\r]/);
++		if (html.charAt(pos) === "=") {
++			pos++;
++			skip(/[ \t\n\f\r]/);
++			const quote = html.charAt(pos);
++			if (/["']/.test(quote)) {
++				pos = html.indexOf(quote, pos + 1) + 1;
++				if (!pos) {
++					return -1;
++				}
++			} else {
++				skip(/[^ \t\n\f\r>]/);
++			}
++		}
++	}
++	return -1;
++}
+ const reCache = {};
+ function attrForHandler(handler) {
+ 	let pattern = singleAttrIdentifier.source + "(?:\\s*(" + joinSingleAttrAssigns(handler) + ")[ \\t\\n\\f\\r]*(?:" + singleAttrValues.join("|") + "))?";
+@@ -45869,7 +45908,7 @@ function attrForHandler(handler) {
+ 		attrClauses.push("(?:" + pattern + ")");
+ 		pattern = "(?:" + attrClauses.join("|") + ")";
+ 	}
+-	return new RegExp("^\\s*" + pattern);
++	return new RegExp("^[ \\t\\n\\f\\r]*" + pattern);
+ }
+ function joinSingleAttrAssigns(handler) {
+ 	return singleAttrAssigns.concat(handler.customAttrAssign || []).map(function(assign) {
+@@ -45893,19 +45932,30 @@ var HTMLParser = class {
+ 			if (!lastTag || !special.has(lastTag)) {
+ 				let textEnd = html.indexOf("<");
+ 				if (textEnd === 0) {
+-					if (html.startsWith("<!--")) {
+-						const commentEnd = html.indexOf("-->");
+-						if (commentEnd >= 0) {
+-							if (handler.comment) await handler.comment(html.substring(4, commentEnd));
+-							html = html.substring(commentEnd + 3);
+-							prevTag = "";
+-							continue;
++					const commentMatch = /^<!--(?:-?>|([\s\S]*?)--!?>)/.exec(html);
++					if (commentMatch) {
++						if (handler.comment) {
++							await handler.comment(commentMatch[1] || "");
+ 						}
++						html = html.substring(commentMatch[0].length);
++						prevTag = "";
++						continue;
+ 					}
+-					if (html.startsWith("<![")) {
++					if (/^<!\[/.test(html)) {
+ 						const conditionalEnd = html.indexOf("]>");
+ 						if (conditionalEnd >= 0) {
+-							if (handler.comment) await handler.comment(html.substring(2, conditionalEnd + 1), true);
++							// Browsers end this at the first `>` (unless it's CDATA in SVG or MathML), so what follows must not go with it
++							const firstEnd = html.indexOf(">");
++							if (firstEnd < conditionalEnd) {
++								const keptEnd = /^<!\[CDATA\[/.test(html) ? conditionalEnd + 2 : firstEnd + 1;
++								keepAsWritten(html.substring(0, keptEnd));
++								html = html.substring(keptEnd);
++								prevTag = "";
++								continue;
++							}
++							if (handler.comment) {
++								await handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
++							}
+ 							html = html.substring(conditionalEnd + 2);
+ 							prevTag = "";
+ 							continue;
+@@ -45918,11 +45968,11 @@ var HTMLParser = class {
+ 						prevTag = "";
+ 						continue;
+ 					}
+-					const endTagMatch = html.match(endTag);
++					const endTagMatch = matchEndTag(html);
+ 					if (endTagMatch) {
+-						html = html.substring(endTagMatch[0].length);
+-						await replaceAsync(endTagMatch[0], endTag, parseEndTag);
+-						prevTag = "/" + endTagMatch[1].toLowerCase();
++						html = endTagMatch.rest;
++						await parseEndTag(endTagMatch.tag, endTagMatch.tagName);
++						prevTag = "/" + endTagMatch.tagName.toLowerCase();
+ 						continue;
+ 					}
+ 					const startTagMatch = parseStartTag(html);
+@@ -45932,7 +45982,22 @@ var HTMLParser = class {
+ 						prevTag = startTagMatch.tagName.toLowerCase();
+ 						continue;
+ 					}
+-					if (handler.continueOnParseError) textEnd = html.indexOf("<", 1);
++					if (handler.continueOnParseError) {
++						// Browsers read these as comments up to the next `>`
++						const bogusComment = /^<(?:\?|!(?!--|\[|doctype)|\/(?![a-z]))[^>]*>/i.exec(html);
++						if (bogusComment) {
++							keepAsWritten(bogusComment[0]);
++							html = html.substring(bogusComment[0].length);
++							prevTag = "";
++							continue;
++						}
++						// Changing what follows markup that is never closed or can't be parsed could turn it into tags
++						if (/^<[a-z!?/]/i.test(html)) {
++							keepRest();
++							continue;
++						}
++						textEnd = html.indexOf("<", 1);
++					}
+ 				}
+ 				let text;
+ 				if (textEnd >= 0) {
+@@ -45942,33 +46007,69 @@ var HTMLParser = class {
+ 					text = html;
+ 					html = "";
+ 				}
++				// Without the node after it, which may be removed, this `<` could start a tag
++				if (/^<\s*$/.test(text)) {
++					text = "&lt;" + text.substring(1);
++				}
+ 				let nextTagMatch = parseStartTag(html);
+ 				if (nextTagMatch) nextTag = nextTagMatch.tagName;
+ 				else {
+-					nextTagMatch = html.match(endTag);
+-					if (nextTagMatch) nextTag = "/" + nextTagMatch[1];
++					nextTagMatch = matchEndTag(html);
++					if (nextTagMatch) nextTag = "/" + nextTagMatch.tagName;
+ 					else nextTag = "";
+ 				}
+ 				if (handler.chars) await handler.chars(text, prevTag, nextTag);
+ 				prevTag = "";
+ 			} else {
+ 				const stackedTag = lastTag.toLowerCase();
+-				const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp("([\\s\\S]*?)</" + stackedTag + "[^>]*>", "i"));
+-				html = await replaceAsync(html, reStackedTag, async (_, text) => {
++				const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp("</" + stackedTag + "(?=[ \\t\\n\\f\\r/>])", "i"));
++				const stackedTagEnd = html.search(reStackedTag);
++				if (stackedTagEnd >= 0) {
++					const tagEnd = findTagEnd(html, stackedTagEnd);
++					if (tagEnd < 0) {
++						keepRest();
++						continue;
++					}
++					let text = html.substring(0, stackedTagEnd);
++					html = html.substring(tagEnd + 1);
+ 					if (stackedTag !== "script" && stackedTag !== "style" && stackedTag !== "noscript") text = text.replace(/<!--([\s\S]*?)-->/g, "$1").replace(/<!\[CDATA\[([\s\S]*?)]]>/g, "$1");
+-					if (handler.chars) await handler.chars(text);
+-					return "";
+-				});
++					if (handler.chars) {
++						await handler.chars(text);
++					}
++				}
+ 				await parseEndTag("</" + stackedTag + ">", stackedTag);
+ 			}
+ 			if (html === last) throw new Error("Parse Error: " + html);
+ 		}
+ 		if (!handler.partialMarkup) await parseEndTag();
++		function keepAsWritten(text) {
++			if (handler.raw) {
++				handler.raw(text);
++			}
++		}
++		// Without end tags for what is open, as browsers take these as part of the unclosed markup, too
++		function keepRest() {
++			keepAsWritten(html);
++			html = "";
++			stack.length = 0;
++			lastTag = "";
++		}
++		function matchEndTag(input) {
++			const open = input.match(endTagOpen);
++			const end = open ? findTagEnd(input, 0) : -1;
++			if (end >= 0) {
++				return {
++					tag: input.slice(0, end + 1),
++					tagName: open[1] + open[2],
++					rest: input.slice(end + 1)
++				};
++			}
++		}
+ 		function parseStartTag(input) {
+ 			const start = input.match(startTagOpen);
+ 			if (start) {
+ 				const match = {
+-					tagName: start[1],
++					tagName: start[1] + start[2],
+ 					attrs: []
+ 				};
+ 				input = input.slice(start[0].length);
+@@ -47183,6 +47284,17 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+ 		};
+ 	}
+ }
++const ignoreMarker = "<!-- htmlmin:ignore -->";
++// Text whose first `<` that browsers read as the start of a tag leaves that tag, but no attribute value, open
++const reTagOpen = /^(?:[^<]|<(?![a-z!/?]))*<(?=[a-z!/?])(?!!--)(?:[^=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*$/i;
++// Whether a `<` or an unfinished tag name stands right before `pos`
++function splitsTag(text, pos) {
++	let start = pos;
++	while (start > 0 && !/[\s>]/.test(text.charAt(start - 1))) {
++		start--;
++	}
++	return /<(?:[a-z/!?]|$)/i.test(text.slice(start, pos));
++}
+ async function minifyHTML(value, options, partialMarkup) {
+ 	if (options.collapseWhitespace) value = collapseWhitespace(value, options, true, true);
+ 	const buffer = [];
+@@ -47200,7 +47312,11 @@ async function minifyHTML(value, options, partialMarkup) {
+ 	let uidIgnore;
+ 	let uidAttr;
+ 	let uidPattern;
+-	value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function(match, group1) {
++	value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function(match, group1, offset) {
++		// Without the comments, what stands around them would become one tag
++		if (splitsTag(value, offset) || splitsTag(value, offset + match.length - ignoreMarker.length) || reTagOpen.test(group1.slice(group1.lastIndexOf(">") + 1))) {
++			return match;
++		}
+ 		if (!uidIgnore) {
+ 			uidIgnore = uniqueId(value);
+ 			const pattern = new RegExp("^" + uidIgnore + "([0-9]+)$");
+@@ -47462,6 +47578,13 @@ async function minifyHTML(value, options, partialMarkup) {
+ 			}
+ 			buffer.push(text);
+ 		},
++		// Markup that has to stay as it is
++		raw: function (text) {
++			optionalStartTag = "";
++			optionalEndTag = "";
++			hasChars = true;
++			buffer.push(text);
++		},
+ 		doctype: function(doctype) {
+ 			buffer.push(options.useShortDoctype ? "<!doctype" + (options.removeTagWhitespace ? "" : " ") + "html>" : collapseWhitespaceAll(doctype));
+ 		}
+diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
+--- a/dist/htmlminifier.mjs
++++ b/dist/htmlminifier.mjs
+@@ -24,11 +24,11 @@ var CaseInsensitiveSet = class extends Set {
+ 		return super.has(str.toLowerCase());
+ 	}
+ };
+-const singleAttrIdentifier = /([^\s"'<>/=]+)/;
++const singleAttrIdentifier = /([^ \t\n\f\r"'<>/=]+)/;
+ const singleAttrAssigns = [/=/];
+ const singleAttrValues = [
+-	/"([^"]*)"+/.source,
+-	/'([^']*)'+/.source,
++	/"([^"]*)"(?:"+(?=[\s/>]))?/.source,
++	/'([^']*)'(?:'+(?=[\s/>]))?/.source,
+ 	/([^ \t\n\f\r"'`=<>]+)/.source
+ ];
+ const qnameCapture = (function() {
+@@ -39,9 +39,12 @@ const qnameCapture = (function() {
+ 	const ncname = "[" + letter + "_][" + letter + digit + "\\.\\-_" + combiningChar + extender + "]*";
+ 	return "((?:" + ncname + "\\:)?" + ncname + ")";
+ })();
+-const startTagOpen = new RegExp("^<" + qnameCapture);
+-const startTagClose = /^\s*(\/?)>/;
+-const endTag = new RegExp("^<\\/" + qnameCapture + "[^>]*>");
++// Browsers end a tag name only at whitespace, a slash, or `>` (`<textarea@x>` is no `textarea`)
++const tagNameRest = "([^ \\t\\n\\f\\r/>]*)";
++const startTagOpen = new RegExp("^<" + qnameCapture + tagNameRest);
++const endTagOpen = new RegExp("^</" + qnameCapture + tagNameRest);
++const startTagClose = /^[ \t\n\f\r]*(\/?)>/;
++const endTag = new RegExp("^<\\/" + qnameCapture + tagNameRest + "[^>]*>");
+ const doctype = /^<!DOCTYPE\s?[^>]+>/i;
+ let IS_REGEX_CAPTURING_BROKEN = false;
+ "x".replace(/x(.)?/g, function(m, g) {
+@@ -196,6 +199,42 @@ const nonPhrasing = new CaseInsensitiveSet([
+ 	"track",
+ 	"ul"
+ ]);
++// Find the `>` that ends the tag at `pos` as browsers do, where only a quote right after a `=`
++// opens a value; returns -1 if the tag is never closed
++// https://html.spec.whatwg.org/multipage/parsing.html#before-attribute-name-state
++function findTagEnd(html, pos) {
++	function skip(pattern) {
++		while (pos < html.length && pattern.test(html.charAt(pos))) {
++			pos++;
++		}
++	}
++	pos += 2;
++	skip(/[^ \t\n\f\r/>]/);
++	while (pos < html.length) {
++		skip(/[ \t\n\f\r/]/);
++		if (html.charAt(pos) === ">") {
++			return pos;
++		}
++		// A name may start with a `=`
++		pos++;
++		skip(/[^ \t\n\f\r/>=]/);
++		skip(/[ \t\n\f\r]/);
++		if (html.charAt(pos) === "=") {
++			pos++;
++			skip(/[ \t\n\f\r]/);
++			const quote = html.charAt(pos);
++			if (/["']/.test(quote)) {
++				pos = html.indexOf(quote, pos + 1) + 1;
++				if (!pos) {
++					return -1;
++				}
++			} else {
++				skip(/[^ \t\n\f\r>]/);
++			}
++		}
++	}
++	return -1;
++}
+ const reCache = {};
+ function attrForHandler(handler) {
+ 	let pattern = singleAttrIdentifier.source + "(?:\\s*(" + joinSingleAttrAssigns(handler) + ")[ \\t\\n\\f\\r]*(?:" + singleAttrValues.join("|") + "))?";
+@@ -205,7 +244,7 @@ function attrForHandler(handler) {
+ 		attrClauses.push("(?:" + pattern + ")");
+ 		pattern = "(?:" + attrClauses.join("|") + ")";
+ 	}
+-	return new RegExp("^\\s*" + pattern);
++	return new RegExp("^[ \\t\\n\\f\\r]*" + pattern);
+ }
+ function joinSingleAttrAssigns(handler) {
+ 	return singleAttrAssigns.concat(handler.customAttrAssign || []).map(function(assign) {
+@@ -229,19 +268,30 @@ var HTMLParser = class {
+ 			if (!lastTag || !special.has(lastTag)) {
+ 				let textEnd = html.indexOf("<");
+ 				if (textEnd === 0) {
+-					if (html.startsWith("<!--")) {
+-						const commentEnd = html.indexOf("-->");
+-						if (commentEnd >= 0) {
+-							if (handler.comment) await handler.comment(html.substring(4, commentEnd));
+-							html = html.substring(commentEnd + 3);
+-							prevTag = "";
+-							continue;
++					const commentMatch = /^<!--(?:-?>|([\s\S]*?)--!?>)/.exec(html);
++					if (commentMatch) {
++						if (handler.comment) {
++							await handler.comment(commentMatch[1] || "");
+ 						}
++						html = html.substring(commentMatch[0].length);
++						prevTag = "";
++						continue;
+ 					}
+-					if (html.startsWith("<![")) {
++					if (/^<!\[/.test(html)) {
+ 						const conditionalEnd = html.indexOf("]>");
+ 						if (conditionalEnd >= 0) {
+-							if (handler.comment) await handler.comment(html.substring(2, conditionalEnd + 1), true);
++							// Browsers end this at the first `>` (unless it's CDATA in SVG or MathML), so what follows must not go with it
++							const firstEnd = html.indexOf(">");
++							if (firstEnd < conditionalEnd) {
++								const keptEnd = /^<!\[CDATA\[/.test(html) ? conditionalEnd + 2 : firstEnd + 1;
++								keepAsWritten(html.substring(0, keptEnd));
++								html = html.substring(keptEnd);
++								prevTag = "";
++								continue;
++							}
++							if (handler.comment) {
++								await handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
++							}
+ 							html = html.substring(conditionalEnd + 2);
+ 							prevTag = "";
+ 							continue;
+@@ -254,11 +304,11 @@ var HTMLParser = class {
+ 						prevTag = "";
+ 						continue;
+ 					}
+-					const endTagMatch = html.match(endTag);
++					const endTagMatch = matchEndTag(html);
+ 					if (endTagMatch) {
+-						html = html.substring(endTagMatch[0].length);
+-						await replaceAsync(endTagMatch[0], endTag, parseEndTag);
+-						prevTag = "/" + endTagMatch[1].toLowerCase();
++						html = endTagMatch.rest;
++						await parseEndTag(endTagMatch.tag, endTagMatch.tagName);
++						prevTag = "/" + endTagMatch.tagName.toLowerCase();
+ 						continue;
+ 					}
+ 					const startTagMatch = parseStartTag(html);
+@@ -268,7 +318,22 @@ var HTMLParser = class {
+ 						prevTag = startTagMatch.tagName.toLowerCase();
+ 						continue;
+ 					}
+-					if (handler.continueOnParseError) textEnd = html.indexOf("<", 1);
++					if (handler.continueOnParseError) {
++						// Browsers read these as comments up to the next `>`
++						const bogusComment = /^<(?:\?|!(?!--|\[|doctype)|\/(?![a-z]))[^>]*>/i.exec(html);
++						if (bogusComment) {
++							keepAsWritten(bogusComment[0]);
++							html = html.substring(bogusComment[0].length);
++							prevTag = "";
++							continue;
++						}
++						// Changing what follows markup that is never closed or can't be parsed could turn it into tags
++						if (/^<[a-z!?/]/i.test(html)) {
++							keepRest();
++							continue;
++						}
++						textEnd = html.indexOf("<", 1);
++					}
+ 				}
+ 				let text;
+ 				if (textEnd >= 0) {
+@@ -278,33 +343,69 @@ var HTMLParser = class {
+ 					text = html;
+ 					html = "";
+ 				}
++				// Without the node after it, which may be removed, this `<` could start a tag
++				if (/^<\s*$/.test(text)) {
++					text = "&lt;" + text.substring(1);
++				}
+ 				let nextTagMatch = parseStartTag(html);
+ 				if (nextTagMatch) nextTag = nextTagMatch.tagName;
+ 				else {
+-					nextTagMatch = html.match(endTag);
+-					if (nextTagMatch) nextTag = "/" + nextTagMatch[1];
++					nextTagMatch = matchEndTag(html);
++					if (nextTagMatch) nextTag = "/" + nextTagMatch.tagName;
+ 					else nextTag = "";
+ 				}
+ 				if (handler.chars) await handler.chars(text, prevTag, nextTag);
+ 				prevTag = "";
+ 			} else {
+ 				const stackedTag = lastTag.toLowerCase();
+-				const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp("([\\s\\S]*?)</" + stackedTag + "[^>]*>", "i"));
+-				html = await replaceAsync(html, reStackedTag, async (_, text) => {
++				const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp("</" + stackedTag + "(?=[ \\t\\n\\f\\r/>])", "i"));
++				const stackedTagEnd = html.search(reStackedTag);
++				if (stackedTagEnd >= 0) {
++					const tagEnd = findTagEnd(html, stackedTagEnd);
++					if (tagEnd < 0) {
++						keepRest();
++						continue;
++					}
++					let text = html.substring(0, stackedTagEnd);
++					html = html.substring(tagEnd + 1);
+ 					if (stackedTag !== "script" && stackedTag !== "style" && stackedTag !== "noscript") text = text.replace(/<!--([\s\S]*?)-->/g, "$1").replace(/<!\[CDATA\[([\s\S]*?)]]>/g, "$1");
+-					if (handler.chars) await handler.chars(text);
+-					return "";
+-				});
++					if (handler.chars) {
++						await handler.chars(text);
++					}
++				}
+ 				await parseEndTag("</" + stackedTag + ">", stackedTag);
+ 			}
+ 			if (html === last) throw new Error("Parse Error: " + html);
+ 		}
+ 		if (!handler.partialMarkup) await parseEndTag();
++		function keepAsWritten(text) {
++			if (handler.raw) {
++				handler.raw(text);
++			}
++		}
++		// Without end tags for what is open, as browsers take these as part of the unclosed markup, too
++		function keepRest() {
++			keepAsWritten(html);
++			html = "";
++			stack.length = 0;
++			lastTag = "";
++		}
++		function matchEndTag(input) {
++			const open = input.match(endTagOpen);
++			const end = open ? findTagEnd(input, 0) : -1;
++			if (end >= 0) {
++				return {
++					tag: input.slice(0, end + 1),
++					tagName: open[1] + open[2],
++					rest: input.slice(end + 1)
++				};
++			}
++		}
+ 		function parseStartTag(input) {
+ 			const start = input.match(startTagOpen);
+ 			if (start) {
+ 				const match = {
+-					tagName: start[1],
++					tagName: start[1] + start[2],
+ 					attrs: []
+ 				};
+ 				input = input.slice(start[0].length);
+@@ -1519,6 +1620,17 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+ 		};
+ 	}
+ }
++const ignoreMarker = "<!-- htmlmin:ignore -->";
++// Text whose first `<` that browsers read as the start of a tag leaves that tag, but no attribute value, open
++const reTagOpen = /^(?:[^<]|<(?![a-z!/?]))*<(?=[a-z!/?])(?!!--)(?:[^=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*$/i;
++// Whether a `<` or an unfinished tag name stands right before `pos`
++function splitsTag(text, pos) {
++	let start = pos;
++	while (start > 0 && !/[\s>]/.test(text.charAt(start - 1))) {
++		start--;
++	}
++	return /<(?:[a-z/!?]|$)/i.test(text.slice(start, pos));
++}
+ async function minifyHTML(value, options, partialMarkup) {
+ 	if (options.collapseWhitespace) value = collapseWhitespace(value, options, true, true);
+ 	const buffer = [];
+@@ -1536,7 +1648,11 @@ async function minifyHTML(value, options, partialMarkup) {
+ 	let uidIgnore;
+ 	let uidAttr;
+ 	let uidPattern;
+-	value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function(match, group1) {
++	value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function(match, group1, offset) {
++		// Without the comments, what stands around them would become one tag
++		if (splitsTag(value, offset) || splitsTag(value, offset + match.length - ignoreMarker.length) || reTagOpen.test(group1.slice(group1.lastIndexOf(">") + 1))) {
++			return match;
++		}
+ 		if (!uidIgnore) {
+ 			uidIgnore = uniqueId(value);
+ 			const pattern = new RegExp("^" + uidIgnore + "([0-9]+)$");
+@@ -1798,6 +1914,13 @@ async function minifyHTML(value, options, partialMarkup) {
+ 			}
+ 			buffer.push(text);
+ 		},
++		// Markup that has to stay as it is
++		raw: function (text) {
++			optionalStartTag = "";
++			optionalEndTag = "";
++			hasChars = true;
++			buffer.push(text);
++		},
+ 		doctype: function(doctype) {
+ 			buffer.push(options.useShortDoctype ? "<!doctype" + (options.removeTagWhitespace ? "" : " ") + "html>" : collapseWhitespaceAll(doctype));
+ 		}
+diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
+--- a/dist/htmlminifier.umd.bundle.js
++++ b/dist/htmlminifier.umd.bundle.js
+@@ -45695,11 +45695,11 @@
+ 			return super.has(str.toLowerCase());
+ 		}
+ 	};
+-	const singleAttrIdentifier = /([^\s"'<>/=]+)/;
++	const singleAttrIdentifier = /([^ \t\n\f\r"'<>/=]+)/;
+ 	const singleAttrAssigns = [/=/];
+ 	const singleAttrValues = [
+-		/"([^"]*)"+/.source,
+-		/'([^']*)'+/.source,
++		/"([^"]*)"(?:"+(?=[\s/>]))?/.source,
++		/'([^']*)'(?:'+(?=[\s/>]))?/.source,
+ 		/([^ \t\n\f\r"'`=<>]+)/.source
+ 	];
+ 	const qnameCapture = (function() {
+@@ -45710,9 +45710,12 @@
+ 		const ncname = "[" + letter + "_][" + letter + digit + "\\.\\-_" + combiningChar + extender + "]*";
+ 		return "((?:" + ncname + "\\:)?" + ncname + ")";
+ 	})();
+-	const startTagOpen = new RegExp("^<" + qnameCapture);
+-	const startTagClose = /^\s*(\/?)>/;
+-	const endTag = new RegExp("^<\\/" + qnameCapture + "[^>]*>");
++	// Browsers end a tag name only at whitespace, a slash, or `>` (`<textarea@x>` is no `textarea`)
++	const tagNameRest = "([^ \\t\\n\\f\\r/>]*)";
++	const startTagOpen = new RegExp("^<" + qnameCapture + tagNameRest);
++	const endTagOpen = new RegExp("^</" + qnameCapture + tagNameRest);
++	const startTagClose = /^[ \t\n\f\r]*(\/?)>/;
++	const endTag = new RegExp("^<\\/" + qnameCapture + tagNameRest + "[^>]*>");
+ 	const doctype = /^<!DOCTYPE\s?[^>]+>/i;
+ 	let IS_REGEX_CAPTURING_BROKEN = false;
+ 	"x".replace(/x(.)?/g, function(m, g) {
+@@ -45867,6 +45870,42 @@
+ 		"track",
+ 		"ul"
+ 	]);
++	// Find the `>` that ends the tag at `pos` as browsers do, where only a quote right after a `=`
++	// opens a value; returns -1 if the tag is never closed
++	// https://html.spec.whatwg.org/multipage/parsing.html#before-attribute-name-state
++	function findTagEnd(html, pos) {
++		function skip(pattern) {
++			while (pos < html.length && pattern.test(html.charAt(pos))) {
++				pos++;
++			}
++		}
++		pos += 2;
++		skip(/[^ \t\n\f\r/>]/);
++		while (pos < html.length) {
++			skip(/[ \t\n\f\r/]/);
++			if (html.charAt(pos) === ">") {
++				return pos;
++			}
++			// A name may start with a `=`
++			pos++;
++			skip(/[^ \t\n\f\r/>=]/);
++			skip(/[ \t\n\f\r]/);
++			if (html.charAt(pos) === "=") {
++				pos++;
++				skip(/[ \t\n\f\r]/);
++				const quote = html.charAt(pos);
++				if (/["']/.test(quote)) {
++					pos = html.indexOf(quote, pos + 1) + 1;
++					if (!pos) {
++						return -1;
++					}
++				} else {
++					skip(/[^ \t\n\f\r>]/);
++				}
++			}
++		}
++		return -1;
++	}
+ 	const reCache = {};
+ 	function attrForHandler(handler) {
+ 		let pattern = singleAttrIdentifier.source + "(?:\\s*(" + joinSingleAttrAssigns(handler) + ")[ \\t\\n\\f\\r]*(?:" + singleAttrValues.join("|") + "))?";
+@@ -45876,7 +45915,7 @@
+ 			attrClauses.push("(?:" + pattern + ")");
+ 			pattern = "(?:" + attrClauses.join("|") + ")";
+ 		}
+-		return new RegExp("^\\s*" + pattern);
++		return new RegExp("^[ \\t\\n\\f\\r]*" + pattern);
+ 	}
+ 	function joinSingleAttrAssigns(handler) {
+ 		return singleAttrAssigns.concat(handler.customAttrAssign || []).map(function(assign) {
+@@ -45900,19 +45939,30 @@
+ 				if (!lastTag || !special.has(lastTag)) {
+ 					let textEnd = html.indexOf("<");
+ 					if (textEnd === 0) {
+-						if (html.startsWith("<!--")) {
+-							const commentEnd = html.indexOf("-->");
+-							if (commentEnd >= 0) {
+-								if (handler.comment) await handler.comment(html.substring(4, commentEnd));
+-								html = html.substring(commentEnd + 3);
+-								prevTag = "";
+-								continue;
++						const commentMatch = /^<!--(?:-?>|([\s\S]*?)--!?>)/.exec(html);
++						if (commentMatch) {
++							if (handler.comment) {
++								await handler.comment(commentMatch[1] || "");
+ 							}
++							html = html.substring(commentMatch[0].length);
++							prevTag = "";
++							continue;
+ 						}
+-						if (html.startsWith("<![")) {
++						if (/^<!\[/.test(html)) {
+ 							const conditionalEnd = html.indexOf("]>");
+ 							if (conditionalEnd >= 0) {
+-								if (handler.comment) await handler.comment(html.substring(2, conditionalEnd + 1), true);
++								// Browsers end this at the first `>` (unless it's CDATA in SVG or MathML), so what follows must not go with it
++								const firstEnd = html.indexOf(">");
++								if (firstEnd < conditionalEnd) {
++									const keptEnd = /^<!\[CDATA\[/.test(html) ? conditionalEnd + 2 : firstEnd + 1;
++									keepAsWritten(html.substring(0, keptEnd));
++									html = html.substring(keptEnd);
++									prevTag = "";
++									continue;
++								}
++								if (handler.comment) {
++									await handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
++								}
+ 								html = html.substring(conditionalEnd + 2);
+ 								prevTag = "";
+ 								continue;
+@@ -45925,11 +45975,11 @@
+ 							prevTag = "";
+ 							continue;
+ 						}
+-						const endTagMatch = html.match(endTag);
++						const endTagMatch = matchEndTag(html);
+ 						if (endTagMatch) {
+-							html = html.substring(endTagMatch[0].length);
+-							await replaceAsync(endTagMatch[0], endTag, parseEndTag);
+-							prevTag = "/" + endTagMatch[1].toLowerCase();
++							html = endTagMatch.rest;
++							await parseEndTag(endTagMatch.tag, endTagMatch.tagName);
++							prevTag = "/" + endTagMatch.tagName.toLowerCase();
+ 							continue;
+ 						}
+ 						const startTagMatch = parseStartTag(html);
+@@ -45939,7 +45989,22 @@
+ 							prevTag = startTagMatch.tagName.toLowerCase();
+ 							continue;
+ 						}
+-						if (handler.continueOnParseError) textEnd = html.indexOf("<", 1);
++						if (handler.continueOnParseError) {
++							// Browsers read these as comments up to the next `>`
++							const bogusComment = /^<(?:\?|!(?!--|\[|doctype)|\/(?![a-z]))[^>]*>/i.exec(html);
++							if (bogusComment) {
++								keepAsWritten(bogusComment[0]);
++								html = html.substring(bogusComment[0].length);
++								prevTag = "";
++								continue;
++							}
++							// Changing what follows markup that is never closed or can't be parsed could turn it into tags
++							if (/^<[a-z!?/]/i.test(html)) {
++								keepRest();
++								continue;
++							}
++							textEnd = html.indexOf("<", 1);
++						}
+ 					}
+ 					let text;
+ 					if (textEnd >= 0) {
+@@ -45949,33 +46014,69 @@
+ 						text = html;
+ 						html = "";
+ 					}
++					// Without the node after it, which may be removed, this `<` could start a tag
++					if (/^<\s*$/.test(text)) {
++						text = "&lt;" + text.substring(1);
++					}
+ 					let nextTagMatch = parseStartTag(html);
+ 					if (nextTagMatch) nextTag = nextTagMatch.tagName;
+ 					else {
+-						nextTagMatch = html.match(endTag);
+-						if (nextTagMatch) nextTag = "/" + nextTagMatch[1];
++						nextTagMatch = matchEndTag(html);
++						if (nextTagMatch) nextTag = "/" + nextTagMatch.tagName;
+ 						else nextTag = "";
+ 					}
+ 					if (handler.chars) await handler.chars(text, prevTag, nextTag);
+ 					prevTag = "";
+ 				} else {
+ 					const stackedTag = lastTag.toLowerCase();
+-					const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp("([\\s\\S]*?)</" + stackedTag + "[^>]*>", "i"));
+-					html = await replaceAsync(html, reStackedTag, async (_, text) => {
++					const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp("</" + stackedTag + "(?=[ \\t\\n\\f\\r/>])", "i"));
++					const stackedTagEnd = html.search(reStackedTag);
++					if (stackedTagEnd >= 0) {
++						const tagEnd = findTagEnd(html, stackedTagEnd);
++						if (tagEnd < 0) {
++							keepRest();
++							continue;
++						}
++						let text = html.substring(0, stackedTagEnd);
++						html = html.substring(tagEnd + 1);
+ 						if (stackedTag !== "script" && stackedTag !== "style" && stackedTag !== "noscript") text = text.replace(/<!--([\s\S]*?)-->/g, "$1").replace(/<!\[CDATA\[([\s\S]*?)]]>/g, "$1");
+-						if (handler.chars) await handler.chars(text);
+-						return "";
+-					});
++						if (handler.chars) {
++							await handler.chars(text);
++						}
++					}
+ 					await parseEndTag("</" + stackedTag + ">", stackedTag);
+ 				}
+ 				if (html === last) throw new Error("Parse Error: " + html);
+ 			}
+ 			if (!handler.partialMarkup) await parseEndTag();
++			function keepAsWritten(text) {
++				if (handler.raw) {
++					handler.raw(text);
++				}
++			}
++			// Without end tags for what is open, as browsers take these as part of the unclosed markup, too
++			function keepRest() {
++				keepAsWritten(html);
++				html = "";
++				stack.length = 0;
++				lastTag = "";
++			}
++			function matchEndTag(input) {
++				const open = input.match(endTagOpen);
++				const end = open ? findTagEnd(input, 0) : -1;
++				if (end >= 0) {
++					return {
++						tag: input.slice(0, end + 1),
++						tagName: open[1] + open[2],
++						rest: input.slice(end + 1)
++					};
++				}
++			}
+ 			function parseStartTag(input) {
+ 				const start = input.match(startTagOpen);
+ 				if (start) {
+ 					const match = {
+-						tagName: start[1],
++						tagName: start[1] + start[2],
+ 						attrs: []
+ 					};
+ 					input = input.slice(start[0].length);
+@@ -47190,6 +47291,17 @@
+ 			};
+ 		}
+ 	}
++	const ignoreMarker = "<!-- htmlmin:ignore -->";
++	// Text whose first `<` that browsers read as the start of a tag leaves that tag, but no attribute value, open
++	const reTagOpen = /^(?:[^<]|<(?![a-z!/?]))*<(?=[a-z!/?])(?!!--)(?:[^=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*$/i;
++	// Whether a `<` or an unfinished tag name stands right before `pos`
++	function splitsTag(text, pos) {
++		let start = pos;
++		while (start > 0 && !/[\s>]/.test(text.charAt(start - 1))) {
++			start--;
++		}
++		return /<(?:[a-z/!?]|$)/i.test(text.slice(start, pos));
++	}
+ 	async function minifyHTML(value, options, partialMarkup) {
+ 		if (options.collapseWhitespace) value = collapseWhitespace(value, options, true, true);
+ 		const buffer = [];
+@@ -47207,7 +47319,11 @@
+ 		let uidIgnore;
+ 		let uidAttr;
+ 		let uidPattern;
+-		value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function(match, group1) {
++		value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function(match, group1, offset) {
++			// Without the comments, what stands around them would become one tag
++			if (splitsTag(value, offset) || splitsTag(value, offset + match.length - ignoreMarker.length) || reTagOpen.test(group1.slice(group1.lastIndexOf(">") + 1))) {
++				return match;
++			}
+ 			if (!uidIgnore) {
+ 				uidIgnore = uniqueId(value);
+ 				const pattern = new RegExp("^" + uidIgnore + "([0-9]+)$");
+@@ -47469,6 +47585,13 @@
+ 				}
+ 				buffer.push(text);
+ 			},
++			// Markup that has to stay as it is
++			raw: function (text) {
++				optionalStartTag = "";
++				optionalEndTag = "";
++				hasChars = true;
++				buffer.push(text);
++			},
+ 			doctype: function(doctype) {
+ 				buffer.push(options.useShortDoctype ? "<!doctype" + (options.removeTagWhitespace ? "" : " ") + "html>" : collapseWhitespaceAll(doctype));
+ 			}
+diff --git a/dist/htmlminifier.umd.bundle.min.js b/dist/htmlminifier.umd.bundle.min.js
+deleted file mode 100644
+diff --git a/src/htmlminifier.js b/src/htmlminifier.js
+--- a/src/htmlminifier.js
++++ b/src/htmlminifier.js
+@@ -1085,6 +1085,19 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+   }
+ }
+ 
++const ignoreMarker = '<!-- htmlmin:ignore -->';
++// Text whose first `<` that browsers read as the start of a tag leaves that tag, but no attribute value, open
++const reTagOpen = /^(?:[^<]|<(?![a-z!/?]))*<(?=[a-z!/?])(?!!--)(?:[^=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*$/i;
++
++// Whether a `<` or an unfinished tag name stands right before `pos`
++function splitsTag(text, pos) {
++  let start = pos;
++  while (start > 0 && !/[\s>]/.test(text.charAt(start - 1))) {
++    start--;
++  }
++  return /<(?:[a-z/!?]|$)/i.test(text.slice(start, pos));
++}
++
+ async function minifyHTML(value, options, partialMarkup) {
+   if (options.collapseWhitespace) {
+     value = collapseWhitespace(value, options, true, true);
+@@ -1110,7 +1123,11 @@ async function minifyHTML(value, options, partialMarkup) {
+   // so that we don't have to worry what's there.
+   // for all we care there might be
+   // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
+-  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1) {
++  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1, offset) {
++    // Without the comments, what stands around them would become one tag
++    if (splitsTag(value, offset) || splitsTag(value, offset + match.length - ignoreMarker.length) || reTagOpen.test(group1.slice(group1.lastIndexOf('>') + 1))) {
++      return match;
++    }
+     if (!uidIgnore) {
+       uidIgnore = uniqueId(value);
+       const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
+@@ -1541,6 +1558,13 @@ async function minifyHTML(value, options, partialMarkup) {
+       }
+       buffer.push(text);
+     },
++    // Markup that has to stay as it is
++    raw: function (text) {
++      optionalStartTag = '';
++      optionalEndTag = '';
++      hasChars = true;
++      buffer.push(text);
++    },
+     doctype: function (doctype) {
+       buffer.push(
+         options.useShortDoctype
+diff --git a/src/htmlparser.js b/src/htmlparser.js
+--- a/src/htmlparser.js
++++ b/src/htmlparser.js
+@@ -28,8 +28,6 @@
+ 
+ /* global ActiveXObject, DOMDocument */
+ 
+-import { replaceAsync } from './utils.js';
+-
+ class CaseInsensitiveSet extends Set {
+   has(str) {
+     return super.has(str.toLowerCase());
+@@ -37,13 +35,13 @@ class CaseInsensitiveSet extends Set {
+ }
+ 
+ // Regular Expressions for parsing tags and attributes
+-const singleAttrIdentifier = /([^\s"'<>/=]+)/;
++const singleAttrIdentifier = /([^ \t\n\f\r"'<>/=]+)/;
+ const singleAttrAssigns = [/=/];
+ const singleAttrValues = [
+   // attr value double quotes
+-  /"([^"]*)"+/.source,
++  /"([^"]*)"(?:"+(?=[\s/>]))?/.source,
+   // attr value, single quotes
+-  /'([^']*)'+/.source,
++  /'([^']*)'(?:'+(?=[\s/>]))?/.source,
+   // attr value, no quotes
+   /([^ \t\n\f\r"'`=<>]+)/.source,
+ ];
+@@ -60,9 +58,12 @@ const qnameCapture = (function () {
+   const ncname = '[' + letter + '_][' + letter + digit + '\\.\\-_' + combiningChar + extender + ']*';
+   return '((?:' + ncname + '\\:)?' + ncname + ')';
+ })();
+-const startTagOpen = new RegExp('^<' + qnameCapture);
+-const startTagClose = /^\s*(\/?)>/;
+-export const endTag = new RegExp('^<\\/' + qnameCapture + '[^>]*>');
++// Browsers end a tag name only at whitespace, a slash, or `>` (`<textarea@x>` is no `textarea`)
++const tagNameRest = '([^ \\t\\n\\f\\r/>]*)';
++const startTagOpen = new RegExp('^<' + qnameCapture + tagNameRest);
++const endTagOpen = new RegExp('^</' + qnameCapture + tagNameRest);
++const startTagClose = /^[ \t\n\f\r]*(\/?)>/;
++export const endTag = new RegExp('^<\\/' + qnameCapture + tagNameRest + '[^>]*>');
+ const doctype = /^<!DOCTYPE\s?[^>]+>/i;
+ 
+ let IS_REGEX_CAPTURING_BROKEN = false;
+@@ -96,6 +97,43 @@ const special = new CaseInsensitiveSet(['script', 'style']);
+ // oxfmt-ignore
+ const nonPhrasing = new CaseInsensitiveSet(['address', 'article', 'aside', 'base', 'blockquote', 'body', 'caption', 'col', 'colgroup', 'dd', 'details', 'dialog', 'div', 'dl', 'dt', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'header', 'hgroup', 'hr', 'html', 'legend', 'li', 'menuitem', 'meta', 'ol', 'optgroup', 'option', 'param', 'rp', 'rt', 'source', 'style', 'summary', 'tbody', 'td', 'tfoot', 'th', 'thead', 'title', 'tr', 'track', 'ul']);
+ 
++// Find the `>` that ends the tag at `pos` as browsers do, where only a quote right after a `=`
++// opens a value; returns -1 if the tag is never closed
++// https://html.spec.whatwg.org/multipage/parsing.html#before-attribute-name-state
++function findTagEnd(html, pos) {
++  function skip(pattern) {
++    while (pos < html.length && pattern.test(html.charAt(pos))) {
++      pos++;
++    }
++  }
++  pos += 2;
++  skip(/[^ \t\n\f\r/>]/);
++  while (pos < html.length) {
++    skip(/[ \t\n\f\r/]/);
++    if (html.charAt(pos) === '>') {
++      return pos;
++    }
++    // A name may start with a `=`
++    pos++;
++    skip(/[^ \t\n\f\r/>=]/);
++    skip(/[ \t\n\f\r]/);
++    if (html.charAt(pos) === '=') {
++      pos++;
++      skip(/[ \t\n\f\r]/);
++      const quote = html.charAt(pos);
++      if (/["']/.test(quote)) {
++        pos = html.indexOf(quote, pos + 1) + 1;
++        if (!pos) {
++          return -1;
++        }
++      } else {
++        skip(/[^ \t\n\f\r>]/);
++      }
++    }
++  }
++  return -1;
++}
++
+ const reCache = {};
+ 
+ function attrForHandler(handler) {
+@@ -124,7 +162,7 @@ function attrForHandler(handler) {
+     attrClauses.push('(?:' + pattern + ')');
+     pattern = '(?:' + attrClauses.join('|') + ')';
+   }
+-  return new RegExp('^\\s*' + pattern);
++  return new RegExp('^[ \\t\\n\\f\\r]*' + pattern);
+ }
+ 
+ function joinSingleAttrAssigns(handler) {
+@@ -157,24 +195,30 @@ export class HTMLParser {
+         let textEnd = html.indexOf('<');
+         if (textEnd === 0) {
+           // Comment:
+-          if (html.startsWith('<!--')) {
+-            const commentEnd = html.indexOf('-->');
+-
+-            if (commentEnd >= 0) {
+-              if (handler.comment) {
+-                await handler.comment(html.substring(4, commentEnd));
+-              }
+-              html = html.substring(commentEnd + 3);
+-              prevTag = '';
+-              continue;
++          const commentMatch = /^<!--(?:-?>|([\s\S]*?)--!?>)/.exec(html);
++          if (commentMatch) {
++            if (handler.comment) {
++              await handler.comment(commentMatch[1] || '');
+             }
++            html = html.substring(commentMatch[0].length);
++            prevTag = '';
++            continue;
+           }
+ 
+           // https://en.wikipedia.org/wiki/Conditional_comment#Downlevel-revealed_conditional_comment
+-          if (html.startsWith('<![')) {
++          if (/^<!\[/.test(html)) {
+             const conditionalEnd = html.indexOf(']>');
+ 
+             if (conditionalEnd >= 0) {
++              // Browsers end this at the first `>` (unless it's CDATA in SVG or MathML), so what follows must not go with it
++              const firstEnd = html.indexOf('>');
++              if (firstEnd < conditionalEnd) {
++                const keptEnd = /^<!\[CDATA\[/.test(html) ? conditionalEnd + 2 : firstEnd + 1;
++                keepAsWritten(html.substring(0, keptEnd));
++                html = html.substring(keptEnd);
++                prevTag = '';
++                continue;
++              }
+               if (handler.comment) {
+                 await handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
+               }
+@@ -196,11 +240,11 @@ export class HTMLParser {
+           }
+ 
+           // End tag:
+-          const endTagMatch = html.match(endTag);
++          const endTagMatch = matchEndTag(html);
+           if (endTagMatch) {
+-            html = html.substring(endTagMatch[0].length);
+-            await replaceAsync(endTagMatch[0], endTag, parseEndTag);
+-            prevTag = '/' + endTagMatch[1].toLowerCase();
++            html = endTagMatch.rest;
++            await parseEndTag(endTagMatch.tag, endTagMatch.tagName);
++            prevTag = '/' + endTagMatch.tagName.toLowerCase();
+             continue;
+           }
+ 
+@@ -215,6 +259,19 @@ export class HTMLParser {
+ 
+           // Treat `<` as text
+           if (handler.continueOnParseError) {
++            // Browsers read these as comments up to the next `>`
++            const bogusComment = /^<(?:\?|!(?!--|\[|doctype)|\/(?![a-z]))[^>]*>/i.exec(html);
++            if (bogusComment) {
++              keepAsWritten(bogusComment[0]);
++              html = html.substring(bogusComment[0].length);
++              prevTag = '';
++              continue;
++            }
++            // Changing what follows markup that is never closed or can't be parsed could turn it into tags
++            if (/^<[a-z!?/]/i.test(html)) {
++              keepRest();
++              continue;
++            }
+             textEnd = html.indexOf('<', 1);
+           }
+         }
+@@ -228,14 +285,19 @@ export class HTMLParser {
+           html = '';
+         }
+ 
++        // Without the node after it, which may be removed, this `<` could start a tag
++        if (/^<\s*$/.test(text)) {
++          text = '&lt;' + text.substring(1);
++        }
++
+         // next tag
+         let nextTagMatch = parseStartTag(html);
+         if (nextTagMatch) {
+           nextTag = nextTagMatch.tagName;
+         } else {
+-          nextTagMatch = html.match(endTag);
++          nextTagMatch = matchEndTag(html);
+           if (nextTagMatch) {
+-            nextTag = '/' + nextTagMatch[1];
++            nextTag = '/' + nextTagMatch.tagName;
+           } else {
+             nextTag = '';
+           }
+@@ -247,20 +309,24 @@ export class HTMLParser {
+         prevTag = '';
+       } else {
+         const stackedTag = lastTag.toLowerCase();
+-        const reStackedTag =
+-          reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
++        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('</' + stackedTag + '(?=[ \\t\\n\\f\\r/>])', 'i'));
++        const stackedTagEnd = html.search(reStackedTag);
+ 
+-        html = await replaceAsync(html, reStackedTag, async (_, text) => {
++        if (stackedTagEnd >= 0) {
++          const tagEnd = findTagEnd(html, stackedTagEnd);
++          if (tagEnd < 0) {
++            keepRest();
++            continue;
++          }
++          let text = html.substring(0, stackedTagEnd);
++          html = html.substring(tagEnd + 1);
+           if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
+             text = text.replace(/<!--([\s\S]*?)-->/g, '$1').replace(/<!\[CDATA\[([\s\S]*?)]]>/g, '$1');
+           }
+-
+           if (handler.chars) {
+             await handler.chars(text);
+           }
+-
+-          return '';
+-        });
++        }
+ 
+         await parseEndTag('</' + stackedTag + '>', stackedTag);
+       }
+@@ -275,11 +341,37 @@ export class HTMLParser {
+       await parseEndTag();
+     }
+ 
++    function keepAsWritten(text) {
++      if (handler.raw) {
++        handler.raw(text);
++      }
++    }
++
++    // Without end tags for what is open, as browsers take these as part of the unclosed markup, too
++    function keepRest() {
++      keepAsWritten(html);
++      html = '';
++      stack.length = 0;
++      lastTag = '';
++    }
++
++    function matchEndTag(input) {
++      const open = input.match(endTagOpen);
++      const end = open ? findTagEnd(input, 0) : -1;
++      if (end >= 0) {
++        return {
++          tag: input.slice(0, end + 1),
++          tagName: open[1] + open[2],
++          rest: input.slice(end + 1)
++        };
++      }
++    }
++
+     function parseStartTag(input) {
+       const start = input.match(startTagOpen);
+       if (start) {
+         const match = {
+-          tagName: start[1],
++          tagName: start[1] + start[2],
+           attrs: [],
+         };
+         input = input.slice(start[0].length);
