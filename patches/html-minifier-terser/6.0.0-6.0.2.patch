@@ -1,5 +1,4 @@
 diff --git a/src/htmlminifier.js b/src/htmlminifier.js
-index 87d29d5..84db42b 100644
 --- a/src/htmlminifier.js
 +++ b/src/htmlminifier.js
 @@ -7,15 +7,92 @@ var RelateUrl = require('relateurl');
@@ -630,7 +629,6 @@ index 87d29d5..84db42b 100644
        if (end < 0) {
          line += restoreIgnore(restoreCustom(results.shift()));
 diff --git a/src/htmlparser.js b/src/htmlparser.js
-index 382e2e7..4cfe81f 100644
 --- a/src/htmlparser.js
 +++ b/src/htmlparser.js
 @@ -31,20 +31,19 @@
@@ -804,7 +802,7 @@ index 382e2e7..4cfe81f 100644
              if (handler.doctype) {
                handler.doctype(doctypeMatch[0]);
              }
-@@ -176,18 +233,32 @@ class HTMLParser {
+@@ -176,18 +233,47 @@ class HTMLParser {
            }
  
            // End tag:
@@ -814,8 +812,11 @@ index 382e2e7..4cfe81f 100644
 -            html = html.substring(endTagMatch[0].length);
 -            await replaceAsync(endTagMatch[0], endTag, parseEndTag);
 -            prevTag = '/' + endTagMatch[1].toLowerCase();
-+            var malformed = fallbackTag.test(endTagMatch.tagName) && !/[ \t\n\f\r/>]/.test(endTagMatch.tag.charAt(2 + endTagMatch.tagName.length));
-+            if (keepFallbackRest(endTagMatch.tag.slice(2), malformed || openFallbacks.length && holdsFallback(endTagMatch.tagName))) {
++            // A placeholder starts with a tab that the source does not have
++            var restoreTag = handler.toSource || handler.fallbackSource;
++            var endTagSource = restoreTag ? restoreTag(endTagMatch.tag) : endTagMatch.tag;
++            var malformed = fallbackTag.test(endTagMatch.tagName) && !/[ \t\n\f\r/>]/.test(endTagSource.charAt(2 + endTagMatch.tagName.length));
++            if (keepFallbackRest(endTagMatch.tag.slice(2), malformed || openFallbacks.length && (holdsFallback(endTagMatch.tagName) || (/^p$/i.test(endTagMatch.tagName) && findTag(endTagMatch.tagName) < 0)))) {
 +              continue;
 +            }
 +            html = endTagMatch.rest;
@@ -831,17 +832,29 @@ index 382e2e7..4cfe81f 100644
            // Start tag:
            var startTagMatch = parseStartTag(html);
            if (startTagMatch) {
-+            if (keepFallbackRest(html.slice(0, html.length - startTagMatch.rest.length), false, true)) continue;
-             html = startTagMatch.rest;
++            if (keepFallbackRest(html.slice(0, html.length - startTagMatch.rest.length))) continue;
 +            startTagMatch.namespace = elementNamespace(startTagMatch.tagName);
-+            if (!startTagMatch.namespace && fallbackTag.test(startTagMatch.tagName)) {
++            // Browsers take an ignored fragment right after the tag name as part of that name
++            var restoreStart = handler.toSource || handler.fallbackSource;
++            if (restoreStart && fallbackTag.test(startTagMatch.tagName) &&
++              !/^[ \t\n\f\r/>]/.test(restoreStart(html.slice(startTagMatch.tagName.length + 1, html.length - startTagMatch.rest.length))) &&
++              keepFallbackRest(html, true)) {
++              continue;
++            }
++            if (startTagMatch.namespace && startTagMatch.unarySlash && fallbackTag.test(startTagMatch.tagName) &&
++              keepFallbackRest(html.slice(0, html.length - startTagMatch.rest.length), true)) {
++              continue;
++            }
+             html = startTagMatch.rest;
++            // The namespace is only an estimate, so protect these elements in foreign content, too
++            if (fallbackTag.test(startTagMatch.tagName)) {
 +              startTagMatch.unarySlash = '';
 +              openFallback(startTagMatch.tagName);
 +            }
              await handleStartTag(startTagMatch);
              prevTag = startTagMatch.tagName.toLowerCase();
              continue;
-@@ -195,10 +266,28 @@ class HTMLParser {
+@@ -195,10 +281,28 @@ class HTMLParser {
  
            // Treat `<` as text
            if (handler.continueOnParseError) {
@@ -870,7 +883,7 @@ index 382e2e7..4cfe81f 100644
          var text;
          if (textEnd >= 0) {
            text = html.substring(0, textEnd);
-@@ -209,15 +298,20 @@ class HTMLParser {
+@@ -209,15 +313,20 @@ class HTMLParser {
            html = '';
          }
  
@@ -893,17 +906,17 @@ index 382e2e7..4cfe81f 100644
            }
            else {
              nextTag = '';
-@@ -231,22 +325,28 @@ class HTMLParser {
+@@ -231,22 +340,28 @@ class HTMLParser {
        }
        else {
          var stackedTag = lastTag.toLowerCase();
 -        var reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
 +        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('</' + stackedTag + '(?=[ \\t\\n\\f\\r/>])', 'i'));
 +        const stackedTagEnd = html.search(reStackedTag);
-+
-+        const tagEnd = stackedTagEnd < 0 ? -1 : findTagEnd(html, stackedTagEnd);
  
 -        html = await replaceAsync(html, reStackedTag, async(_, text) => {
++        const tagEnd = stackedTagEnd < 0 ? -1 : findTagEnd(html, stackedTagEnd);
++
 +        if (tagEnd < 0 && handler.continueOnParseError) {
 +          keepRest();
 +          continue;
@@ -929,24 +942,24 @@ index 382e2e7..4cfe81f 100644
  
          await parseEndTag('</' + stackedTag + '>', stackedTag);
        }
-@@ -261,11 +361,102 @@ class HTMLParser {
+@@ -261,11 +376,106 @@ class HTMLParser {
        await parseEndTag();
      }
  
 +    // Where browsers end an open element within `markup`, they read what follows in another place
 +    // than this parser does, so that only the source is safe to write from there on
-+    function keepFallbackRest(markup, isClosed, onlyRestored) {
++    function keepFallbackRest(markup, isClosed) {
 +      if (!isClosed && !openFallbacks.length) return false;
 +      const restore = handler.toSource || handler.fallbackSource;
 +      const source = restore ? restore(markup) : markup;
-+      if (onlyRestored && source === markup) return false;
 +      var ended = isClosed || openFallbacks.some(function(tag) {
 +        return new RegExp('</' + tag + '[\\s/>]', 'i').test(source);
 +      });
 +      if (!ended || !handler.fallbackRest) {
 +        return false;
 +      }
-+      handler.fallbackRest(source === markup ? html : restore(html));
++      // With the comments around ignored markup, as these may stand anywhere once the element ended
++      handler.fallbackRest(restore ? restore(html) : html);
 +      html = '';
 +      stack.length = 0;
 +      lastTag = '';
@@ -1006,6 +1019,10 @@ index 382e2e7..4cfe81f 100644
 +
 +    // Without end tags for what is open, as browsers take these as part of the unclosed markup, too
 +    function keepRest() {
++      // With the comments around ignored markup, as these may keep an end tag apart
++      if (openFallbacks.length && keepFallbackRest(html, true)) {
++        return;
++      }
 +      keepAsWritten(html);
 +      html = '';
 +      stack.length = 0;
@@ -1033,7 +1050,7 @@ index 382e2e7..4cfe81f 100644
            attrs: []
          };
          input = input.slice(start[0].length);
-@@ -283,7 +474,7 @@ class HTMLParser {
+@@ -283,7 +493,7 @@ class HTMLParser {
      }
  
      async function closeIfFound(tagName) {
@@ -1042,16 +1059,18 @@ index 382e2e7..4cfe81f 100644
          await parseEndTag('', tagName);
          return true;
        }
-@@ -315,7 +506,7 @@ class HTMLParser {
+@@ -314,8 +524,8 @@ class HTMLParser {
+         }
        }
  
-       if (!handler.html5 && !inline(tagName)) {
+-      if (!handler.html5 && !inline(tagName)) {
 -        while (lastTag && inline(lastTag)) {
-+        while (lastTag && inline(lastTag) && !fallbackTag.test(lastTag)) {
++      if (!handler.html5 && !inline(tagName) && !fallbackTag.test(tagName)) {
++        while (lastTag && inline(lastTag) && !fallbackTag.test(lastTag) && !/^svg$/i.test(lastTag)) {
            await parseEndTag('', lastTag);
          }
        }
-@@ -382,7 +573,7 @@ class HTMLParser {
+@@ -382,7 +592,7 @@ class HTMLParser {
        });
  
        if (!unary) {
@@ -1060,7 +1079,7 @@ index 382e2e7..4cfe81f 100644
          lastTag = tagName;
          unarySlash = '';
        }
-@@ -467,6 +658,9 @@ exports.HTMLtoXML = function(html) {
+@@ -467,6 +677,9 @@ exports.HTMLtoXML = function(html) {
      comment: function(text) {
        results += '<!--' + text + '-->';
      },
