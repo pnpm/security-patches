@@ -1,0 +1,67 @@
+diff --git a/src/lib/options.js b/src/lib/options.js
+index 0dfcda9..81e6337 100644
+--- a/src/lib/options.js
++++ b/src/lib/options.js
+@@ -90,6 +90,32 @@ const pluginNamespacesHTML = {
+   })
+ };
+ 
++// SVGO writes CDATA sections as they are, so one that holds a `]]>` (from a style sheet’s
++// strings) is written as text instead
++const pluginCDATAEnd = {
++  name: 'escapeCDATAEnd',
++  fn: () => ({
++    cdata: {
++      enter: (/** @type {{type: string, value: string}} */ node) => {
++        if (node.value.includes(']]>')) {
++          node.type = 'text';
++        }
++      }
++    }
++  })
++};
++
++// The `<` of a `style` end tag in CSS, which only decoded escapes can have put there
++const RE_STYLE_END = /<(?=\/style[\s/>])/gi;
++
++// Minified CSS may hold what its escapes spelled, which must not end the `style` element;
++// `\3c ` reads as `<` in strings and URLs, where alone it can be (custom minifiers may return
++// other than strings)
++/** @param {string} css */
++function escapeStyleEnd(css) {
++  return typeof css === 'string' ? css.replace(RE_STYLE_END, '\\3c ') : css;
++}
++
+ /** @param {ProcessedOptions} options */
+ function shouldMinifyInnerHTML(options) {
+   return Boolean(
+@@ -739,9 +765,10 @@ const processOptions = (inputOptions, { getLightningCSS, getTerser, getSwc, getS
+         try {
+           return await cachedMinify(svgMinifyCache, svgKey, async () => {
+             const optimize = await getSvgo();
+-            const result = optimize(svgInput, removeNamespaces
+-              ? { ...svgoOptions, plugins: [...svgoOptions.plugins, pluginNamespacesHTML] }
+-              : svgoOptions);
++            const plugins = removeNamespaces
++              ? [...svgoOptions.plugins, pluginNamespacesHTML, pluginCDATAEnd]
++              : [...svgoOptions.plugins, pluginCDATAEnd];
++            const result = optimize(svgInput, { ...svgoOptions, plugins });
+             let data = result.data;
+             // The root’s declaration was added for SVGO, unless all of them go
+             if (removeNamespaces) {
+@@ -832,6 +859,15 @@ const processOptions = (inputOptions, { getLightningCSS, getTerser, getSwc, getS
+     }
+   }
+ 
++  // Only style sheets have no `type`; what is minified for attributes can’t end an element
++  const { minifyCSS } = options;
++  if (minifyCSS !== identity) {
++    options.minifyCSS = function (text, type, context) {
++      const css = minifyCSS.call(this, text, type, context);
++      return type === undefined ? Promise.resolve(css).then(escapeStyleEnd) : css;
++    };
++  }
++
+   return options;
+ };
+ 
