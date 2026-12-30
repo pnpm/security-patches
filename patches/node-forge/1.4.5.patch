@@ -1,0 +1,393 @@
+diff --git a/dist/forge.all.min.js b/dist/forge.all.min.js
+deleted file mode 100644
+diff --git a/dist/forge.all.min.js.map b/dist/forge.all.min.js.map
+deleted file mode 100644
+diff --git a/dist/forge.min.js b/dist/forge.min.js
+deleted file mode 100644
+diff --git a/dist/forge.min.js.map b/dist/forge.min.js.map
+deleted file mode 100644
+diff --git a/lib/http.js b/lib/http.js
+index 4faaa1d..099b646 100644
+--- a/lib/http.js
++++ b/lib/http.js
+@@ -34,6 +34,76 @@ var _hasOwn = function(obj, key) {
+   return Object.prototype.hasOwnProperty.call(obj, key);
+ };
+ 
++/**
++ * Normalizes a host name for comparisons: ASCII letters in lower case and
++ * without a trailing dot.
++ *
++ * @param name the host name.
++ *
++ * @return the normalized host name.
++ */
++var _normalizeHost = function(name) {
++  return name.replace(/[A-Z]/g, function(c) {
++    // toLowerCase would also map some non-ASCII characters to ASCII letters
++    return String.fromCharCode(c.charCodeAt(0) + 32);
++  }).replace(/\.$/, '');
++};
++
++/**
++ * Checks if a certificate was issued for the host of a URL.
++ *
++ * An IP address must be in the subjectAltName extension. Any other host is
++ * compared with the DNS names in that extension, or if there are none, with the
++ * subject's common name (RFC 6125 section 6.4.4). A DNS name may have a
++ * wildcard as its whole left-most label, which matches one label.
++ *
++ * @param cert the certificate.
++ * @param host the host name of the URL, from URL.hostname.
++ *
++ * @return true if the certificate is for the host, false if not.
++ */
++var _matchesHost = function(cert, host) {
++  // URL.hostname has brackets around IPv6 addresses, and normalizes any host
++  // that ends in a number to an IPv4 address
++  var isIp = /^\[.*\]$/.test(host) || /^\d+\.\d+\.\d+\.\d+$/.test(host);
++  var ip = isIp ? forge.util.bytesFromIP(host.replace(/^\[|\]$/g, '')) : null;
++  host = _normalizeHost(host);
++  var parent = host.indexOf('.') > 0 ? host.slice(host.indexOf('.')) : null;
++
++  var hasDnsName = false;
++  for(var i = 0; i < cert.extensions.length; ++i) {
++    // not the deprecated 2.5.29.7, which is also parsed as subjectAltName
++    if(cert.extensions[i].id !== '2.5.29.17') {
++      continue;
++    }
++    var altNames = cert.extensions[i].altNames || [];
++    for(var n = 0; n < altNames.length; ++n) {
++      var altName = altNames[n];
++      if(isIp) {
++        if(altName.type === 7 && ip !== null && altName.value === ip) {
++          return true;
++        }
++      } else if(altName.type === 2) {
++        hasDnsName = true;
++        var name = _normalizeHost(altName.value);
++        if(name === host ||
++          // '*.example.com' for 'www.example.com', but no '*.com'
++          (parent !== null && parent.indexOf('.', 1) !== -1 &&
++          name === '*' + parent)) {
++          return true;
++        }
++      }
++    }
++  }
++  if(isIp || hasDnsName) {
++    return false;
++  }
++
++  var cn = cert.subject.getField('CN');
++  return cn !== null && typeof cn.value === 'string' &&
++    _normalizeHost(cn.value) === host;
++};
++
+ /**
+  * Gets the local storage ID for the given client.
+  *
+@@ -497,24 +567,22 @@ http.createClient = function(options) {
+   _loadCookies(client);
+ 
+   /**
+-   * A default certificate verify function that checks a certificate common
+-   * name against the client's URL host.
++   * A default certificate verify function that checks that a certificate was
++   * issued for the client's URL host.
+    *
+    * @param c the TLS connection.
+    * @param verified true if cert is verified, otherwise alert number.
+    * @param depth the chain depth.
+    * @param certs the cert chain.
+    *
+-   * @return true if verified and the common name matches the host, error
++   * @return true if verified and the certificate matches the host, error
+    *         otherwise.
+    */
+   var _defaultCertificateVerify = function(c, verified, depth, certs) {
+     if(depth === 0 && verified === true) {
+-      // compare common name to url host
+-      var cn = certs[depth].subject.getField('CN');
+-      if(cn === null || client.url.hostname !== cn.value) {
++      if(!_matchesHost(certs[0], client.url.hostname)) {
+         verified = {
+-          message: 'Certificate common name does not match url host.'
++          message: 'Certificate name does not match url host.'
+         };
+       }
+     }
+diff --git a/lib/util.js b/lib/util.js
+index fdb2b7e..f248c45 100644
+--- a/lib/util.js
++++ b/lib/util.js
+@@ -1633,7 +1633,8 @@ util.decode64 = function(input) {
+     enc3 = _base64Idx[input.charCodeAt(i++) - 43];
+     enc4 = _base64Idx[input.charCodeAt(i++) - 43];
+ 
+-    output += String.fromCharCode((enc1 << 2) | (enc2 >> 4));
++    // a misplaced '=' has index 64, so keep the result within a byte
++    output += String.fromCharCode(((enc1 << 2) | (enc2 >> 4)) & 0xFF);
+     if(enc3 !== 64) {
+       // decoded at least 2 bytes
+       output += String.fromCharCode(((enc2 & 15) << 4) | (enc3 >> 2));
+diff --git a/lib/x509.js b/lib/x509.js
+index 5aecd5a..a9894dc 100644
+--- a/lib/x509.js
++++ b/lib/x509.js
+@@ -502,12 +502,17 @@ var certificationRequestValidator = {
+  */
+ pki.RDNAttributesAsArray = function(rdn, md) {
+   var rval = [];
++  // number of attributes in each RelativeDistinguishedName; not enumerable, so
++  // that the array otherwise stays the same for applications
++  var sizes = [];
++  Object.defineProperty(rval, '_rdnSizes', {value: sizes});
+ 
+   // each value in 'rdn' in is a SET of RelativeDistinguishedName
+   var set, attr, obj;
+   for(var si = 0; si < rdn.value.length; ++si) {
+     // get the RelativeDistinguishedName set
+     set = rdn.value[si];
++    sizes.push(set.value.length);
+ 
+     // each value in the SET is an AttributeTypeAndValue sequence
+     // containing first a type (an OID) and second a value (defined by
+@@ -1054,7 +1059,9 @@ pki.createCertificate = function() {
+   cert.setSubject = function(attrs, uniqueId) {
+     // set new attributes, clear hash
+     _fillMissingFields(attrs);
+-    cert.subject.attributes = attrs;
++    // setSubject writes one RDN per attribute. Leave the parsed grouping
++    // on the original array for any certificate still using it.
++    cert.subject.attributes = attrs._rdnSizes ? attrs.slice() : attrs;
+     delete cert.subject.uniqueId;
+     if(uniqueId) {
+       // TODO: support arbitrary bit length ids
+@@ -1959,6 +1966,19 @@ pki.createCertificationRequest = function() {
+   return csr;
+ };
+ 
++/**
++ * Returns true if a name has a character above 0xFF. Only the low byte of such
++ * a character is written to DER, which can turn a name into another one, so
++ * the name must be encoded first.
++ *
++ * @param value the name.
++ *
++ * @return true if a character is above 0xFF, false if not.
++ */
++function _hasWideCharacter(value) {
++  return typeof value === 'string' && /[\u0100-\uffff]/.test(value);
++}
++
+ /**
+  * Converts an X.509 subject or issuer to an ASN.1 RDNSequence.
+  *
+@@ -1988,6 +2008,11 @@ function _dnToAsn1(obj) {
+       }
+       // FIXME: handle more encodings
+     }
++    // other types have one byte per character
++    if(valueTagClass !== asn1.Type.BMPSTRING && _hasWideCharacter(value)) {
++      valueTagClass = asn1.Type.UTF8;
++      value = forge.util.encodeUtf8(value);
++    }
+ 
+     // create a RelativeDistinguishedName set
+     // each value in the set is an AttributeTypeAndValue first
+@@ -2290,6 +2315,8 @@ function _fillMissingExtensionFields(e, options) {
+           // deprecated ... convert value to OID
+           value = asn1.oidToDer(value).getBytes();
+         }
++      } else if(_hasWideCharacter(value)) {
++        value = forge.util.encodeUtf8(value);
+       }
+       e.value.value.push(asn1.create(
+         asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
+@@ -2372,6 +2399,8 @@ function _fillMissingExtensionFields(e, options) {
+           // deprecated ... convert value to OID
+           value = asn1.oidToDer(value).getBytes();
+         }
++      } else if(_hasWideCharacter(value)) {
++        value = forge.util.encodeUtf8(value);
+       }
+       fullNameGeneralNames.value.push(asn1.create(
+         asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
+@@ -3041,8 +3070,8 @@ function _prepareSubtrees(subtrees) {
+           st.host = subtree.value.toLowerCase();
+           break;
+         case 4:
+-          st.attributes = _canonicalAttributes(subtree.attributes);
+-          st.supported = (st.attributes !== null);
++          st.rdns = _canonicalRdns(subtree.attributes);
++          st.supported = (st.rdns !== null);
+           break;
+         case 7:
+           st.value = subtree.value;
+@@ -3137,33 +3166,91 @@ function _decodeAttributeValue(value, type) {
+  *
+  * @param attrs the attributes.
+  *
+- * @return an array of {type, value} or null if a value can't be decoded.
++ * @return an array with an object for each RelativeDistinguishedName, that has
++ *           an object with each attribute as a key as 'attributes' and the
++ *           number of these keys as 'size', or null if a value can't be
++ *           decoded or is not a string, or if an RDN has no attributes.
+  */
+-function _canonicalAttributes(attrs) {
++function _canonicalRdns(attrs) {
++  // attributes that were not parsed are written as one RDN each
++  var sizes = attrs._rdnSizes || [];
++  var total = 0;
++  var empty = false;
++  var i;
++  for(i = 0; i < sizes.length; ++i) {
++    total += sizes[i];
++    empty = empty || sizes[i] === 0;
++  }
++  if(total !== attrs.length) {
++    sizes = null;
++  } else if(empty) {
++    // RFC 5280 4.1.2.4: an RDN has at least one attribute
++    return null;
++  }
++
+   var rval = [];
+-  for(var i = 0; i < attrs.length; ++i) {
++  var rdn = null;
++  // number of attributes left in the current RDN
++  var left = 0;
++  for(i = 0; i < attrs.length; ++i) {
+     var value = attrs[i].value;
+-    if(typeof value === 'string') {
+-      value = _decodeAttributeValue(value, attrs[i].valueTagClass);
+-      if(value === null) {
+-        return null;
+-      }
+-      value = value.replace(/[ \t\n\v\f\r]+/g, ' ');
+-      if(value.charAt(0) === ' ') {
+-        value = value.substr(1);
+-      }
+-      if(value.charAt(value.length - 1) === ' ') {
+-        value = value.substr(0, value.length - 1);
+-      }
+-      value = value.replace(/[A-Z]+/g, function(s) {
+-        return s.toLowerCase();
+-      });
++    if(typeof value !== 'string') {
++      return null;
++    }
++    value = _decodeAttributeValue(value, attrs[i].valueTagClass);
++    if(value === null) {
++      return null;
++    }
++    value = value.replace(/[ \t\n\v\f\r]+/g, ' ');
++    if(value.charAt(0) === ' ') {
++      value = value.substr(1);
++    }
++    if(value.charAt(value.length - 1) === ' ') {
++      value = value.substr(0, value.length - 1);
++    }
++    value = value.replace(/[A-Z]+/g, function(s) {
++      return s.toLowerCase();
++    });
++    if(left === 0) {
++      left = sizes ? sizes[rval.length] : 1;
++      rdn = {attributes: {}, size: 0};
++      rval.push(rdn);
++    }
++    --left;
++    // unique, since there is no '=' in an OID
++    var key = attrs[i].type + '=' + value;
++    if(rdn.attributes[key] !== true) {
++      rdn.attributes[key] = true;
++      ++rdn.size;
+     }
+-    rval.push({type: attrs[i].type, value: value});
+   }
+   return rval;
+ }
+ 
++/**
++ * Returns true if a RelativeDistinguishedName matches one of a name constraint
++ * base. Both must have the same attributes, in any order (RFC 5280 7.1). For
++ * an excluded subtree, the name may have more attributes, which can only
++ * exclude more names.
++ *
++ * @param rdn the RDN of the name from _canonicalRdns.
++ * @param base the RDN of the base from _canonicalRdns.
++ * @param excluded true if the base is of an excluded subtree.
++ *
++ * @return true if the RDN matches.
++ */
++function _rdnMatches(rdn, base, excluded) {
++  if(!excluded && rdn.size !== base.size) {
++    return false;
++  }
++  for(var key in base.attributes) {
++    if(rdn.attributes[key] !== true) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ /**
+  * Returns true if a commonName value looks like a host name: letters,
+  * digits, '_', and '-' and '.' only inside labels, with at least two
+@@ -3314,8 +3401,8 @@ function _addConstrainedName(names, type, value) {
+       break;
+     case 4:
+       if(forge.util.isArray(value)) {
+-        name.attributes = _canonicalAttributes(value);
+-        ok = (name.attributes !== null);
++        name.rdns = _canonicalRdns(value);
++        ok = (name.rdns !== null);
+       }
+       break;
+     case 6:
+@@ -3408,10 +3495,11 @@ function _hostMatchesConstraint(host, base) {
+  *
+  * @param name the name from _getConstrainedNames.
+  * @param subtree the subtree from _prepareSubtrees.
++ * @param [excluded] true if it is an excluded subtree.
+  *
+  * @return true if the name is within the subtree, false if not.
+  */
+-function _nameMatchesConstraint(name, subtree) {
++function _nameMatchesConstraint(name, subtree, excluded) {
+   var value = _trimHost(name.host);
+   var base = _trimHost(subtree.host);
+   var i;
+@@ -3438,15 +3526,14 @@ function _nameMatchesConstraint(name, subtree) {
+       // uniformResourceIdentifier: constraint applies to the host part
+       return value !== null && _hostMatchesConstraint(value, base);
+     case 4:
+-      // directoryName: base must be a prefix of the name
+-      var battrs = subtree.attributes;
+-      var attrs = name.attributes;
+-      if(battrs.length > attrs.length) {
++      // directoryName: the RDNs of the base must be a prefix of the name's
++      var brdns = subtree.rdns;
++      var rdns = name.rdns;
++      if(brdns.length > rdns.length) {
+         return false;
+       }
+-      for(i = 0; i < battrs.length; ++i) {
+-        if(battrs[i].type !== attrs[i].type ||
+-          battrs[i].value !== attrs[i].value) {
++      for(i = 0; i < brdns.length; ++i) {
++        if(!_rdnMatches(rdns[i], brdns[i], excluded)) {
+           return false;
+         }
+       }
+@@ -3626,7 +3713,7 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+       for(n = 0; n < nc.excluded.length; ++n) {
+         subtree = nc.excluded[n];
+         if(subtree.type === name.type &&
+-          (_nameMatchesConstraint(name, subtree) ||
++          (_nameMatchesConstraint(name, subtree, true) ||
+           _wildcardMatchesConstraint(name, subtree))) {
+           return {
+             message: 'Certificate subject name is excluded by a name ' +

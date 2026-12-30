@@ -1,0 +1,540 @@
+diff --git a/dist/forge.all.min.js b/dist/forge.all.min.js
+deleted file mode 100644
+diff --git a/dist/forge.all.min.js.map b/dist/forge.all.min.js.map
+deleted file mode 100644
+diff --git a/dist/forge.min.js b/dist/forge.min.js
+deleted file mode 100644
+diff --git a/dist/forge.min.js.map b/dist/forge.min.js.map
+deleted file mode 100644
+diff --git a/lib/aesCipherSuites.js b/lib/aesCipherSuites.js
+index fed60f3..b71b81f 100644
+--- a/lib/aesCipherSuites.js
++++ b/lib/aesCipherSuites.js
+@@ -210,6 +210,10 @@ function decrypt_aes_cbc_sha1(record, s) {
+   } else {
+     // TLS 1.1+ use an explicit IV every time to protect against CBC attacks
+     // that is appended to the record fragment
++    if(record.fragment.length() < 16) {
++      // too short to hold the IV, fail like any other bad record
++      return false;
++    }
+     iv = record.fragment.getBytes(16);
+   }
+ 
+diff --git a/lib/form.js b/lib/form.js
+index 4d7843a..325c036 100644
+--- a/lib/form.js
++++ b/lib/form.js
+@@ -46,6 +46,19 @@ var _parseName = function(name) {
+   return rval;
+ };
+ 
++/**
++ * Checks for an own property, so field names can't reach properties
++ * inherited from Object.prototype.
++ *
++ * @param obj the object.
++ * @param key the property name.
++ *
++ * @return true if obj has its own property key.
++ */
++var _hasOwn = function(obj, key) {
++  return Object.prototype.hasOwnProperty.call(obj, key);
++};
++
+ /**
+  * Adds a field from the given form to the given object.
+  *
+@@ -80,10 +93,16 @@ var _addField = function(obj, names, value, dict) {
+   // iterate over object property names until value is set
+   $.each(names, function(n, name) {
+     // do dictionary name replacement
+-    if(dict && name.length !== 0 && name in dict) {
++    if(dict && name.length !== 0 && _hasOwn(dict, name)) {
+        name = dict[name];
+     }
+ 
++    // ignore the rest of a field that would reach Object.prototype, or
++    // properties inherited by a value that was already set, such as a string
++    if(name === '__proto__' || typeof obj !== 'object') {
++      return false;
++    }
++
+     // blank name indicates appending to an array, set name to
+     // new last index of array
+     if(name.length === 0) {
+@@ -91,7 +110,7 @@ var _addField = function(obj, names, value, dict) {
+     }
+ 
+     // value already exists, append value
+-    if(obj[name]) {
++    if(_hasOwn(obj, name) && obj[name]) {
+       // last name in the field
+       if(n == names.length - 1) {
+         // more than one value, so convert into an array
+diff --git a/lib/tls.js b/lib/tls.js
+index fadfd64..e74e0e3 100644
+--- a/lib/tls.js
++++ b/lib/tls.js
+@@ -4119,8 +4119,10 @@ tls.createConnection = function(options) {
+    * @param clearFail true to clear the fail flag (default: true).
+    */
+   c.close = function(clearFail) {
+-    // save session if connection didn't fail
+-    if(!c.fail && c.sessionCache && c.session) {
++    // save session if connection didn't fail and its handshake completed
++    // (RFC 5246 7.4.1.2)
++    if(!c.fail && c.sessionCache && c.session &&
++      !c.handshaking && c.handshakes > 0) {
+       // only need to preserve session ID, version, and security params
+       var session = {
+         id: c.session.id,
+diff --git a/lib/util.js b/lib/util.js
+index db2341a..724e4ba 100644
+--- a/lib/util.js
++++ b/lib/util.js
+@@ -1630,7 +1630,8 @@ util.decode64 = function(input) {
+     enc3 = _base64Idx[input.charCodeAt(i++) - 43];
+     enc4 = _base64Idx[input.charCodeAt(i++) - 43];
+ 
+-    output += String.fromCharCode((enc1 << 2) | (enc2 >> 4));
++    // a misplaced '=' has index 64, so keep the result within a byte
++    output += String.fromCharCode(((enc1 << 2) | (enc2 >> 4)) & 0xFF);
+     if(enc3 !== 64) {
+       // decoded at least 2 bytes
+       output += String.fromCharCode(((enc2 & 15) << 4) | (enc3 >> 2));
+diff --git a/lib/cipherModes.js b/lib/cipherModes.js
+index 339915c..363ca85 100644
+--- a/lib/cipherModes.js
++++ b/lib/cipherModes.js
+@@ -526,21 +526,24 @@ modes.gcm = function(options) {
+ };
+ 
+ modes.gcm.prototype.start = function(options) {
+-  if(!('iv' in options)) {
++  // ensure IV is a byte buffer; NIST SP-800-38D 5.2.1.1 requires at least
++  // one bit, and an empty IV reveals the hash subkey
++  var iv = toGcmBuffer(options.iv);
++  if(iv === null || iv.length() === 0) {
+     throw new Error('Invalid IV parameter.');
+   }
+-  // ensure IV is a byte buffer
+-  var iv = forge.util.createBuffer(options.iv);
+ 
+   // no ciphered data processed yet
+   this._cipherLength = 0;
+ 
+   // default additional data is none
+-  var additionalData;
+-  if('additionalData' in options) {
+-    additionalData = forge.util.createBuffer(options.additionalData);
+-  } else {
+-    additionalData = forge.util.createBuffer();
++  var additionalData = forge.util.createBuffer();
++  if(options.additionalData !== undefined &&
++    options.additionalData !== null) {
++    additionalData = toGcmBuffer(options.additionalData);
++    if(additionalData === null) {
++      throw new Error('Invalid additional data parameter.');
++    }
+   }
+ 
+   // default tag length is 128 bits
+@@ -988,6 +991,25 @@ function transformIV(iv, blockSize) {
+   return iv;
+ }
+ 
++/**
++ * Converts a GCM IV or additional data value into a byte buffer.
++ *
++ * @param value a binary-encoded string, an ArrayBuffer, a typed array or
++ *          Buffer, or a byte buffer.
++ *
++ * @return the byte buffer, or null if the value has another type (which
++ *           createBuffer() would read as empty).
++ */
++function toGcmBuffer(value) {
++  if(typeof value === 'string' || forge.util.isArrayBuffer(value) ||
++    forge.util.isArrayBufferView(value) ||
++    (typeof value === 'object' && value !== null &&
++    typeof value.data === 'string' && typeof value.read === 'number')) {
++    return forge.util.createBuffer(value);
++  }
++  return null;
++}
++
+ function inc32(block) {
+   // increment last 32 bits of block only
+   block[block.length - 1] = (block[block.length - 1] + 1) & 0xFFFFFFFF;
+diff --git a/lib/x509.js b/lib/x509.js
+index 5dce82d..5069c0f 100644
+--- a/lib/x509.js
++++ b/lib/x509.js
+@@ -183,6 +183,7 @@ var x509CertificateValidator = {
+       tagClass: asn1.Class.UNIVERSAL,
+       type: asn1.Type.SEQUENCE,
+       constructed: true,
++      captureAsn1: 'certinfoSignatureAlgorithm',
+       value: [{
+         name: 'Certificate.TBSCertificate.signature.algorithm',
+         tagClass: asn1.Class.UNIVERSAL,
+@@ -689,6 +690,29 @@ var _readSignatureParameters = function(oid, obj, fillDefaults) {
+   return params;
+ };
+ 
++/**
++ * Gets the bytes that a signature covers, for a TBSCertificate or a
++ * CertificationRequestInfo. These are the bytes the object was parsed from. If
++ * it was created or changed by an application, it is converted to DER.
++ *
++ * @param obj the ASN.1 object.
++ *
++ * @return the bytes as a binary-encoded string.
++ */
++var _getSignedBytes = function(obj) {
++  var der = asn1.toDer(obj).getBytes();
++  var received = obj.receivedBytes;
++  if(received === undefined || received === der) {
++    return der;
++  }
++  // the received bytes were not DER, or the object was changed since
++  var original = asn1.fromDer(received, {
++    strict: false,
++    decodeBitStrings: false
++  });
++  return asn1.toDer(original).getBytes() === der ? received : der;
++};
++
+ /**
+  * Converts an X.509 certificate from PEM format.
+  *
+@@ -918,6 +942,9 @@ pki.createCertificate = function() {
+   cert.signature = null;
+   cert.siginfo = {};
+   cert.siginfo.algorithmOid = null;
++  // true if a parsed certificate has different signature algorithms in its
++  // signatureAlgorithm and signature fields; its signature is not valid
++  cert.siginfo.algorithmsDiffer = false;
+   cert.validity = {};
+   cert.validity.notBefore = new Date();
+   cert.validity.notAfter = new Date();
+@@ -1041,6 +1068,7 @@ pki.createCertificate = function() {
+       throw error;
+     }
+     cert.signatureOid = cert.siginfo.algorithmOid = algorithmOid;
++    cert.siginfo.algorithmsDiffer = false;
+ 
+     // get TBSCertificate, convert to DER
+     cert.tbsCertificate = pki.getTBSCertificate(cert);
+@@ -1074,6 +1102,10 @@ pki.createCertificate = function() {
+       throw error;
+     }
+ 
++    if(child.siginfo && child.siginfo.algorithmsDiffer) {
++      return false;
++    }
++
+     var md = child.md;
+     if(md === null) {
+       // check signature OID for supported signature types
+@@ -1107,10 +1139,9 @@ pki.createCertificate = function() {
+         throw error;
+       }
+ 
+-      // produce DER formatted TBSCertificate and digest it
++      // digest the TBSCertificate, as it was received if it was parsed
+       var tbsCertificate = child.tbsCertificate || pki.getTBSCertificate(child);
+-      var bytes = asn1.toDer(tbsCertificate);
+-      md.update(bytes.getBytes());
++      md.update(_getSignedBytes(tbsCertificate));
+     }
+ 
+     if(md !== null) {
+@@ -1301,6 +1332,11 @@ pki.certificateFromAsn1 = function(obj, computeHash) {
+   cert.siginfo.algorithmOid = forge.asn1.derToOid(capture.certinfoSignatureOid);
+   cert.siginfo.parameters = _readSignatureParameters(cert.siginfo.algorithmOid,
+     capture.certinfoSignatureParams, false);
++  // RFC 5280 4.1.1.2: both fields must contain the same algorithm identifier;
++  // only the one in the TBSCertificate is signed
++  cert.siginfo.algorithmsDiffer =
++    _getSignedBytes(capture.certinfoSignatureAlgorithm) !==
++    _getSignedBytes(obj.value[1]);
+   cert.signature = capture.certSignature;
+ 
+   var validity = [];
+@@ -1365,9 +1401,8 @@ pki.certificateFromAsn1 = function(obj, computeHash) {
+       throw error;
+     }
+ 
+-    // produce DER formatted TBSCertificate and digest it
+-    var bytes = asn1.toDer(cert.tbsCertificate);
+-    cert.md.update(bytes.getBytes());
++    // digest the received TBSCertificate
++    cert.md.update(_getSignedBytes(cert.tbsCertificate));
+   }
+ 
+   // handle issuer, build issuer message digest
+@@ -1713,9 +1748,8 @@ pki.certificationRequestFromAsn1 = function(obj, computeHash) {
+       throw error;
+     }
+ 
+-    // produce DER formatted CertificationRequestInfo and digest it
+-    var bytes = asn1.toDer(csr.certificationRequestInfo);
+-    csr.md.update(bytes.getBytes());
++    // digest the received CertificationRequestInfo
++    csr.md.update(_getSignedBytes(csr.certificationRequestInfo));
+   }
+ 
+   // handle subject, build subject message digest
+@@ -1884,11 +1918,11 @@ pki.createCertificationRequest = function() {
+         throw error;
+       }
+ 
+-      // produce DER formatted CertificationRequestInfo and digest it
++      // digest the CertificationRequestInfo, as it was received if it was
++      // parsed
+       var cri = csr.certificationRequestInfo ||
+         pki.getCertificationRequestInfo(csr);
+-      var bytes = asn1.toDer(cri);
+-      md.update(bytes.getBytes());
++      md.update(_getSignedBytes(cri));
+     }
+ 
+     if(md !== null) {
+@@ -1945,6 +1979,19 @@ pki.createCertificationRequest = function() {
+   return csr;
+ };
+ 
++/**
++ * Returns true if a name has a character above 0xFF. Only the low byte of such
++ * a character is written to DER, which can turn a name into another one, so
++ * the name must be encoded first.
++ *
++ * @param value the name.
++ *
++ * @return true if a character is above 0xFF, false if not.
++ */
++function _hasWideCharacter(value) {
++  return typeof value === 'string' && /[\u0100-\uffff]/.test(value);
++}
++
+ /**
+  * Converts an X.509 subject or issuer to an ASN.1 RDNSequence.
+  *
+@@ -1974,6 +2021,11 @@ function _dnToAsn1(obj) {
+       }
+       // FIXME: handle more encodings
+     }
++    // other types have one byte per character
++    if(valueTagClass !== asn1.Type.BMPSTRING && _hasWideCharacter(value)) {
++      valueTagClass = asn1.Type.UTF8;
++      value = forge.util.encodeUtf8(value);
++    }
+ 
+     // create a RelativeDistinguishedName set
+     // each value in the set is an AttributeTypeAndValue first
+@@ -2276,6 +2328,8 @@ function _fillMissingExtensionFields(e, options) {
+           // deprecated ... convert value to OID
+           value = asn1.oidToDer(value);
+         }
++      } else if(_hasWideCharacter(value)) {
++        value = forge.util.encodeUtf8(value);
+       }
+       e.value.value.push(asn1.create(
+         asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
+@@ -2358,6 +2412,8 @@ function _fillMissingExtensionFields(e, options) {
+           // deprecated ... convert value to OID
+           value = asn1.oidToDer(value);
+         }
++      } else if(_hasWideCharacter(value)) {
++        value = forge.util.encodeUtf8(value);
+       }
+       fullNameGeneralNames.value.push(asn1.create(
+         asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
+@@ -2945,6 +3001,44 @@ pki.certificateError = {
+   unknown_ca: 'forge.pki.UnknownCertificateAuthority'
+ };
+ 
++/**
++ * Checks that a certificate from the CA store, which is not in the chain, may
++ * issue the last certificate in the chain. Missing extensions are accepted
++ * (RFC 5280 6.2 leaves the checks of a trust anchor to the implementation).
++ *
++ * @param issuer the certificate from the CA store.
++ * @param certs the certificate chain.
++ * @param depth the depth of the last certificate in the chain.
++ *
++ * @return null if the issuer is acceptable, an error if not.
++ */
++function _checkStoreIssuer(issuer, certs, depth) {
++  var message = null;
++  // by id, as deprecated OIDs are also named 'basicConstraints'
++  var bcExt = issuer.getExtension({id: '2.5.29.19'});
++  var keyUsageExt = issuer.getExtension({id: '2.5.29.15'});
++  if((bcExt !== null && !bcExt.cA) ||
++    (keyUsageExt !== null && !keyUsageExt.keyCertSign)) {
++    message = 'Certificate issuer in the CA store is not a CA.';
++  } else if(bcExt !== null && 'pathLenConstraint' in bcExt) {
++    // self-issued certificates don't count (RFC 5280 4.2.1.9)
++    var pathLen = 0;
++    for(var i = 1; i <= depth; ++i) {
++      if(!certs[i].isIssuer(certs[i])) {
++        ++pathLen;
++      }
++    }
++    if(pathLen > bcExt.pathLenConstraint) {
++      message =
++        'Certificate basicConstraints pathLenConstraint violated.';
++    }
++  }
++  return message === null ? null : {
++    message: message,
++    error: pki.certificateError.bad_certificate
++  };
++}
++
+ /**
+  * Verifies a certificate chain against the given Certificate Authority store
+  * with an optional custom verify callback.
+@@ -3130,10 +3224,13 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+   var first = true;
+   var error = null;
+   var depth = 0;
++  // not passed to the verify callback, which could change it
++  var issuerCerts = chain.slice(0);
+   do {
+     var cert = chain.shift();
+     var parent = null;
+     var selfSigned = false;
++    var issuerError = null;
+ 
+     if(validityCheckDate) {
+       // 1. check valid time
+@@ -3171,17 +3268,23 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+         // where an old intermediate certificate seems to have a matching parent
+         // but none of the parents actually verify ... but the intermediate
+         // is in the CA and it should pass this check; needs investigation
+-        var parents = parent;
+-        if(!forge.util.isArray(parents)) {
+-          parents = [parents];
+-        }
++        // copy the CA store's array so that shift() below does not remove
++        // certificates from the store
++        var parents = forge.util.isArray(parent) ? parent.slice() : [parent];
+ 
+         // try to verify with each possible parent (typically only one)
+         var verified = false;
+-        while(!verified && parents.length > 0) {
+-          parent = parents.shift();
++        while((!verified || issuerError) && parents.length > 0) {
++          var candidate = parents.shift();
+           try {
+-            verified = parent.verify(cert);
++            if(candidate.verify(cert)) {
++              verified = true;
++              parent = candidate;
++              // an issuer from the CA store is not checked as part of the
++              // chain below
++              issuerError = (chain.length === 0 && !selfSigned) ?
++                _checkStoreIssuer(candidate, issuerCerts, depth) : null;
++            }
+           } catch(ex) {
+             // failure to verify, don't care why, try next one
+           }
+@@ -3293,6 +3396,12 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+       }
+     }
+ 
++    // report a problem with the issuer from the CA store, unless cert is
++    // trusted itself
++    if(error === null && issuerError && !caStore.hasCertificate(cert)) {
++      error = issuerError;
++    }
++
+     // call application callback
+     var vfd = (error === null) ? true : error.error;
+     var ret = options.verify ? options.verify(vfd, depth, certs) : vfd;
+diff --git a/lib/rsa.js b/lib/rsa.js
+index 7c67917..f4a059d 100644
+--- a/lib/rsa.js
++++ b/lib/rsa.js
+@@ -600,6 +600,20 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+     bits = parseInt(bits, 10);
+   }
+   bits = bits || 2048;
++  // small or non-integer sizes can loop forever looking for primes
++  if(typeof bits !== 'number' || !isFinite(bits) || bits < 256 ||
++    Math.floor(bits) !== bits) {
++    throw new Error('Invalid RSA modulus size; it must be an integer of ' +
++      'at least 256 bits.');
++  }
++
++  // RFC 8017 3.1: e is an odd integer >= 3; an even e never yields a key
++  // (key generation loops forever), other values yield invalid keys
++  e = e || 65537;
++  if(typeof e !== 'number' || e < 3 || e > 0xffffffff || e % 2 !== 1) {
++    throw new Error('Invalid RSA public exponent; it must be an odd ' +
++      'integer from 3 to 2^32 - 1.');
++  }
+ 
+   // create prng with api that matches BigInteger secure random
+   options = options || {};
+@@ -624,7 +638,7 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+       state: 0,
+       bits: bits,
+       rng: rng,
+-      eInt: e || 65537,
++      eInt: e,
+       e: new BigInteger(null),
+       p: null,
+       q: null,
+@@ -634,7 +648,8 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+       num: null,
+       keys: null
+     };
+-    rval.e.fromInt(rval.eInt);
++    // fromInt() is only correct for values below one digit (DV, >= 2^26)
++    rval.e.fromString(e.toString(16), 16);
+   } else {
+     throw new Error('Invalid key generation algorithm: ' + algorithm);
+   }
+diff --git a/lib/asn1.js b/lib/asn1.js
+index e0fea0e08..e2c7ea3e6 100644
+--- a/lib/asn1.js
++++ b/lib/asn1.js
+@@ -462,6 +462,9 @@ function _fromDer(bytes, remaining, depth, options) {
+   // temporary storage for consumption calculations
+   var start;
+ 
++  // where this object starts
++  var objectStart = bytes.read;
++
+   // minimum length for ASN.1 DER structure is 2
+   _checkBufferLength(bytes, remaining, 2);
+ 
+@@ -623,8 +626,23 @@ function _fromDer(bytes, remaining, depth, options) {
+     bitStringContents: bitStringContents
+   };
+ 
+-  // create and return asn1 object
+-  return asn1.create(tagClass, type, constructed, value, asn1Options);
++  // create asn1 object
++  var obj = asn1.create(tagClass, type, constructed, value, asn1Options);
++
++  // keep the received bytes of a SEQUENCE, since a signature covers them and
++  // toDer may encode the object in another way (not enumerable, so objects
++  // look and compare the same)
++  if(constructed && tagClass === asn1.Class.UNIVERSAL &&
++    type === asn1.Type.SEQUENCE) {
++    var objectEnd = bytes.read;
++    bytes.read = objectStart;
++    Object.defineProperty(obj, 'receivedBytes', {
++      value: bytes.bytes(objectEnd - objectStart)
++    });
++    bytes.read = objectEnd;
++  }
++
++  return obj;
+ }
+ 
+ /**

@@ -1,0 +1,498 @@
+diff --git a/lib/bridge.js b/lib/bridge.js
+index a1d973a..ac44506 100644
+--- a/lib/bridge.js
++++ b/lib/bridge.js
+@@ -70,6 +70,17 @@ const errorsList = [
+ 
+ const OPNA = 'Operation not allowed on contextified object.';
+ 
++// SECURITY (GHSA-j89j-5m6r-cr2q): cache THIS realm's global object at module
++// init. bridge.js is loaded in both the host and the sandbox realm, so this
++// constant resolves to the host global in the host copy and the sandbox global
++// in the sandbox copy. Each bridge publishes it (as `result.global`) so the
++// OTHER bridge can recognise — and refuse to deliver — the other realm's
++// global object across the boundary. `global` (Node's global object binding)
++// exists on every supported Node version, unlike `globalThis` (Node 12+), and
++// is identical to the object V8's OrdinaryCallBindThis substitutes for a
++// sloppy-mode function's nullish `this`.
++const thisRealmGlobal = global;
++
+ const thisGlobalPrototypes = {
+ 	__proto__: null,
+ 	Object: Object.prototype,
+@@ -795,6 +806,11 @@ function createBridge(otherInit, registerProxy) {
+ 	const result = {
+ 		__proto__: null,
+ 		globalPrototypes: thisGlobalPrototypes,
++		// SECURITY (GHSA-j89j-5m6r-cr2q): expose THIS realm's global object so the
++		// OTHER bridge can identify it and refuse to wrap-and-deliver it across the
++		// boundary (see the `otherGlobal` denial in thisFromOtherWithFactory /
++		// thisEnsureThis / thisFromOtherForThrow).
++		global: thisRealmGlobal,
+ 		safeGetOwnPropertyDescriptor: thisSafeGetOwnPropertyDescriptor,
+ 		fromArguments: thisFromOtherArguments,
+ 		from: thisFromOther,
+@@ -830,6 +846,10 @@ function createBridge(otherInit, registerProxy) {
+ 	const isHost = typeof otherInit !== 'object';
+ 
+ 	if (isHost) {
++		// Older versions of Node expose the native checks through the util binding.
++		const types = require('util').types || process.binding('util');
++		result.isPromise = types.isPromise;
++		result.isProxy = types.isProxy || (value => types.getProxyDetails(value) !== undefined);
+ 		otherInit = otherInit(result, registerProxy);
+ 	}
+ 
+@@ -837,6 +857,13 @@ function createBridge(otherInit, registerProxy) {
+ 
+ 	const {
+ 		globalPrototypes: otherGlobalPrototypes,
++		// SECURITY (GHSA-j89j-5m6r-cr2q): the OTHER realm's global object. On the
++		// sandbox-side bridge (`!isHost`) this is the HOST global — the object V8
++		// substitutes for a sloppy host function's nullish `this`. Read-side
++		// chokepoints below refuse to deliver it into the sandbox.
++		global: otherGlobal,
++		isPromise: otherIsPromise,
++		isProxy: otherIsProxy,
+ 		safeGetOwnPropertyDescriptor: otherSafeGetOwnPropertyDescriptor,
+ 		fromArguments: otherFromThisArguments,
+ 		from: otherFromThis,
+@@ -978,6 +1005,14 @@ function createBridge(otherInit, registerProxy) {
+ 	// nested array. Populated in the primitive-registration block below.
+ 	let otherFunctionCall;
+ 	let otherFunctionApply;
++	// SECURITY (GHSA-6454-5x88-m6jw): host `Reflect.apply`, cached individually so
++	// the promise-boundary peel can unwind `Reflect.apply(then, p, args)`
++	// indirection the same way it unwinds `Function.prototype.call` / `.apply`.
++	// It already lives in the shared `reflectApplyPrimitives` weakmap (with
++	// `Reflect.construct`), but the peel needs to distinguish apply (whose arg
++	// shape is `(target, thisArg, argsArray)`) from construct, so it keys off
++	// this individual identity. Populated in the primitive-registration block.
++	let otherReflectApplyFn;
+ 	try {
+ 		if (otherGlobalPrototypes.Promise) {
+ 			const dt = otherSafeGetOwnPropertyDescriptor(otherGlobalPrototypes.Promise, 'then');
+@@ -1259,6 +1294,9 @@ function createBridge(otherInit, registerProxy) {
+ 		// host Reflect.apply — `otherInit.reflectApply` (already exported).
+ 		if (typeof otherInit.reflectApply === 'function') {
+ 			addReflectApplyPrimitive(otherInit.reflectApply);
++			// SECURITY (GHSA-6454-5x88-m6jw): also cache it individually for the
++			// promise-boundary peel (see otherReflectApplyFn declaration).
++			otherReflectApplyFn = otherInit.reflectApply;
+ 		}
+ 		if (typeof otherInit.reflectConstruct === 'function') {
+ 			addReflectApplyPrimitive(otherInit.reflectConstruct);
+@@ -1359,6 +1397,12 @@ function createBridge(otherInit, registerProxy) {
+ 		return otherFunctionApply !== undefined && value === otherFunctionApply;
+ 	}
+ 
++	// SECURITY (GHSA-6454-5x88-m6jw): host `Reflect.apply` identity check used by
++	// the promise-boundary peel to unwind `Reflect.apply(then, p, args)`.
++	function isHostReflectApply(value) {
++		return otherReflectApplyFn !== undefined && value === otherReflectApplyFn;
++	}
++
+ 	// SECURITY (GHSA-55hx): sanitizer hooks installed by setup-sandbox.js via
+ 	// thisSetHostPromiseSanitizers(handleException, ensureThis).
+ 	let hostPromiseSanitizeReject = null;
+@@ -1416,22 +1460,19 @@ function createBridge(otherInit, registerProxy) {
+ 	// Materialize a this(sandbox)-realm array-like into a fresh, trap-owned,
+ 	// getter-free array. Used when peeling a `.apply` layer: the callbacks live
+ 	// inside the caller's argument array, and we must not mutate that sandbox
+-	// array in place (nor re-read its getters), so we snapshot it once. Returns
+-	// null if it cannot be materialized or is implausibly large (a call that
+-	// large throws in the host anyway, so bailing is escape-safe).
+-	function copyPromiseArgArray(inner) {
+-		if (inner === null || (typeof inner !== 'object' && typeof inner !== 'function')) return null;
+-		let len;
+-		try {
+-			len = thisReflectGet(inner, 'length');
+-		} catch (e) {
+-			return null;
+-		}
+-		len = len >>> 0; // ToUint32 — arg arrays are tiny; host apply would reject anything larger
+-		if (len > 65535) return null; // beyond V8's applied-arg ceiling; host apply would throw
++	// array in place (nor re-read its getters). Propagate getter and coercion
++	// errors and never retry with the original array after a failed snapshot.
++	function copyPromiseArgArray(inner, allowMissing) {
++		if (allowMissing && (inner === null || inner === undefined)) return [];
++		if (inner === null || (typeof inner !== 'object' && typeof inner !== 'function')) {
++			throw new TypeError('Expected an array-like argument list');
++		}
++		const length = +thisReflectGet(inner, 'length');
++		const len = length > 0 ? length - (length % 1) : 0;
++		if (length >= 65536) throw new VMError(OPNA);
+ 		const out = [];
+ 		for (let i = 0; i < len; i++) {
+-			writePromiseSlot(out, i, readPromiseSlot(inner, i));
++			writePromiseSlot(out, i, thisReflectGet(inner, i));
+ 		}
+ 		return out;
+ 	}
+@@ -1465,13 +1506,25 @@ function createBridge(otherInit, registerProxy) {
+ 	// the host machinery cannot observe a different value than the one we vetted.
+ 	const MAX_PROMISE_PEEL = 64; // bound stacked-indirection unwinding (see NOTES)
+ 	function isRelevantPromisePeelFn(fn) {
+-		return isHostPromiseThen(fn) || isHostPromiseCatch(fn) ||
+-			isHostFunctionCall(fn) || isHostFunctionApply(fn);
+-	}
+-	function normalizeHostPromiseCallbacks(object, context, args) {
+-		// Only sandbox->host, and only once the m283 sanitizers are installed.
+-		if (isHost || hostPromiseSanitizeReject === null) return args;
+-
++		// `.finally` is included so `p.finally.call(p, cb)` indirection peels
++		// through to the finally receiver — needed for the GHSA-6454 species
++		// neutralization below (finally itself has no callback to wrap).
++		return isHostPromiseThen(fn) || isHostPromiseCatch(fn) || isHostPromiseFinally(fn) ||
++			isHostFunctionCall(fn) || isHostFunctionApply(fn) || isHostReflectApply(fn);
++	}
++
++	// Unwind `.call` / `.apply` indirection (including stacked forms) from the
++	// apply trap's (object, context, args) to the *effective* host Promise
++	// method and its *effective* receiver + callback slots. Returns
++	// `{ kind, container, base, receiver }` where:
++	//   * kind:      'then' | 'catch' | 'finally' (or `null` if the effective
++	//                function is not a host promise method).
++	//   * container/base: locate the effective callback args (container[base+i]).
++	//   * receiver:  the @this(sandbox-realm) receiver of the effective method —
++	//                i.e. the promise `.then/.catch/.finally` is invoked on.
++	// The peel writes freshly-copied inner arrays into trap-owned storage so the
++	// host machinery cannot observe a value other than the one we vetted.
++	function peelEffectivePromiseCall(object, context, args) {
+ 		let curFn = object;    // @other(host-realm) function actually being applied
+ 		let curThis = context; // @this(sandbox-realm) `this` for curFn
+ 		let container = args;  // @this current effective-arg container (trap-owned or a fresh copy)
+@@ -1481,26 +1534,20 @@ function createBridge(otherInit, registerProxy) {
+ 		while (true) {
+ 			if (guard++ >= MAX_PROMISE_PEEL) {
+ 				// A pathologically deep stacked-indirection chain. We cannot have
+-				// confirmed the callbacks were wrapped, so deny rather than let a
+-				// raw host rejection through. Legitimate code never stacks
+-				// call/apply anywhere near this deep.
++				// confirmed the callbacks were wrapped (nor the species channel
++				// neutralized), so deny rather than let a raw host rejection
++				// through. Legitimate code never stacks call/apply this deep.
+ 				throw new VMError(OPNA);
+ 			}
+-			if (isHostPromiseThen(curFn)) {
+-				wrapPromiseSlot(container, base, false);    // onFulfilled
+-				wrapPromiseSlot(container, base + 1, true);  // onRejected
+-				return args;
+-			}
+-			if (isHostPromiseCatch(curFn)) {
+-				wrapPromiseSlot(container, base, true);      // onRejected
+-				return args;
+-			}
++			if (isHostPromiseThen(curFn)) return { __proto__: null, kind: 'then', container, base, receiver: curThis };
++			if (isHostPromiseCatch(curFn)) return { __proto__: null, kind: 'catch', container, base, receiver: curThis };
++			if (isHostPromiseFinally(curFn)) return { __proto__: null, kind: 'finally', container, base, receiver: curThis };
+ 			if (isHostFunctionCall(curFn)) {
+ 				// `f.call(thisArg, ...cbArgs)`: the real callee is `curThis`,
+ 				// its `this` is container[base], its args are container[base+1..].
+ 				let underlying;
+-				try { underlying = otherFromThis(curThis); } catch (e) { return args; }
+-				if (!isRelevantPromisePeelFn(underlying)) return args;
++				try { underlying = otherFromThis(curThis); } catch (e) { throw thisFromOtherForThrow(e); }
++				if (!isRelevantPromisePeelFn(underlying)) return null;
+ 				curThis = readPromiseSlot(container, base);
+ 				curFn = underlying;
+ 				base = base + 1;
+@@ -1511,12 +1558,11 @@ function createBridge(otherInit, registerProxy) {
+ 				// its `this` is container[base], its args are the ELEMENTS of the
+ 				// nested array container[base+1].
+ 				let underlying;
+-				try { underlying = otherFromThis(curThis); } catch (e) { return args; }
+-				if (!isRelevantPromisePeelFn(underlying)) return args;
++				try { underlying = otherFromThis(curThis); } catch (e) { throw thisFromOtherForThrow(e); }
++				if (!isRelevantPromisePeelFn(underlying)) return null;
+ 				const nextThis = readPromiseSlot(container, base);
+ 				const inner = readPromiseSlot(container, base + 1);
+-				const freshInner = copyPromiseArgArray(inner);
+-				if (freshInner === null) return args; // unusable inner -> leave call untouched
++				const freshInner = copyPromiseArgArray(inner, true);
+ 				writePromiseSlot(container, base + 1, freshInner);
+ 				container = freshInner;
+ 				base = 0;
+@@ -1524,9 +1570,181 @@ function createBridge(otherInit, registerProxy) {
+ 				curFn = underlying;
+ 				continue;
+ 			}
+-			// Effective fn is not a host promise method and not a call/apply
+-			// indirection primitive — nothing for this defense to do.
+-			return args;
++			if (isHostReflectApply(curFn)) {
++				// SECURITY (GHSA-6454-5x88-m6jw): `Reflect.apply(target, thisArg,
++				// argsArray)` — the real callee is `container[base]`, its `this` is
++				// `container[base+1]`, and its args are the ELEMENTS of the nested
++				// array `container[base+2]`. Without this branch, a sandbox that can
++				// reach host `Reflect.apply` invokes host then/catch/finally with an
++				// `object` the peel does not recognize, so neither the m283 callback
++				// wrapping nor the @@species neutralization fires -> the missing-
++				// handler species escape (and the m283 rebuild) are bypassed.
++				let underlying;
++				try { underlying = otherFromThis(readPromiseSlot(container, base)); } catch (e) { throw thisFromOtherForThrow(e); }
++				if (!isRelevantPromisePeelFn(underlying)) return null;
++				const nextThis = readPromiseSlot(container, base + 1);
++				const inner = readPromiseSlot(container, base + 2);
++				const freshInner = copyPromiseArgArray(inner, false);
++				writePromiseSlot(container, base + 2, freshInner);
++				container = freshInner;
++				base = 0;
++				curThis = nextThis;
++				curFn = underlying;
++				continue;
++			}
++			// Effective fn is not a host promise method and not a call/apply/
++			// Reflect.apply indirection primitive — nothing for this defense to do.
++			return null;
++		}
++	}
++
++	// Wrap the sandbox callbacks bound to a host Promise's then/catch (m283
++	// rebuild) and return the call information including the receiver of the effective
++	// host promise method (or `undefined`). The caller neutralizes that
++	// receiver's @@species/constructor channel across the host call — see
++	// neutralizeHostPromiseSpeciesOn (GHSA-6454-5x88-m6jw).
++	function normalizeHostPromiseCallbacks(object, context, args) {
++		// Only sandbox->host, and only once the m283 sanitizers are installed.
++		if (isHost || hostPromiseSanitizeReject === null) return undefined;
++		const info = peelEffectivePromiseCall(object, context, args);
++		if (info === null) return undefined;
++		if (info.kind === 'then') {
++			wrapPromiseSlot(info.container, info.base, false);    // onFulfilled
++			wrapPromiseSlot(info.container, info.base + 1, true);  // onRejected
++		} else if (info.kind === 'catch') {
++			wrapPromiseSlot(info.container, info.base, true);      // onRejected
++		}
++		// 'finally': no callback to wrap (its callback receives no settlement
++		// value), but we still return the receiver so its species channel is
++		// neutralized — `finally` reads SpeciesConstructor internally.
++		return info;
++	}
++
++	// SECURITY (GHSA-6454-5x88-m6jw): host-Promise @@species / constructor
++	// neutralization — an INDEPENDENT second layer for the missing-handler
++	// escape, at the SpeciesConstructor chokepoint rather than the reaction slot.
++	//
++	// WHY: When the sandbox invokes a host `Promise.prototype.then/catch/finally`,
++	// V8 runs the builtin on the RAW host promise (the receiver, unwrapped by
++	// otherFromThis). PerformPromiseThen computes the result capability's
++	// constructor as `SpeciesConstructor(promise, %Promise%)`, which reads
++	// `promise.constructor` and `constructor[@@species]` DIRECTLY off the raw
++	// host object — bypassing every bridge trap. A sandbox that did
++	// `p.constructor = Evil` (Evil a sandbox class with a species getter) steers
++	// V8 into `new Evil(GetCapabilitiesExecutor)`, capturing the capability's
++	// resolve/reject functions. With a MISSING onRejected, V8's internal Thrower
++	// then delivers the rejection reason to that hijacked capability WITHOUT the
++	// m283 rebuild that a real (wrapped) onRejected would apply — so a reason
++	// carrying a hidden host reference (`err.detail = process`) reaches sandbox
++	// code and yields RCE. This is orthogonal to the reaction-slot wrapping:
++	// there is no callback slot to wrap when the handler is absent.
++	//
++	// FIX: across the host then/catch/finally call, install `constructor =
++	// undefined` as an own data property on the raw host promise. V8's
++	// SpeciesConstructor treats an undefined `constructor` as "use the default"
++	// (%Promise% of the host realm), so the result capability is a genuine host
++	// promise — never an attacker sandbox construct. The raw settlement then
++	// flows into a host promise; the sandbox can only observe it by attaching a
++	// fresh .then/.catch to the returned (proxied) promise, which re-enters this
++	// same trap and IS m283-sanitized. Restore the original `constructor` in a
++	// finally so legitimate `p.constructor` reads are unaffected.
++	//
++	// This mirrors neutralizeArraySpeciesOn (ArraySpeciesCreate defense) and
++	// resetPromiseSpecies (setup-sandbox.js, sandbox-side). It is scoped to the
++	// host then/catch/finally identity gate (peelEffectivePromiseCall), so it
++	// never touches SANDBOX-realm promises: those route through localPromise's
++	// own `.then` in-sandbox and never reach a host Promise.prototype method.
++	const PROMISE_SPECIES_NEUTRALIZED = { __proto__: null };
++	function neutralizeHostPromiseSpeciesOn(obj, kind) {
++		// Only raw host objects reach here (receiver already unwrapped via
++		// otherFromThis). A non-object receiver makes the host builtin throw on
++		// its own [[PromiseState]] check — nothing for us to neutralize.
++		if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) return null;
++
++		// catch and finally synchronously dispatch to receiver.then. A custom
++		// method or accessor could freeze the temporary constructor in place.
++		// Check descriptors without calling getters or proxy traps.
++		if (!otherIsPromise(obj)) throw new VMError(OPNA);
++		if (kind !== 'then') {
++			let then;
++			for (let proto = obj; proto !== null; proto = otherReflectGetPrototypeOf(proto)) {
++				if (otherIsProxy(proto)) throw new VMError(OPNA);
++				then = otherSafeGetOwnPropertyDescriptor(proto, 'then');
++				if (then) break;
++			}
++			if (!then || !isHostPromiseThen(then.value)) throw new VMError(OPNA);
++		}
++
++		let originalDesc;
++		try {
++			originalDesc = otherSafeGetOwnPropertyDescriptor(obj, 'constructor');
++		} catch (e) {
++			// @other(unsafe)
++			throw thisFromOtherForThrow(e);
++		}
++
++		// A pre-installed non-configurable `constructor` cannot be shadowed for
++		// the duration of the call. The only benign shape is an already-inert
++		// `constructor === undefined`; anything else is an attack — reject.
++		if (originalDesc && originalDesc.configurable === false) {
++			if (!(originalDesc.value === undefined && originalDesc.writable === false)) {
++				throw new VMError('Unsafe host promise constructor cannot be neutralized');
++			}
++			return null; // already safely neutralized
++		}
++
++		// Non-extensible with no own `constructor` slot: we cannot install our
++		// shadow, and an attacker may have shadowed the inherited constructor via
++		// the prototype chain. Reject rather than proceed with a live species.
++		let isExt;
++		try {
++			isExt = otherReflectIsExtensible(obj);
++		} catch (e) {
++			throw thisFromOtherForThrow(e);
++		}
++		if (!isExt && !originalDesc) {
++			throw new VMError('Unsafe non-extensible host promise passed across bridge');
++		}
++
++		let defined;
++		try {
++			defined = otherReflectDefineProperty(obj, 'constructor', {
++				__proto__: null,
++				value: undefined,
++				writable: true,
++				enumerable: false,
++				configurable: true,
++			});
++		} catch (e) {
++			throw thisFromOtherForThrow(e);
++		}
++		if (!defined) {
++			throw new VMError('Unsafe host promise state; cannot neutralize species');
++		}
++
++		return {
++			__proto__: null,
++			obj: obj,
++			originalDesc: originalDesc,
++			marker: PROMISE_SPECIES_NEUTRALIZED,
++		};
++	}
++
++	// SECURITY: restore the raw host promise's `constructor` after the guarded
++	// then/catch/finally call. Called from a `finally`; must not throw.
++	function restoreHostPromiseSpeciesOn(saved) {
++		if (!saved || saved.marker !== PROMISE_SPECIES_NEUTRALIZED) return;
++		const obj = saved.obj;
++		const originalDesc = saved.originalDesc;
++		try {
++			if (originalDesc) {
++				otherReflectDefineProperty(obj, 'constructor', originalDesc);
++			} else {
++				otherReflectDeleteProperty(obj, 'constructor');
++			}
++		} catch (e) {
++			// Leaving an inert `constructor === undefined` is strictly safer than
++			// an unrestored throw; never mask the primary error from the finally.
+ 		}
+ 	}
+ 
+@@ -2266,9 +2484,13 @@ function createBridge(otherInit, registerProxy) {
+ 			// gate missed. `.finally` needs no callback wrapping (its callback
+ 			// receives no value); downstream chained then/catch on the returned
+ 			// promise are intercepted recursively when they are invoked.
+-			args = normalizeHostPromiseCallbacks(object, context, args);
++			// SECURITY (GHSA-6454-5x88-m6jw): normalize identifies the sandbox-realm
++			// receiver of the effective host then/catch/finally (or undefined), so
++			// we can neutralize that promise's @@species/constructor channel below.
++			const promiseCall = normalizeHostPromiseCallbacks(object, context, args);
+ 			let ret; // @other(unsafe)
+ 			let savedSpecies = null; // SECURITY: GHSA-grj5-jjm8-h35p -- see neutralizeArraySpeciesBatch
++			let promiseSpeciesSaved = null; // SECURITY: GHSA-6454-5x88-m6jw
+ 			try {
+ 				context = otherFromThis(context);
+ 				args = otherFromThisArguments(args);
+@@ -2295,6 +2517,15 @@ function createBridge(otherInit, registerProxy) {
+ 				// callback argument to `host_array.map(sandboxCb)` (issue #567).
+ 				if (!isHost) {
+ 					savedSpecies = neutralizeArraySpeciesBatch(context, args);
++					// SECURITY (GHSA-6454-5x88-m6jw): if this call is a host
++					// then/catch/finally, force its result-capability constructor to
++					// the realm-correct host %Promise% by neutralizing the raw host
++					// promise's @@species/constructor channel for the duration of the
++					// call. Blocks the missing-handler escape at the SpeciesConstructor
++					// chokepoint, independently of the reaction-slot wrapping above.
++					if (promiseCall !== undefined) {
++						promiseSpeciesSaved = neutralizeHostPromiseSpeciesOn(otherFromThis(promiseCall.receiver), promiseCall.kind);
++					}
+ 				}
+ 				ret = otherReflectApply(object, context, args);
+ 			} catch (e) {
+@@ -2302,8 +2533,9 @@ function createBridge(otherInit, registerProxy) {
+ 				throw thisFromOtherForThrow(e);
+ 			} finally {
+ 				// SECURITY: restore the pre-call species state even if the host call
+-				// threw. `restoreArraySpeciesBatch` is guaranteed not to throw.
++				// threw. Both restores are guaranteed not to throw.
+ 				restoreArraySpeciesBatch(savedSpecies);
++				restoreHostPromiseSpeciesOn(promiseSpeciesSaved);
+ 			}
+ 			// SECURITY (GHSA-47x8-96vw-5wg6): Defense-in-depth scrub on host-produced
+ 			// container results (arrays or plain objects) before wrapping. The
+@@ -2934,6 +3166,14 @@ function createBridge(otherInit, registerProxy) {
+ 				}
+ 			// fallthrough
+ 			case 'function':
++				// SECURITY (GHSA-j89j-5m6r-cr2q): symmetric denial on the re-entry
++				// chokepoint. thisEnsureThis coerces host values into the sandbox on
++				// catch bindings / `this`-coercion sites; the host global must never
++				// surface here either. Delivered as `undefined`, matching
++				// thisFromOtherWithFactory. Placed before the cache lookup.
++				if (!isHost && other === otherGlobal) {
++					return undefined;
++				}
+ 				// SECURITY (GHSA-v6mx-mf47-r5wg): Invariant B — no host-realm
+ 				// object reaches sandbox code unwrapped. Cache check FIRST,
+ 				// before the proto-chain walk: if `other` has ever crossed the
+@@ -3047,6 +3287,14 @@ function createBridge(otherInit, registerProxy) {
+ 					}
+ 				// fallthrough
+ 				case 'function':
++					// SECURITY (GHSA-j89j-5m6r-cr2q): symmetric denial on the throw
++					// path. A host function invoked from the sandbox could throw the
++					// host global (or a value carrying it); it must never reach a
++					// sandbox catch binding. Delivered as `undefined`, matching the
++					// read chokepoints. Placed before the cache lookup.
++					if (!isHost && other === otherGlobal) {
++						return undefined;
++					}
+ 					const mapped = thisReflectApply(thisWeakMapGet, mappingOtherToThis, [other]);
+ 					if (mapped) return mapped;
+ 					// SECURITY (GHSA-cfcw-xp6x-25gj): Defense-in-depth — even on the
+@@ -3120,6 +3368,25 @@ function createBridge(otherInit, registerProxy) {
+ 				}
+ 			// fallthrough
+ 			case 'function':
++				// SECURITY (GHSA-j89j-5m6r-cr2q): the host realm's global object must
++				// NEVER be wrapped and delivered into the sandbox. When sandbox code
++				// invokes a sloppy-mode host function with a nullish receiver, V8's
++				// OrdinaryCallBindThis substitutes the host global for the function's
++				// `this`; the value then surfaces here as a return value, as a value
++				// written into a sandbox object (stashed `this`), or as an explicit
++				// `return globalThis`. Delivering it would hand the sandbox a live
++				// proxy of the host global → `this.process.getBuiltinModule(...)` RCE.
++				// Return `undefined` (not a proxy sentinel) so the sandbox observes
++				// the same `this` a strict/ESM host function already exposes — this is
++				// the single chokepoint covering every host→sandbox delivery path
++				// (apply-trap return, set-into-sandbox-object, callback argument),
++				// while strict functions are untouched because their `this` stays
++				// undefined and never reaches the global. Placed BEFORE the cache
++				// lookup: the host global must not be delivered even if some path had
++				// previously registered a proxy for it.
++				if (!isHost && other === otherGlobal) {
++					return undefined;
++				}
+ 				// Block the other realm's Function constructors from crossing the bridge.
+ 				if (!isHost && isDangerousFunctionConstructor(other)) {
+ 					return emptyFrozenObject;
