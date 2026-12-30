@@ -382,7 +382,7 @@ index 6f07306..84d1412 100644
      throw new Error('Invalid key generation algorithm: ' + algorithm);
    }
 diff --git a/lib/x509.js b/lib/x509.js
-index 11f22e2..8fc0205 100644
+index 11f22e2..1f24e04 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -334,7 +334,7 @@ var rsassaPssParameterValidator = {
@@ -432,11 +432,11 @@ index 11f22e2..8fc0205 100644
 -  } else {
 -    e.value = ext.value[1].value;
 +    extnValue = ext.value[2];
-   }
++  }
 +  if(!extnValue || extnValue.tagClass !== asn1.Class.UNIVERSAL ||
 +    extnValue.type !== asn1.Type.OCTETSTRING || extnValue.constructed) {
 +    throw new Error('Extension value is not an OCTET STRING.');
-+  }
+   }
 +  e.value = extnValue.value;
    // if the oid is known, get its name
    if(e.id in oids) {
@@ -491,7 +491,71 @@ index 11f22e2..8fc0205 100644
        }
        fullNameGeneralNames.value.push(asn1.create(
          asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
-@@ -3037,11 +3063,15 @@ function _prepareSubtrees(subtrees) {
+@@ -2977,6 +3003,30 @@ var _generalNameTypes = {
+ // trusted (OpenSSL limits names * subtrees to 2^20 too, NAME_CHECK_MAX)
+ var _maxNameConstraintChecks = 1 << 20;
+ 
++// the most work done to verify signatures with keys from one chain, which
++// bounds the work an attacker's certificates can cause before the chain is
++// known to be trusted, in the units of _getVerifyWork(); enough for about 480
++// checks with a 2048-bit key and the usual exponent 65537
++var _maxChainVerifyWork = Math.pow(2, 35);
++
++/**
++ * Estimates the work to verify a signature with an RSA public key, which grows
++ * with the square of the size of the modulus and the size of the exponent.
++ *
++ * @param key the public key.
++ *
++ * @return the work.
++ */
++function _getVerifyWork(key) {
++  if(!key || !key.n || !key.e) {
++    return 0;
++  }
++  var eBits = key.e.bitLength();
++  // the exponent of a valid key is smaller than the modulus
++  var bits = Math.max(key.n.bitLength(), eBits);
++  return bits * bits * eBits;
++}
++
+ /**
+  * Gets the name constraints from each id-ce-nameConstraints extension of a
+  * certificate, prepared for checking. The extension value is always parsed
+@@ -2985,8 +3035,9 @@ var _maxNameConstraintChecks = 1 << 20;
+  *
+  * @param cert the certificate.
+  *
+- * @return an array of objects with permitted and excluded subtrees or, if
+- *           the extension could not be parsed, invalid set to true.
++ * @return an array of objects with permitted and excluded subtrees and the
++ *           number of attributes in their directory names or, if the extension
++ *           could not be parsed, invalid set to true.
+  */
+ function _getNameConstraints(cert) {
+   var rval = [];
+@@ -3006,10 +3057,17 @@ function _getNameConstraints(cert) {
+       rval.push({invalid: true});
+       continue;
+     }
+-    rval.push({
++    var prepared = {
+       permitted: _prepareSubtrees(nc.permittedSubtrees),
+-      excluded: _prepareSubtrees(nc.excludedSubtrees)
+-    });
++      excluded: _prepareSubtrees(nc.excludedSubtrees),
++      // number of attributes in directoryName subtrees
++      attributes: 0
++    };
++    var all = prepared.permitted.concat(prepared.excluded);
++    for(var n = 0; n < all.length; ++n) {
++      prepared.attributes += (all[n].attributes || []).length;
++    }
++    rval.push(prepared);
+   }
+   return rval;
+ }
+@@ -3037,11 +3095,15 @@ function _prepareSubtrees(subtrees) {
            st.host = subtree.value.substr(at + 1).toLowerCase();
            break;
          case 2:
@@ -507,7 +571,7 @@ index 11f22e2..8fc0205 100644
            break;
          case 7:
            st.value = subtree.value;
-@@ -3079,20 +3109,74 @@ function _isSupportedSubtree(subtree) {
+@@ -3079,20 +3141,74 @@ function _isSupportedSubtree(subtree) {
    return false;
  }
  
@@ -585,7 +649,7 @@ index 11f22e2..8fc0205 100644
        value = value.replace(/[ \t\n\v\f\r]+/g, ' ');
        if(value.charAt(0) === ' ') {
          value = value.substr(1);
-@@ -3112,7 +3196,8 @@ function _canonicalAttributes(attrs) {
+@@ -3112,7 +3228,8 @@ function _canonicalAttributes(attrs) {
  /**
   * Returns true if a commonName value looks like a host name: letters,
   * digits, '_', and '-' and '.' only inside labels, with at least two
@@ -595,7 +659,7 @@ index 11f22e2..8fc0205 100644
   *
   * @param value the commonName value.
   *
-@@ -3122,10 +3207,16 @@ function _isHostName(value) {
+@@ -3122,10 +3239,16 @@ function _isHostName(value) {
    if(typeof value !== 'string') {
      return false;
    }
@@ -613,7 +677,7 @@ index 11f22e2..8fc0205 100644
        continue;
      }
      if(i > 0 && i < value.length - 1) {
-@@ -3147,10 +3238,11 @@ function _isHostName(value) {
+@@ -3147,10 +3270,11 @@ function _isHostName(value) {
  /**
   * Gets the names of a certificate's subject that name constraints apply to:
   * the subject DN, any emailAddress attributes in the subject DN (as
@@ -629,7 +693,7 @@ index 11f22e2..8fc0205 100644
   *
   * @param cert the certificate.
   * @param leaf true if cert is the end-entity certificate.
-@@ -3176,14 +3268,16 @@ function _getConstrainedNames(cert, leaf) {
+@@ -3176,14 +3300,16 @@ function _getConstrainedNames(cert, leaf) {
    var hasDnsName = false;
    for(i = 0; i < cert.extensions.length; ++i) {
      var san = cert.extensions[i];
@@ -648,7 +712,7 @@ index 11f22e2..8fc0205 100644
          hasDnsName = true;
        }
        switch(altName.type) {
-@@ -3207,8 +3301,13 @@ function _getConstrainedNames(cert, leaf) {
+@@ -3207,8 +3333,13 @@ function _getConstrainedNames(cert, leaf) {
    }
    if(leaf && !hasDnsName) {
      for(i = 0; i < attrs.length; ++i) {
@@ -664,7 +728,7 @@ index 11f22e2..8fc0205 100644
        }
      }
    }
-@@ -3241,18 +3340,30 @@ function _addConstrainedName(names, type, value) {
+@@ -3241,18 +3372,30 @@ function _addConstrainedName(names, type, value) {
        ok = (typeof value === 'string');
        if(ok) {
          name.host = value.toLowerCase();
@@ -698,7 +762,7 @@ index 11f22e2..8fc0205 100644
        if(m) {
          var host = m[1].substr(m[1].lastIndexOf('@') + 1);
          if(host.charAt(0) === '[') {
-@@ -3265,7 +3376,7 @@ function _addConstrainedName(names, type, value) {
+@@ -3265,7 +3408,7 @@ function _addConstrainedName(names, type, value) {
            }
            name.host = host.toLowerCase();
          }
@@ -707,7 +771,7 @@ index 11f22e2..8fc0205 100644
        }
        break;
      case 7:
-@@ -3280,6 +3391,48 @@ function _addConstrainedName(names, type, value) {
+@@ -3280,6 +3423,48 @@ function _addConstrainedName(names, type, value) {
    }
  }
  
@@ -756,7 +820,7 @@ index 11f22e2..8fc0205 100644
  /**
   * Returns true if a host name is within a host constraint, as used for
   * rfc822Name and uniformResourceIdentifier: a base that starts with a period
-@@ -3299,7 +3452,8 @@ function _hostMatchesConstraint(host, base) {
+@@ -3299,7 +3484,8 @@ function _hostMatchesConstraint(host, base) {
  
  /**
   * Returns true if a name is within the given name constraint subtree. The
@@ -766,7 +830,7 @@ index 11f22e2..8fc0205 100644
   *
   * @param name the name from _getConstrainedNames.
   * @param subtree the subtree from _prepareSubtrees.
-@@ -3307,8 +3461,8 @@ function _hostMatchesConstraint(host, base) {
+@@ -3307,8 +3493,8 @@ function _hostMatchesConstraint(host, base) {
   * @return true if the name is within the subtree, false if not.
   */
  function _nameMatchesConstraint(name, subtree) {
@@ -777,7 +841,7 @@ index 11f22e2..8fc0205 100644
    var i;
    switch(name.type) {
      case 1:
-@@ -3364,6 +3518,30 @@ function _nameMatchesConstraint(name, subtree) {
+@@ -3364,6 +3550,30 @@ function _nameMatchesConstraint(name, subtree) {
    return false;
  }
  
@@ -808,13 +872,17 @@ index 11f22e2..8fc0205 100644
  /**
   * Gets a printable form of a name for error reporting.
   */
-@@ -3411,6 +3589,14 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+@@ -3411,10 +3621,26 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
    var subtree;
    var typeName;
  
 +  // host names that can't be compared even without a trailing '.' fail
 +  // closed below, like other names that can't be checked
++  var directoryNames = 0;
 +  for(k = 0; k < names.length; ++k) {
++    if(names[k].type === 4) {
++      ++directoryNames;
++    }
 +    if(_isMalformedHost(names[k].host)) {
 +      subject.unsupported[names[k].type] = true;
 +    }
@@ -823,7 +891,15 @@ index 11f22e2..8fc0205 100644
    for(i = 0; i < count && work.checks <= _maxNameConstraintChecks; ++i) {
      nc = constraints[i];
      work.checks += (names.length + 1) *
-@@ -3437,7 +3623,8 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+       (nc.invalid ? 1 : nc.permitted.length + nc.excluded.length + 1);
++    if(!nc.invalid) {
++      // directory names are compared one attribute at a time
++      work.checks += directoryNames * nc.attributes;
++    }
+   }
+   if(work.checks > _maxNameConstraintChecks) {
+     return {
+@@ -3437,7 +3663,8 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
      for(n = 0; n < all.length; ++n) {
        subtree = all[n];
        if((subtree.type in subject.unsupported) ||
@@ -833,7 +909,7 @@ index 11f22e2..8fc0205 100644
          typeName = _generalNameTypes[subtree.type] || String(subtree.type);
          return {
            message: 'Certificate name constraint of type ' + typeName +
-@@ -3472,11 +3659,13 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+@@ -3472,11 +3699,13 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
            nameType: _generalNameTypes[name.type]
          };
        }
@@ -849,7 +925,7 @@ index 11f22e2..8fc0205 100644
            return {
              message: 'Certificate subject name is excluded by a name ' +
                'constraint.',
-@@ -3646,7 +3835,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3646,7 +3875,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
      7. The other steps in the algorithm for basic path processing involve
         handling the policy extension which is not presently supported in this
         implementation. Instead, if a critical policy extension is found, the
@@ -859,7 +935,7 @@ index 11f22e2..8fc0205 100644
      8. If the certificate is not the first or if its the only certificate in
         the chain (having no parent from the CA store or is self-signed) and it
         has a critical key usage extension, verify that the keyCertSign bit is
-@@ -3690,13 +3880,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3690,13 +3920,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
    var ncCount = [];
    var ncWork = {checks: 0};
    var last = certs[certs.length - 1];
@@ -881,7 +957,44 @@ index 11f22e2..8fc0205 100644
          var anchorVerified = false;
          try {
            anchorVerified = anchors[ai].verify(last);
-@@ -3815,7 +4011,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3719,6 +3955,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+ 
+   // verify each cert in the chain using its parent, where the parent
+   // is either the next in the chain or from the CA store
++  var verifyWork = 0;
+   var first = true;
+   var error = null;
+   var depth = 0;
+@@ -3767,6 +4004,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+         // certificates from the store
+         var parents = forge.util.isArray(parent) ? parent.slice() : [parent];
+ 
++        // the sender of the chain chose this key, unless it is from the CA
++        // store
++        if(chain.length > 0 || selfSigned) {
++          verifyWork += _getVerifyWork(parent.publicKey);
++        }
++        if(verifyWork > _maxChainVerifyWork) {
++          parents = [];
++          error = {
++            message: 'Certificate chain signatures require too much work.',
++            error: pki.certificateError.unsupported_certificate
++          };
++        }
++
+         // try to verify with each possible parent (typically only one)
+         var verified = false;
+         while(!verified && parents.length > 0) {
+@@ -3778,7 +4028,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+           }
+         }
+ 
+-        if(!verified) {
++        if(error === null && !verified) {
+           error = {
+             message: 'Certificate signature is invalid.',
+             error: pki.certificateError.bad_certificate
+@@ -3815,7 +4065,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
          cert, ncList, ncCount[depth], first, ncWork);
      }
  
@@ -890,7 +1003,7 @@ index 11f22e2..8fc0205 100644
      if(error === null) {
        // supported extensions
        var se = {
-@@ -3823,18 +4019,28 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3823,18 +4073,28 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
          basicConstraints: true,
          nameConstraints: true
        };

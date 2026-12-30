@@ -158,7 +158,7 @@ index 4faaa1d..099b646 100644
        }
      }
 diff --git a/lib/x509.js b/lib/x509.js
-index 9b8daac..f54c1d4 100644
+index 9b8daac..490ead2 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -198,6 +198,7 @@ var x509CertificateValidator = {
@@ -293,7 +293,7 @@ index 9b8daac..f54c1d4 100644
      }
  
      if(md !== null) {
-@@ -3028,6 +3063,9 @@ var _generalNameTypes = {
+@@ -3028,11 +3063,37 @@ var _generalNameTypes = {
    8: 'registeredID'
  };
  
@@ -303,7 +303,71 @@ index 9b8daac..f54c1d4 100644
  // the most name and subtree comparisons done for one chain, which bounds the
  // work an attacker's certificates can cause before the chain is known to be
  // trusted (OpenSSL limits names * subtrees to 2^20 too, NAME_CHECK_MAX)
-@@ -3322,7 +3360,8 @@ function _isHostName(value) {
+ var _maxNameConstraintChecks = 1 << 20;
+ 
++// the most work done to verify signatures with keys from one chain, for the
++// same reason, in the units of _getVerifyWork(); enough for one check with the
++// largest key that is allowed, or for about 480 checks with a 2048-bit key and
++// the usual exponent 65537
++var _maxChainVerifyWork = Math.pow(2, 35);
++
++/**
++ * Estimates the work to verify a signature with an RSA public key, which grows
++ * with the square of the size of the modulus and the size of the exponent.
++ *
++ * @param key the public key.
++ *
++ * @return the work, at most _maxChainVerifyWork (larger keys are rejected when
++ *           they are used).
++ */
++function _getVerifyWork(key) {
++  if(!key || !key.n || !key.e) {
++    return 0;
++  }
++  var bits = key.n.bitLength();
++  return Math.min(bits * bits * key.e.bitLength(), _maxChainVerifyWork);
++}
++
+ /**
+  * Gets the name constraints from each id-ce-nameConstraints extension of a
+  * certificate, prepared for checking. The extension value is always parsed
+@@ -3041,8 +3102,9 @@ var _maxNameConstraintChecks = 1 << 20;
+  *
+  * @param cert the certificate.
+  *
+- * @return an array of objects with permitted and excluded subtrees or, if
+- *           the extension could not be parsed, invalid set to true.
++ * @return an array of objects with permitted and excluded subtrees and the
++ *           number of attributes in their directory names or, if the extension
++ *           could not be parsed, invalid set to true.
+  */
+ function _getNameConstraints(cert) {
+   var rval = [];
+@@ -3062,10 +3124,20 @@ function _getNameConstraints(cert) {
+       rval.push({invalid: true});
+       continue;
+     }
+-    rval.push({
++    var prepared = {
+       permitted: _prepareSubtrees(nc.permittedSubtrees),
+-      excluded: _prepareSubtrees(nc.excludedSubtrees)
+-    });
++      excluded: _prepareSubtrees(nc.excludedSubtrees),
++      // number of attributes in directoryName subtrees
++      attributes: 0
++    };
++    var all = prepared.permitted.concat(prepared.excluded);
++    for(var n = 0; n < all.length; ++n) {
++      var rdns = all[n].rdns || [];
++      for(var r = 0; r < rdns.length; ++r) {
++        prepared.attributes += rdns[r].size;
++      }
++    }
++    rval.push(prepared);
+   }
+   return rval;
+ }
+@@ -3322,7 +3394,8 @@ function _isHostName(value) {
   * Gets the names of a certificate's subject that name constraints apply to:
   * the subject DN, any emailAddress attributes in the subject DN (as
   * rfc822Name) and the subjectAltName entries, also those of the deprecated
@@ -313,7 +377,7 @@ index 9b8daac..f54c1d4 100644
   * 2.5.29.17 subjectAltName, commonName values that look like host names are
   * included as dNSNames, as OpenSSL does, because applications may match a
   * host name against them.
-@@ -3364,6 +3403,9 @@ function _getConstrainedNames(cert, leaf) {
+@@ -3364,6 +3437,9 @@ function _getConstrainedNames(cert, leaf) {
          hasDnsName = true;
        }
        switch(altName.type) {
@@ -323,7 +387,7 @@ index 9b8daac..f54c1d4 100644
          case 4:
            value = null;
            if(forge.util.isArray(altName.value) &&
-@@ -3474,6 +3516,45 @@ function _addConstrainedName(names, type, value) {
+@@ -3474,6 +3550,45 @@ function _addConstrainedName(names, type, value) {
    }
  }
  
@@ -369,7 +433,30 @@ index 9b8daac..f54c1d4 100644
  /**
   * Removes the trailing '.' of a fully qualified host name ("example.com."),
   * which host name matching ignores, so that names and name constraint bases
-@@ -3776,6 +3857,44 @@ function _isInvalidDate(date) {
+@@ -3674,7 +3789,11 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+ 
+   // host names that can't be compared even without a trailing '.' fail
+   // closed below, like other names that can't be checked
++  var directoryNames = 0;
+   for(k = 0; k < names.length; ++k) {
++    if(names[k].type === 4) {
++      ++directoryNames;
++    }
+     if(_isMalformedHost(names[k].host)) {
+       subject.unsupported[names[k].type] = true;
+     }
+@@ -3684,6 +3803,10 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+     nc = constraints[i];
+     work.checks += (names.length + 1) *
+       (nc.invalid ? 1 : nc.permitted.length + nc.excluded.length + 1);
++    if(!nc.invalid) {
++      // directory names are compared one attribute at a time
++      work.checks += directoryNames * nc.attributes;
++    }
+   }
+   if(work.checks > _maxNameConstraintChecks) {
+     return {
+@@ -3776,6 +3899,44 @@ function _isInvalidDate(date) {
      isNaN(date.getTime());
  }
  
@@ -414,7 +501,7 @@ index 9b8daac..f54c1d4 100644
  /**
   * Verifies a certificate chain against the given Certificate Authority store
   * with an optional custom verify callback.
-@@ -3944,7 +4063,13 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3944,7 +4105,13 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
         chain (typically the end-entity one), isn't greater than the
         pathLenConstraint. This constraint limits the number of intermediate
         CAs that may appear below a CA before only end-entity certificates
@@ -429,7 +516,7 @@ index 9b8daac..f54c1d4 100644
  
    // if a verify callback is passed as the third parameter, package it within
    // the options object. This is to support a legacy function signature that
-@@ -3958,6 +4083,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3958,6 +4125,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
    // in verify callback
    chain = chain.slice(0);
    var certs = chain.slice(0);
@@ -438,7 +525,15 @@ index 9b8daac..f54c1d4 100644
  
    var validityCheckDate = options.validityCheckDate;
    // if no validityCheckDate is specified, default to the current date. Make
-@@ -4018,6 +4145,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -4011,6 +4180,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+ 
+   // verify each cert in the chain using its parent, where the parent
+   // is either the next in the chain or from the CA store
++  var verifyWork = 0;
+   var first = true;
+   var error = null;
+   var depth = 0;
+@@ -4018,6 +4188,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
      var cert = chain.shift();
      var parent = null;
      var selfSigned = false;
@@ -446,8 +541,23 @@ index 9b8daac..f54c1d4 100644
  
      if(validityCheckDate) {
        // 1. check valid time
-@@ -4068,10 +4196,17 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -4066,18 +4237,38 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+         // certificates from the store
+         var parents = forge.util.isArray(parent) ? parent.slice() : [parent];
  
++        // the sender of the chain chose this key, unless it is from the CA
++        // store
++        if(chain.length > 0 || selfSigned) {
++          verifyWork += _getVerifyWork(parent.publicKey);
++        }
++        if(verifyWork > _maxChainVerifyWork) {
++          parents = [];
++          error = {
++            message: 'Certificate chain signatures require too much work.',
++            error: pki.certificateError.unsupported_certificate
++          };
++        }
++
          // try to verify with each possible parent (typically only one)
          var verified = false;
 -        while(!verified && parents.length > 0) {
@@ -467,7 +577,14 @@ index 9b8daac..f54c1d4 100644
            } catch(ex) {
              // failure to verify, don't care why, try next one
            }
-@@ -4211,6 +4346,12 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+         }
+ 
+-        if(!verified) {
++        if(error === null && !verified) {
+           error = {
+             message: 'Certificate signature is invalid.',
+             error: pki.certificateError.bad_certificate
+@@ -4211,6 +4402,12 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
        }
      }
  
