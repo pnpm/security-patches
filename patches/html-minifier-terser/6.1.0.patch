@@ -752,7 +752,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
        var isClosingTag = Boolean(results[0].match(endTag));
        var shouldKeepSameLine = noNewlinesBeforeTagClose && isClosingTag;
 diff --git a/src/htmlparser.js b/src/htmlparser.js
-index 17e3bdd..251feeb 100644
+index 17e3bdd..936cf3c 100644
 --- a/src/htmlparser.js
 +++ b/src/htmlparser.js
 @@ -31,20 +31,19 @@
@@ -981,14 +981,14 @@ index 17e3bdd..251feeb 100644
 +              if (toSource(conditional) !== conditional && !endsLast(toSource(conditional), reConditional)) {
 +                keepRest(html);
 +                continue;
-               }
--              html = html.substring(conditionalEnd + 2);
++              }
 +              if (keepFallbackRest(conditional)) continue;
 +              if (/^<!\[CDATA\[/.test(html) || html.charAt(conditionalEnd - 1) !== ']') {
 +                keepAsWritten(conditional);
 +              } else if (handler.comment) {
 +                await handler.comment(html.substring(2, conditionalEnd), true /* non-standard */);
-+              }
+               }
+-              html = html.substring(conditionalEnd + 2);
 +              html = html.substring(conditionalEnd + 1);
                prevTag = '';
                continue;
@@ -1007,7 +1007,7 @@ index 17e3bdd..251feeb 100644
              if (handler.doctype) {
                handler.doctype(doctypeMatch[0]);
              }
-@@ -176,29 +315,96 @@ class HTMLParser {
+@@ -176,29 +315,97 @@ class HTMLParser {
            }
  
            // End tag:
@@ -1050,8 +1050,9 @@ index 17e3bdd..251feeb 100644
 +            }
 +            if (keepFallbackRest(html.slice(0, html.length - startTagMatch.rest.length), false, true)) continue;
              html = startTagMatch.rest;
-+            if (fallbackTag.test(startTagMatch.tagName)) startTagMatch.unarySlash = '';
-+            if (fallbackTag.test(startTagMatch.tagName)) {
++            startTagMatch.namespace = elementNamespace(startTagMatch.tagName);
++            if (!startTagMatch.namespace && fallbackTag.test(startTagMatch.tagName)) {
++              startTagMatch.unarySlash = '';
 +              openFallback(startTagMatch.tagName);
 +            }
              await handleStartTag(startTagMatch);
@@ -1108,7 +1109,7 @@ index 17e3bdd..251feeb 100644
          var text;
          if (textEnd >= 0) {
            text = html.substring(0, textEnd);
-@@ -209,15 +415,20 @@ class HTMLParser {
+@@ -209,15 +416,20 @@ class HTMLParser {
            html = '';
          }
  
@@ -1131,7 +1132,7 @@ index 17e3bdd..251feeb 100644
            }
            else {
              nextTag = '';
-@@ -231,22 +442,38 @@ class HTMLParser {
+@@ -231,22 +443,38 @@ class HTMLParser {
        }
        else {
          var stackedTag = lastTag.toLowerCase();
@@ -1177,7 +1178,7 @@ index 17e3bdd..251feeb 100644
  
          await parseEndTag('</' + stackedTag + '>', stackedTag);
        }
-@@ -261,11 +488,76 @@ class HTMLParser {
+@@ -261,11 +489,95 @@ class HTMLParser {
        await parseEndTag();
      }
  
@@ -1211,6 +1212,25 @@ index 17e3bdd..251feeb 100644
 +      return pos >= 0 && stack.slice(pos + 1).some(function(entry) {
 +        return fallbackTag.test(entry.tag);
 +      });
++    }
++
++    // A slash closes foreign elements. Integration points switch
++    // their children back to HTML parsing, where that slash is ignored.
++    function elementNamespace(name) {
++      const parent = stack[stack.length - 1];
++      const tag = name.toLowerCase();
++      if (parent && parent.namespace) {
++        const current = parent.tag.toLowerCase();
++        const svgPoint = parent.namespace === 'svg' && /^(foreignobject|desc|title)$/.test(current);
++        const mathPoint = parent.namespace === 'math' && (
++          (/^(mi|mo|mn|ms|mtext)$/.test(current) && !/^(mglyph|malignmark)$/.test(tag)) ||
++          (current === 'annotation-xml' && (tag === 'svg' || parent.attrs.some(function(attr) {
++            return /^encoding$/i.test(attr.name) && /^(text\/html|application\/xhtml\+xml)$/i.test(attr.value);
++          })))
++        );
++        if (!svgPoint && !mathPoint) return parent.namespace;
++      }
++      return tag === 'svg' || tag === 'math' ? tag : '';
 +    }
 +
 +    function openFallback(tagName) {
@@ -1255,7 +1275,7 @@ index 17e3bdd..251feeb 100644
            attrs: []
          };
          input = input.slice(start[0].length);
-@@ -283,7 +575,7 @@ class HTMLParser {
+@@ -283,7 +595,7 @@ class HTMLParser {
      }
  
      async function closeIfFound(tagName) {
@@ -1264,7 +1284,7 @@ index 17e3bdd..251feeb 100644
          await parseEndTag('', tagName);
          return true;
        }
-@@ -315,7 +607,7 @@ class HTMLParser {
+@@ -315,7 +627,7 @@ class HTMLParser {
        }
  
        if (!handler.html5 && !inline(tagName)) {
@@ -1273,7 +1293,14 @@ index 17e3bdd..251feeb 100644
            await parseEndTag('', lastTag);
          }
        }
-@@ -388,7 +680,7 @@ class HTMLParser {
+@@ -382,13 +694,13 @@ class HTMLParser {
+       });
+ 
+       if (!unary) {
+-        stack.push({ tag: tagName, attrs: attrs });
++        stack.push({ tag: tagName, namespace: match.namespace, attrs: attrs });
+         lastTag = tagName;
+         unarySlash = '';
        }
  
        if (handler.start) {
@@ -1282,7 +1309,7 @@ index 17e3bdd..251feeb 100644
        }
      }
  
-@@ -467,6 +759,9 @@ exports.HTMLtoXML = function(html) {
+@@ -467,6 +779,9 @@ exports.HTMLtoXML = function(html) {
      comment: function(text) {
        results += '<!--' + text + '-->';
      },

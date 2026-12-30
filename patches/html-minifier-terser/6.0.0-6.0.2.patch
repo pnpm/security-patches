@@ -630,7 +630,7 @@ index 87d29d5..84db42b 100644
        if (end < 0) {
          line += restoreIgnore(restoreCustom(results.shift()));
 diff --git a/src/htmlparser.js b/src/htmlparser.js
-index 382e2e7..1833858 100644
+index 382e2e7..4cfe81f 100644
 --- a/src/htmlparser.js
 +++ b/src/htmlparser.js
 @@ -31,20 +31,19 @@
@@ -804,7 +804,7 @@ index 382e2e7..1833858 100644
              if (handler.doctype) {
                handler.doctype(doctypeMatch[0]);
              }
-@@ -176,18 +233,31 @@ class HTMLParser {
+@@ -176,18 +233,32 @@ class HTMLParser {
            }
  
            // End tag:
@@ -833,14 +833,15 @@ index 382e2e7..1833858 100644
            if (startTagMatch) {
 +            if (keepFallbackRest(html.slice(0, html.length - startTagMatch.rest.length), false, true)) continue;
              html = startTagMatch.rest;
-+            if (fallbackTag.test(startTagMatch.tagName)) startTagMatch.unarySlash = '';
-+            if (fallbackTag.test(startTagMatch.tagName)) {
++            startTagMatch.namespace = elementNamespace(startTagMatch.tagName);
++            if (!startTagMatch.namespace && fallbackTag.test(startTagMatch.tagName)) {
++              startTagMatch.unarySlash = '';
 +              openFallback(startTagMatch.tagName);
 +            }
              await handleStartTag(startTagMatch);
              prevTag = startTagMatch.tagName.toLowerCase();
              continue;
-@@ -195,10 +265,28 @@ class HTMLParser {
+@@ -195,10 +266,28 @@ class HTMLParser {
  
            // Treat `<` as text
            if (handler.continueOnParseError) {
@@ -869,7 +870,7 @@ index 382e2e7..1833858 100644
          var text;
          if (textEnd >= 0) {
            text = html.substring(0, textEnd);
-@@ -209,15 +297,20 @@ class HTMLParser {
+@@ -209,15 +298,20 @@ class HTMLParser {
            html = '';
          }
  
@@ -892,7 +893,7 @@ index 382e2e7..1833858 100644
            }
            else {
              nextTag = '';
-@@ -231,22 +324,28 @@ class HTMLParser {
+@@ -231,22 +325,28 @@ class HTMLParser {
        }
        else {
          var stackedTag = lastTag.toLowerCase();
@@ -928,7 +929,7 @@ index 382e2e7..1833858 100644
  
          await parseEndTag('</' + stackedTag + '>', stackedTag);
        }
-@@ -261,11 +360,83 @@ class HTMLParser {
+@@ -261,11 +361,102 @@ class HTMLParser {
        await parseEndTag();
      }
  
@@ -962,6 +963,25 @@ index 382e2e7..1833858 100644
 +      return pos >= 0 && stack.slice(pos + 1).some(function(entry) {
 +        return fallbackTag.test(entry.tag);
 +      });
++    }
++
++    // A slash closes foreign elements. Integration points switch
++    // their children back to HTML parsing, where that slash is ignored.
++    function elementNamespace(name) {
++      const parent = stack[stack.length - 1];
++      const tag = name.toLowerCase();
++      if (parent && parent.namespace) {
++        const current = parent.tag.toLowerCase();
++        const svgPoint = parent.namespace === 'svg' && /^(foreignobject|desc|title)$/.test(current);
++        const mathPoint = parent.namespace === 'math' && (
++          (/^(mi|mo|mn|ms|mtext)$/.test(current) && !/^(mglyph|malignmark)$/.test(tag)) ||
++          (current === 'annotation-xml' && (tag === 'svg' || parent.attrs.some(function(attr) {
++            return /^encoding$/i.test(attr.name) && /^(text\/html|application\/xhtml\+xml)$/i.test(attr.value);
++          })))
++        );
++        if (!svgPoint && !mathPoint) return parent.namespace;
++      }
++      return tag === 'svg' || tag === 'math' ? tag : '';
 +    }
 +
 +    function openFallback(tagName) {
@@ -1013,7 +1033,7 @@ index 382e2e7..1833858 100644
            attrs: []
          };
          input = input.slice(start[0].length);
-@@ -283,7 +454,7 @@ class HTMLParser {
+@@ -283,7 +474,7 @@ class HTMLParser {
      }
  
      async function closeIfFound(tagName) {
@@ -1022,7 +1042,7 @@ index 382e2e7..1833858 100644
          await parseEndTag('', tagName);
          return true;
        }
-@@ -315,7 +486,7 @@ class HTMLParser {
+@@ -315,7 +506,7 @@ class HTMLParser {
        }
  
        if (!handler.html5 && !inline(tagName)) {
@@ -1031,7 +1051,16 @@ index 382e2e7..1833858 100644
            await parseEndTag('', lastTag);
          }
        }
-@@ -467,6 +638,9 @@ exports.HTMLtoXML = function(html) {
+@@ -382,7 +573,7 @@ class HTMLParser {
+       });
+ 
+       if (!unary) {
+-        stack.push({ tag: tagName, attrs: attrs });
++        stack.push({ tag: tagName, namespace: match.namespace, attrs: attrs });
+         lastTag = tagName;
+         unarySlash = '';
+       }
+@@ -467,6 +658,9 @@ exports.HTMLtoXML = function(html) {
      comment: function(text) {
        results += '<!--' + text + '-->';
      },
