@@ -1,0 +1,169 @@
+diff --git a/dist/commonjs/ignore.js b/dist/commonjs/ignore.js
+index 50ed77d..ac9e1b5 100644
+--- a/dist/commonjs/ignore.js
++++ b/dist/commonjs/ignore.js
+@@ -55,8 +55,15 @@ class Ignore {
+             nonegate: true,
+             windowsPathsNoEscape,
+         };
+-        const slashRoot = cwd?.resolve(root ?? '/').fullpath() ?? '/';
+-        this.slashRoot = (0, minimatch_1.escape)(slashRoot.replace(/\\/g, '/').replace(/\/$/, ''), { magicalBraces: true, windowsPathsNoEscape });
++        const fullRoot = cwd?.resolve(root ?? '/').fullpath() ?? '/';
++        // `\` is a path separator on Windows only. On other platforms it
++        // is a normal character in a file name.
++        const slashRoot = platform === 'win32' ? fullRoot.replace(/\\/g, '/') : fullRoot;
++        // Escape with `\`, because the `[]` form that
++        // `windowsPathsNoEscape` uses cannot write a literal `\`.
++        this.slashRoot = (0, minimatch_1.escape)(slashRoot.replace(/\/$/, ''), {
++            magicalBraces: true,
++        });
+         for (const ign of ignored)
+             this.add(ign);
+     }
+@@ -92,7 +99,15 @@ class Ignore {
+             const glob = p.root() === '/' ?
+                 `${this.slashRoot}/${p.rest()?.globString() ?? ''}`
+                 : p.globString();
+-            const m = new minimatch_1.Minimatch(glob, this.mmopts);
++            // With `windowsPathsNoEscape`, the first parse changed each `\`
++            // path separator to `/`. A `\` in this glob is always an escape.
++            // The braces are expanded already. A second expansion is wrong for
++            // literal braces, and minimatch before 11.0.8 drops a `\` in it.
++            const m = new minimatch_1.Minimatch(glob, {
++                ...this.mmopts,
++                nobrace: true,
++                windowsPathsNoEscape: false,
++            });
+             const children = globParts[globParts.length - 1] === '**';
+             const absolute = p.isAbsolute();
+             if (absolute)
+diff --git a/dist/esm/ignore.js b/dist/esm/ignore.js
+index 2ce6c42..7cd9b3f 100644
+--- a/dist/esm/ignore.js
++++ b/dist/esm/ignore.js
+@@ -52,8 +52,15 @@ export class Ignore {
+             nonegate: true,
+             windowsPathsNoEscape,
+         };
+-        const slashRoot = cwd?.resolve(root ?? '/').fullpath() ?? '/';
+-        this.slashRoot = escape(slashRoot.replace(/\\/g, '/').replace(/\/$/, ''), { magicalBraces: true, windowsPathsNoEscape });
++        const fullRoot = cwd?.resolve(root ?? '/').fullpath() ?? '/';
++        // `\` is a path separator on Windows only. On other platforms it
++        // is a normal character in a file name.
++        const slashRoot = platform === 'win32' ? fullRoot.replace(/\\/g, '/') : fullRoot;
++        // Escape with `\`, because the `[]` form that
++        // `windowsPathsNoEscape` uses cannot write a literal `\`.
++        this.slashRoot = escape(slashRoot.replace(/\/$/, ''), {
++            magicalBraces: true,
++        });
+         for (const ign of ignored)
+             this.add(ign);
+     }
+@@ -89,7 +96,15 @@ export class Ignore {
+             const glob = p.root() === '/' ?
+                 `${this.slashRoot}/${p.rest()?.globString() ?? ''}`
+                 : p.globString();
+-            const m = new Minimatch(glob, this.mmopts);
++            // With `windowsPathsNoEscape`, the first parse changed each `\`
++            // path separator to `/`. A `\` in this glob is always an escape.
++            // The braces are expanded already. A second expansion is wrong for
++            // literal braces, and minimatch before 11.0.8 drops a `\` in it.
++            const m = new Minimatch(glob, {
++                ...this.mmopts,
++                nobrace: true,
++                windowsPathsNoEscape: false,
++            });
+             const children = globParts[globParts.length - 1] === '**';
+             const absolute = p.isAbsolute();
+             if (absolute)
+diff --git a/package.json b/package.json
+index 3becc3d..f6401e0 100644
+--- a/package.json
++++ b/package.json
+@@ -15,17 +15,17 @@
+       ".": {
+         "import": {
+           "types": "./dist/esm/index.d.ts",
+-          "default": "./dist/esm/index.min.js"
++          "default": "./dist/esm/index.js"
+         },
+         "require": {
+           "types": "./dist/commonjs/index.d.ts",
+-          "default": "./dist/commonjs/index.min.js"
++          "default": "./dist/commonjs/index.js"
+         }
+       }
+     }
+   },
+-  "main": "./dist/commonjs/index.min.js",
+-  "module": "./dist/esm/index.min.js",
++  "main": "./dist/commonjs/index.js",
++  "module": "./dist/esm/index.js",
+   "types": "./dist/commonjs/index.d.ts",
+   "exports": {
+     "./package.json": "./package.json",
+@@ -42,11 +42,11 @@
+     ".": {
+       "import": {
+         "types": "./dist/esm/index.d.ts",
+-        "default": "./dist/esm/index.min.js"
++        "default": "./dist/esm/index.js"
+       },
+       "require": {
+         "types": "./dist/commonjs/index.d.ts",
+-        "default": "./dist/commonjs/index.min.js"
++        "default": "./dist/commonjs/index.js"
+       }
+     }
+   },
+diff --git a/src/ignore.ts b/src/ignore.ts
+index 5e3b95a..b7f19ad 100644
+--- a/src/ignore.ts
++++ b/src/ignore.ts
+@@ -83,11 +83,16 @@ export class Ignore implements IgnoreLike {
+       nonegate: true,
+       windowsPathsNoEscape,
+     }
+-    const slashRoot = cwd?.resolve(root ?? '/').fullpath() ?? '/'
+-    this.slashRoot = escape(
+-      slashRoot.replace(/\\/g, '/').replace(/\/$/, ''),
+-      { magicalBraces: true, windowsPathsNoEscape },
+-    )
++    const fullRoot = cwd?.resolve(root ?? '/').fullpath() ?? '/'
++    // `\` is a path separator on Windows only. On other platforms it
++    // is a normal character in a file name.
++    const slashRoot =
++      platform === 'win32' ? fullRoot.replace(/\\/g, '/') : fullRoot
++    // Escape with `\`, because the `[]` form that
++    // `windowsPathsNoEscape` uses cannot write a literal `\`.
++    this.slashRoot = escape(slashRoot.replace(/\/$/, ''), {
++      magicalBraces: true,
++    })
+     for (const ign of ignored) this.add(ign)
+   }
+ 
+@@ -124,7 +129,15 @@ export class Ignore implements IgnoreLike {
+         p.root() === '/' ?
+           `${this.slashRoot}/${p.rest()?.globString() ?? ''}`
+         : p.globString()
+-      const m = new Minimatch(glob, this.mmopts)
++      // With `windowsPathsNoEscape`, the first parse changed each `\`
++      // path separator to `/`. A `\` in this glob is always an escape.
++      // The braces are expanded already. A second expansion is wrong for
++      // literal braces, and minimatch before 11.0.8 drops a `\` in it.
++      const m = new Minimatch(glob, {
++        ...this.mmopts,
++        nobrace: true,
++        windowsPathsNoEscape: false,
++      })
+       const children = globParts[globParts.length - 1] === '**'
+       const absolute = p.isAbsolute()
+       if (absolute) this.absolute.push(m)
+diff --git a/dist/commonjs/index.min.js b/dist/commonjs/index.min.js
+deleted file mode 100644
+diff --git a/dist/commonjs/index.min.js.map b/dist/commonjs/index.min.js.map
+deleted file mode 100644
+diff --git a/dist/esm/index.min.js b/dist/esm/index.min.js
+deleted file mode 100644
+diff --git a/dist/esm/index.min.js.map b/dist/esm/index.min.js.map
+deleted file mode 100644
