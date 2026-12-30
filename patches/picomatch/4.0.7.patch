@@ -1,8 +1,8 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..f700fe640a0d34b315945d142795801852c54790 100644
+index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..975a9ef801f12c6454c32c04d0170d1d12e5196e 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -346,6 +346,500 @@ const analyzeRepeatedExtglob = (body, options) => {
+@@ -346,6 +346,519 @@ const analyzeRepeatedExtglob = (body, options) => {
    return { risky: false };
  };
  
@@ -323,23 +323,42 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..f700fe640a0d34b315945d1427958018
 +      }
 +    }
 +
-+    // Within a path segment, a run of wildcard alternatives can be
-+    // reduced to its first and last branch. Stop the first wildcard
-+    // at the earliest compatible junction and let the last absorb
-+    // the intervening copies. Limit the size of the pair expansion.
++    // Within one segment, revisiting a suffix is redundant: the first
++    // star can absorb everything up to the last copy of that suffix.
++    // Build paths through distinct suffixes, stopping at the first
++    // compatible junction each time. Moving a junction earlier just
++    // gives the following star more text to absorb.
 +    if (branches.length <= 8 && body.length <= 512 &&
 +      branches.every(branch => /^[a-zA-Z0-9_-]*\*[a-zA-Z0-9_.-]+$/.test(branch))) {
-+      const parts = branches.map(branch => branch.split('*').map(utils.escapeRegex));
++      const parts = distinct(branches).map(branch => branch.split('*').map(utils.escapeRegex));
 +      const star = opts.bash ? '.*?' : capturedStar;
 +      const unit = opts.bash ? '.' : chars.QMARK;
++      // Use the literal fallback for an oversized expansion. Never
++      // return a partial set of paths when the budget runs out.
++      let budget = Math.min(MAX_LENGTH, body.length * 256);
++      const paths = (suffix, seen) => {
++        const choices = [star + suffix];
++        budget -= star.length + suffix.length + 5;
++        if (budget < 0) return null;
++        seen.add(suffix);
++        for (const [start, end] of parts) {
++          if (!start || seen.has(end)) continue;
++          const junction = suffix + start;
++          const step = '(?:(?!' + junction + ')' + unit + ')*' + junction;
++          budget -= step.length + 1;
++          const rest = paths(end, seen);
++          if (rest === null) return null;
++          choices.push(step + rest);
++        }
++        seen.delete(suffix);
++        return choices.length === 1 ? choices[0] : '(?:' + choices.join('|') + ')';
++      };
 +      const choices = [];
 +      for (const [prefix, suffix] of parts) {
-+        choices.push(prefix + star + suffix);
-+        for (const [start, end] of parts) {
-+          if (!start || end === suffix) continue;
-+          const junction = suffix + start;
-+          choices.push(prefix + '(?:(?!' + junction + ')' + unit + ')*' + junction + star + end);
-+        }
++        budget -= prefix.length + 1;
++        const rest = paths(suffix, new Set());
++        if (rest === null) return { risky: true };
++        choices.push(prefix + rest);
 +      }
 +      return bounded(choices.join('|'));
 +    }
@@ -503,7 +522,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..f700fe640a0d34b315945d1427958018
  /**
   * Parse the given input string.
   * @param {String} input
-@@ -510,7 +1004,8 @@ const parse = (input, options) => {
+@@ -510,7 +1023,8 @@ const parse = (input, options) => {
  
      if (tok.value || tok.output) append(tok);
      if (prev && prev.type === 'text' && tok.type === 'text') {
@@ -513,7 +532,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..f700fe640a0d34b315945d1427958018
        prev.value += tok.value;
        return;
      }
-@@ -539,7 +1034,15 @@ const parse = (input, options) => {
+@@ -539,7 +1053,15 @@ const parse = (input, options) => {
    const extglobClose = token => {
      const literal = input.slice(token.startIndex, state.index + 1);
      const body = input.slice(token.startIndex + 2, state.index);
@@ -530,7 +549,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..f700fe640a0d34b315945d1427958018
  
      if ((token.type === 'plus' || token.type === 'star') && analysis.risky) {
        const safeOutput = analysis.safeOutput
-@@ -548,6 +1051,8 @@ const parse = (input, options) => {
+@@ -548,6 +1070,8 @@ const parse = (input, options) => {
        const open = tokens[token.tokensIndex];
  
        open.type = 'text';
@@ -539,7 +558,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..f700fe640a0d34b315945d1427958018
        open.value = literal;
        open.output = safeOutput || utils.escapeRegex(literal);
  
-@@ -560,11 +1065,16 @@ const parse = (input, options) => {
+@@ -560,11 +1084,16 @@ const parse = (input, options) => {
        state.output = token.output + open.output;
        state.backtrack = true;
  
@@ -557,7 +576,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..f700fe640a0d34b315945d1427958018
      let output = token.close + (opts.capture ? ')' : '');
      let rest;
  
-@@ -595,7 +1105,7 @@ const parse = (input, options) => {
+@@ -595,7 +1124,7 @@ const parse = (input, options) => {
        }
      }
  
@@ -566,7 +585,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..f700fe640a0d34b315945d1427958018
      decrement('parens');
    };
  
-@@ -1080,7 +1590,9 @@ const parse = (input, options) => {
+@@ -1080,7 +1609,9 @@ const parse = (input, options) => {
        }
  
        if ((prev && (prev.type === 'bracket' || prev.type === 'paren' || prev.type === 'brace')) || state.parens > 0) {
@@ -577,7 +596,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..f700fe640a0d34b315945d1427958018
          continue;
        }
  
-@@ -1264,7 +1776,9 @@ const parse = (input, options) => {
+@@ -1264,7 +1795,9 @@ const parse = (input, options) => {
      }
  
      if (prev && (prev.type === 'bracket' || prev.type === 'paren') && opts.regex === true) {
