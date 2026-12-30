@@ -55,42 +55,49 @@ index 50ed77d..83f2e66 100644
              const absolute = p.isAbsolute();
              if (absolute)
 diff --git a/dist/commonjs/walker.js b/dist/commonjs/walker.js
-index 7dfaa52..2f2f962 100644
+index a3ac957..cbaf7d5 100644
 --- a/dist/commonjs/walker.js
 +++ b/dist/commonjs/walker.js
-@@ -7,6 +7,7 @@ exports.GlobStream = exports.GlobWalker = exports.GlobUtil = void 0;
-  *
-  * @module
+@@ -9,2 +9,3 @@ exports.GlobStream = exports.GlobWalker = exports.GlobUtil = void 0;
   */
 +const minimatch_1 = require("minimatch");
  const minipass_1 = require("minipass");
- const ignore_js_1 = require("./ignore.js");
- const processor_js_1 = require("./processor.js");
-@@ -164,8 +165,22 @@ class GlobUtil {
-     #matchEmitChecked(e, absolute) {
-         // we know we have an ignore if this is false, but TS doesn't
+@@ -28,2 +29,3 @@ class GlobUtil {
+     #ignore;
++    #literalIgnore;
+     #sep;
+@@ -59,6 +61,8 @@ class GlobUtil {
+     #ignored(path) {
+-        return this.seen.has(path) || !!this.#ignore?.ignored?.(path);
++        return this.seen.has(path) || !!this.#ignore?.ignored?.(path) ||
++            !!this.#literalIgnore?.ignored(path);
+     }
+     #childrenIgnored(path) {
+-        return !!this.#ignore?.childrenIgnored?.(path);
++        return !!this.#ignore?.childrenIgnored?.(path) ||
++            !!this.#literalIgnore?.childrenIgnored(path);
+     }
+@@ -163,4 +167,18 @@ class GlobUtil {
          if (!this.includeChildMatches && this.#ignore?.add) {
 -            const ign = `${e.relativePosix()}/**`;
 -            this.#ignore.add(ign);
 +            // The path is a literal string, not a pattern.
 +            const path = e.relativePosix();
-+            if (this.#ignore instanceof ignore_js_1.Ignore) {
++            const { windowsPathsNoEscape, allowWindowsEscape } = this.opts;
++            const noEscape = windowsPathsNoEscape || allowWindowsEscape === false;
++            // Older parsers expand braces even inside character classes.
++            // Match these paths separately without widening the custom filter.
++            if (this.#ignore instanceof ignore_js_1.Ignore || (noEscape && /[{}\\]/.test(path))) {
++                const filter = this.#ignore instanceof ignore_js_1.Ignore ? this.#ignore
++                    : (this.#literalIgnore || (this.#literalIgnore = new ignore_js_1.Ignore([], this.opts)));
 +                const ign = (0, minimatch_1.escape)(path, { magicalBraces: true });
-+                this.#ignore.add(`${ign}/**`, true);
++                filter.add(`${ign}/**`, true);
 +            }
 +            else {
-+                const { windowsPathsNoEscape, allowWindowsEscape } = this.opts;
-+                const ign = (0, minimatch_1.escape)(path, {
-+                    windowsPathsNoEscape: !!windowsPathsNoEscape || allowWindowsEscape === false,
-+                    magicalBraces: true,
-+                });
-+                // minimatch before 11.0.8 expands the braces in `[{]`, so match them
-+                // with the narrow ranges `[z-|]` and `[|-~]`.
-+                this.#ignore.add(`${ign.replace(/\[\{\]/g, '[z-|]').replace(/\[\}\]/g, '[|-~]')}/**`);
++                const pattern = noEscape ? path.replace(/[?*()[\]]/g, '[$&]') : (0, minimatch_1.escape)(path, { magicalBraces: true });
++                this.#ignore.add(`${pattern}/**`);
 +            }
          }
-         const abs = this.opts.absolute === undefined ? absolute : this.opts.absolute;
-         this.seen.add(e);
 diff --git a/dist/esm/ignore.js b/dist/esm/ignore.js
 index 2ce6c42..6a7750b 100644
 --- a/dist/esm/ignore.js
@@ -148,42 +155,49 @@ index 2ce6c42..6a7750b 100644
              const absolute = p.isAbsolute();
              if (absolute)
 diff --git a/dist/esm/walker.js b/dist/esm/walker.js
-index 35aa7ae..17f69c0 100644
+index e9da55d..02211ae 100644
 --- a/dist/esm/walker.js
 +++ b/dist/esm/walker.js
-@@ -4,6 +4,7 @@
-  *
-  * @module
+@@ -6,2 +6,3 @@
   */
 +import { escape } from 'minimatch';
  import { Minipass } from 'minipass';
- import { Ignore } from './ignore.js';
- import { MatchRecord, Processor } from './processor.js';
-@@ -161,8 +162,22 @@ export class GlobUtil {
-     #matchEmitChecked(e, absolute) {
-         // we know we have an ignore if this is false, but TS doesn't
+@@ -25,2 +26,3 @@ export class GlobUtil {
+     #ignore;
++    #literalIgnore;
+     #sep;
+@@ -56,6 +58,8 @@ export class GlobUtil {
+     #ignored(path) {
+-        return this.seen.has(path) || !!this.#ignore?.ignored?.(path);
++        return this.seen.has(path) || !!this.#ignore?.ignored?.(path) ||
++            !!this.#literalIgnore?.ignored(path);
+     }
+     #childrenIgnored(path) {
+-        return !!this.#ignore?.childrenIgnored?.(path);
++        return !!this.#ignore?.childrenIgnored?.(path) ||
++            !!this.#literalIgnore?.childrenIgnored(path);
+     }
+@@ -160,4 +164,18 @@ export class GlobUtil {
          if (!this.includeChildMatches && this.#ignore?.add) {
 -            const ign = `${e.relativePosix()}/**`;
 -            this.#ignore.add(ign);
 +            // The path is a literal string, not a pattern.
 +            const path = e.relativePosix();
-+            if (this.#ignore instanceof Ignore) {
++            const { windowsPathsNoEscape, allowWindowsEscape } = this.opts;
++            const noEscape = windowsPathsNoEscape || allowWindowsEscape === false;
++            // Older parsers expand braces even inside character classes.
++            // Match these paths separately without widening the custom filter.
++            if (this.#ignore instanceof Ignore || (noEscape && /[{}\\]/.test(path))) {
++                const filter = this.#ignore instanceof Ignore ? this.#ignore
++                    : (this.#literalIgnore || (this.#literalIgnore = new Ignore([], this.opts)));
 +                const ign = escape(path, { magicalBraces: true });
-+                this.#ignore.add(`${ign}/**`, true);
++                filter.add(`${ign}/**`, true);
 +            }
 +            else {
-+                const { windowsPathsNoEscape, allowWindowsEscape } = this.opts;
-+                const ign = escape(path, {
-+                    windowsPathsNoEscape: !!windowsPathsNoEscape || allowWindowsEscape === false,
-+                    magicalBraces: true,
-+                });
-+                // minimatch before 11.0.8 expands the braces in `[{]`, so match them
-+                // with the narrow ranges `[z-|]` and `[|-~]`.
-+                this.#ignore.add(`${ign.replace(/\[\{\]/g, '[z-|]').replace(/\[\}\]/g, '[|-~]')}/**`);
++                const pattern = noEscape ? path.replace(/[?*()[\]]/g, '[$&]') : escape(path, { magicalBraces: true });
++                this.#ignore.add(`${pattern}/**`);
 +            }
          }
-         const abs = this.opts.absolute === undefined ? absolute : this.opts.absolute;
-         this.seen.add(e);
 diff --git a/package.json b/package.json
 index 3becc3d..f6401e0 100644
 --- a/package.json

@@ -37,77 +37,85 @@ index 5f1fde0..3d24584 100644
              const absolute = p.isAbsolute();
              if (absolute)
 diff --git a/dist/commonjs/walker.js b/dist/commonjs/walker.js
+index fc16469..7c21a05 100644
 --- a/dist/commonjs/walker.js
 +++ b/dist/commonjs/walker.js
-@@ -77,8 +77,6 @@ class GlobUtil {
-         }
+@@ -28,4 +28,5 @@ class GlobUtil {
+     #onResume = [];
+     #ignore;
++    #literalIgnore;
+     #sep;
+     signal;
+@@ -59,8 +60,10 @@ class GlobUtil {
+     }
+     #ignored(path) {
+-        return this.seen.has(path) || !!this.#ignore?.ignored?.(path);
++        return this.seen.has(path) || !!this.#ignore?.ignored?.(path) ||
++            !!this.#literalIgnore?.ignored(path);
+     }
+     #childrenIgnored(path) {
+-        return !!this.#ignore?.childrenIgnored?.(path);
++        return !!this.#ignore?.childrenIgnored?.(path) ||
++            !!this.#literalIgnore?.childrenIgnored(path);
+     }
+     // backpressure mechanism
+@@ -80,6 +83,4 @@ class GlobUtil {
      }
      onResume(fn) {
 -        if (this.signal?.aborted)
 -            return;
          /* c8 ignore start */
          if (!this.paused) {
-             fn();
-@@ -150,8 +148,21 @@ class GlobUtil {
-             return;
+@@ -153,6 +154,19 @@ class GlobUtil {
          // we know we have an ignore if this is false, but TS doesn't
          if (!this.includeChildMatches && this.#ignore?.add) {
 -            const ign = `${e.relativePosix()}/**`;
 -            this.#ignore.add(ign);
 +            const path = e.relativePosix();
 +            const ign = path.replace(/[?*()[\]{}\\]/g, '\\$&');
-+            if (this.#ignore instanceof ignore_js_1.Ignore) {
-+                this.#ignore.add(`${ign}/**`, true);
++            const { windowsPathsNoEscape, allowWindowsEscape } = this.opts;
++            const noEscape = windowsPathsNoEscape || allowWindowsEscape === false;
++            // Older parsers expand braces even inside character classes.
++            // Match these paths separately without widening the custom filter.
++            if (this.#ignore instanceof ignore_js_1.Ignore || (noEscape && /[{}\\]/.test(path))) {
++                const filter = this.#ignore instanceof ignore_js_1.Ignore ? this.#ignore
++                    : (this.#literalIgnore || (this.#literalIgnore = new ignore_js_1.Ignore([], this.opts)));
++                filter.add(`${ign}/**`, true);
 +            }
 +            else {
-+                // A custom ignore parser may treat backslashes as separators.
-+                // Older minimatch expands the braces in `[{]`, so match them with
-+                // the narrow ranges `[z-|]` and `[|-~]`.
-+                const { windowsPathsNoEscape, allowWindowsEscape } = this.opts;
-+                const pattern = windowsPathsNoEscape || allowWindowsEscape === false ?
-+                    path.replace(/[?*()[\]]/g, '[$&]')
-+                        .replace(/\{/g, '[z-|]').replace(/\}/g, '[|-~]') : ign;
++                const pattern = noEscape ? path.replace(/[?*()[\]]/g, '[$&]') : ign;
 +                this.#ignore.add(`${pattern}/**`);
 +            }
          }
          const abs = this.opts.absolute === undefined ? absolute : this.opts.absolute;
-         this.seen.add(e);
-@@ -185,7 +196,7 @@ class GlobUtil {
-     walkCB(target, patterns, cb) {
+@@ -188,5 +202,5 @@ class GlobUtil {
          /* c8 ignore start */
          if (this.signal?.aborted)
 -            cb();
 +            return cb();
          /* c8 ignore stop */
          this.walkCB2(target, patterns, new processor_js_1.Processor(this.opts), cb);
-     }
-@@ -193,7 +204,7 @@ class GlobUtil {
-         if (this.#childrenIgnored(target))
+@@ -196,5 +210,5 @@ class GlobUtil {
              return cb();
          if (this.signal?.aborted)
 -            cb();
 +            return cb();
          if (this.paused) {
              this.onResume(() => this.walkCB2(target, patterns, processor, cb));
-             return;
-@@ -249,7 +260,7 @@ class GlobUtil {
-     walkCBSync(target, patterns, cb) {
+@@ -252,5 +266,5 @@ class GlobUtil {
          /* c8 ignore start */
          if (this.signal?.aborted)
 -            cb();
 +            return cb();
          /* c8 ignore stop */
          this.walkCB2Sync(target, patterns, new processor_js_1.Processor(this.opts), cb);
-     }
-@@ -257,7 +268,7 @@ class GlobUtil {
-         if (this.#childrenIgnored(target))
+@@ -260,5 +274,5 @@ class GlobUtil {
              return cb();
          if (this.signal?.aborted)
 -            cb();
 +            return cb();
          if (this.paused) {
              this.onResume(() => this.walkCB2Sync(target, patterns, processor, cb));
-             return;
 diff --git a/dist/esm/ignore.js b/dist/esm/ignore.js
 index 539c4a4..29c2cb7 100644
 --- a/dist/esm/ignore.js
@@ -147,74 +155,82 @@ index 539c4a4..29c2cb7 100644
              const absolute = p.isAbsolute();
              if (absolute)
 diff --git a/dist/esm/walker.js b/dist/esm/walker.js
+index a39706b..8aa1af6 100644
 --- a/dist/esm/walker.js
 +++ b/dist/esm/walker.js
-@@ -74,8 +74,6 @@ export class GlobUtil {
-         }
+@@ -25,4 +25,5 @@ export class GlobUtil {
+     #onResume = [];
+     #ignore;
++    #literalIgnore;
+     #sep;
+     signal;
+@@ -56,8 +57,10 @@ export class GlobUtil {
+     }
+     #ignored(path) {
+-        return this.seen.has(path) || !!this.#ignore?.ignored?.(path);
++        return this.seen.has(path) || !!this.#ignore?.ignored?.(path) ||
++            !!this.#literalIgnore?.ignored(path);
+     }
+     #childrenIgnored(path) {
+-        return !!this.#ignore?.childrenIgnored?.(path);
++        return !!this.#ignore?.childrenIgnored?.(path) ||
++            !!this.#literalIgnore?.childrenIgnored(path);
+     }
+     // backpressure mechanism
+@@ -77,6 +80,4 @@ export class GlobUtil {
      }
      onResume(fn) {
 -        if (this.signal?.aborted)
 -            return;
          /* c8 ignore start */
          if (!this.paused) {
-             fn();
-@@ -147,8 +145,21 @@ export class GlobUtil {
-             return;
+@@ -150,6 +151,19 @@ export class GlobUtil {
          // we know we have an ignore if this is false, but TS doesn't
          if (!this.includeChildMatches && this.#ignore?.add) {
 -            const ign = `${e.relativePosix()}/**`;
 -            this.#ignore.add(ign);
 +            const path = e.relativePosix();
 +            const ign = path.replace(/[?*()[\]{}\\]/g, '\\$&');
-+            if (this.#ignore instanceof Ignore) {
-+                this.#ignore.add(`${ign}/**`, true);
++            const { windowsPathsNoEscape, allowWindowsEscape } = this.opts;
++            const noEscape = windowsPathsNoEscape || allowWindowsEscape === false;
++            // Older parsers expand braces even inside character classes.
++            // Match these paths separately without widening the custom filter.
++            if (this.#ignore instanceof Ignore || (noEscape && /[{}\\]/.test(path))) {
++                const filter = this.#ignore instanceof Ignore ? this.#ignore
++                    : (this.#literalIgnore || (this.#literalIgnore = new Ignore([], this.opts)));
++                filter.add(`${ign}/**`, true);
 +            }
 +            else {
-+                // A custom ignore parser may treat backslashes as separators.
-+                // Older minimatch expands the braces in `[{]`, so match them with
-+                // the narrow ranges `[z-|]` and `[|-~]`.
-+                const { windowsPathsNoEscape, allowWindowsEscape } = this.opts;
-+                const pattern = windowsPathsNoEscape || allowWindowsEscape === false ?
-+                    path.replace(/[?*()[\]]/g, '[$&]')
-+                        .replace(/\{/g, '[z-|]').replace(/\}/g, '[|-~]') : ign;
++                const pattern = noEscape ? path.replace(/[?*()[\]]/g, '[$&]') : ign;
 +                this.#ignore.add(`${pattern}/**`);
 +            }
          }
          const abs = this.opts.absolute === undefined ? absolute : this.opts.absolute;
-         this.seen.add(e);
-@@ -182,7 +193,7 @@ export class GlobUtil {
-     walkCB(target, patterns, cb) {
+@@ -185,5 +199,5 @@ export class GlobUtil {
          /* c8 ignore start */
          if (this.signal?.aborted)
 -            cb();
 +            return cb();
          /* c8 ignore stop */
          this.walkCB2(target, patterns, new Processor(this.opts), cb);
-     }
-@@ -190,7 +201,7 @@ export class GlobUtil {
-         if (this.#childrenIgnored(target))
+@@ -193,5 +207,5 @@ export class GlobUtil {
              return cb();
          if (this.signal?.aborted)
 -            cb();
 +            return cb();
          if (this.paused) {
              this.onResume(() => this.walkCB2(target, patterns, processor, cb));
-             return;
-@@ -246,7 +257,7 @@ export class GlobUtil {
-     walkCBSync(target, patterns, cb) {
+@@ -249,5 +263,5 @@ export class GlobUtil {
          /* c8 ignore start */
          if (this.signal?.aborted)
 -            cb();
 +            return cb();
          /* c8 ignore stop */
          this.walkCB2Sync(target, patterns, new Processor(this.opts), cb);
-     }
-@@ -254,7 +265,7 @@ export class GlobUtil {
-         if (this.#childrenIgnored(target))
+@@ -257,5 +271,5 @@ export class GlobUtil {
              return cb();
          if (this.signal?.aborted)
 -            cb();
 +            return cb();
          if (this.paused) {
              this.onResume(() => this.walkCB2Sync(target, patterns, processor, cb));
-             return;
