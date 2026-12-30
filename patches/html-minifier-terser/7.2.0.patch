@@ -1,5 +1,5 @@
 diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
-index c876d72..d765dee 100644
+index c876d72..40688a2 100644
 --- a/dist/htmlminifier.cjs
 +++ b/dist/htmlminifier.cjs
 @@ -55,7 +55,7 @@ const qnameCapture = (function () {
@@ -11,21 +11,243 @@ index c876d72..d765dee 100644
  const doctype = /^<!DOCTYPE\s?[^>]+>/i;
  
  let IS_REGEX_CAPTURING_BROKEN = false;
-@@ -222,9 +222,11 @@ class HTMLParser {
+@@ -85,6 +85,64 @@ const nonPhrasing = new CaseInsensitiveSet(['address', 'article', 'aside', 'base
+ 
+ const reCache = {};
+ 
++const reAttributeStart = /[ \t\n\f\r/]*(?:(>)|[^ \t\n\f\r/>][^ \t\n\f\r/>=]*(?:[ \t\n\f\r]*=[ \t\n\f\r]*(["']?))?)/y;
++const reUnquotedEnd = /[ \t\n\f\r>]/g;
++
++// Finds the end of the tag at the start of `html` like browsers do, returns -1 if it is never closed
++function findTagEnd(html) {
++  let pos = html.search(/[ \t\n\f\r/>]/);
++  while (pos >= 0 && pos < html.length) {
++    reAttributeStart.lastIndex = pos;
++    const match = reAttributeStart.exec(html);
++    if (!match) {
++      return -1;
++    }
++    pos = reAttributeStart.lastIndex;
++    if (match[1]) {
++      return pos;
++    }
++    if (match[2]) {
++      pos = html.indexOf(match[2], pos) + 1 || -1;
++    } else if (match[2] === '') {
++      reUnquotedEnd.lastIndex = pos;
++      const end = reUnquotedEnd.exec(html);
++      pos = end ? end.index : -1;
++    }
++  }
++  return -1;
++}
++
++// Like `findTagEnd`, but also for comments, where it finds the start of the end delimiter
++function findMarkupEnd(html) {
++  if (html.charAt(1) === '!') {
++    return html.search(html.charAt(2) === '[' ? /\]>/ : /--!?>/);
++  }
++  return findTagEnd(html);
++}
++
++// Whether `source` is a single token, i.e. whether browsers also find its end only at the end of the string
++function endsLast(source, reToken) {
++  const match = reToken.exec(source);
++  return Boolean(match) && match[0].length === source.length;
++}
++
++// Whether a placeholder in an attribute value stands for text with the quote that ends the value,
++// or with any quote if the value is unquoted
++function holdsOwnQuote(attr, toSource) {
++  for (let i = 1; i < attr.length; i++) {
++    const value = attr[i];
++    const source = value ? toSource(value) : value;
++    if (source !== value) {
++      const quote = attr[0].slice(0, attr[0].lastIndexOf(value)).trim().slice(-1);
++      if (quote === '"' || quote === '\'' ? source.indexOf(quote) !== -1 : quote === '=' && /["']/.test(source)) {
++        return true;
++      }
++    }
++  }
++  const written = toSource(attr[0]);
++  return written !== attr[0] && findTagEnd('<a ' + written + '>') < 0;
++}
++
+ function attrForHandler(handler) {
+   let pattern = singleAttrIdentifier.source +
+     '(?:\\s*(' + joinSingleAttrAssigns(handler) + ')' +
+@@ -125,10 +183,46 @@ class HTMLParser {
+     const stack = []; let lastTag;
+     const attribute = attrForHandler(handler);
+     let last, prevTag, nextTag;
++    // Ignored fragments and markup are matched before the markup is parsed, so that a match may start in
++    // one value and end in another. Browsers then read the markup differently, which only stays safe as written.
++    const toSource =
++      handler.toSource ||
++      function (text) {
++        return text;
++      };
++    function hidesMarkup(token, isDoctype, ownQuote) {
++      const source = toSource(token);
++      if (source === token) return false;
++      const end = isDoctype ? source.indexOf('>') + 1 : findTagEnd(source);
++      if (end < 0) return true;
++      // Attribute-position fragments may contain PHP conditionals.
++      return (ownQuote ? /<[a-z!/?]/i : /<[a-z!/]/i).test(source.slice(end));
++    }
++
++    function keepRest(rest) {
++      handler.rest(rest);
++      html = '';
++      stack.length = 0;
++      lastTag = '';
++    }
++    // What was already checked, as the length of the input after it, so that nothing is scanned repeatedly
++    let textChecked = Infinity;
++    let tagChecked = Infinity;
++    let ignoredFound = Infinity;
++
+     while (html) {
+       last = html;
+       // Make sure we're not in a script or style element
+       if (!lastTag || !special.has(lastTag)) {
++        // Browsers read the content of these elements as text up to the end tag
++        if (handler.toSource && html.length <= textChecked && /^(?:textarea|title)$/i.test(lastTag)) {
++          const textLength = html.search(/<\/(?:textarea|title)/i);
++          if (/<\/(?:textarea|title)/i.test(toSource(textLength < 0 ? html : html.slice(0, textLength)))) {
++            keepRest(html);
++            continue;
++          }
++          textChecked = textLength < 0 ? 0 : html.length - textLength;
++        }
+         let textEnd = html.indexOf('<');
+         if (textEnd === 0) {
+           // Comment:
+@@ -136,6 +230,13 @@ class HTMLParser {
+             const commentEnd = html.indexOf('-->');
+ 
+             if (commentEnd >= 0) {
++              // Without the `<`, as the comment may be a placeholder itself
++              const comment = html.substring(1, commentEnd + 3);
++              const commentSource = toSource(comment);
++              if (commentSource !== comment && !endsLast(commentSource, /^!--(?:-?>|[\s\S]*?--!?>)/)) {
++                keepRest(html);
++                continue;
++              }
+               if (handler.comment) {
+                 await handler.comment(html.substring(4, commentEnd));
+               }
+@@ -150,6 +251,10 @@ class HTMLParser {
+             const conditionalEnd = html.indexOf(']>');
+ 
+             if (conditionalEnd >= 0) {
++              if (!endsLast(toSource(html.substring(0, conditionalEnd + 2)), /^[\s\S]*?\]>/)) {
++                keepRest(html);
++                continue;
++              }
+               if (handler.comment) {
+                 await handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
+               }
+@@ -162,6 +267,10 @@ class HTMLParser {
+           // Doctype:
+           const doctypeMatch = html.match(doctype);
+           if (doctypeMatch) {
++            if (handler.toSource && hidesMarkup(doctypeMatch[0], true, false)) {
++              keepRest(html);
++              continue;
++            }
+             if (handler.doctype) {
+               handler.doctype(doctypeMatch[0]);
+             }
+@@ -173,6 +282,10 @@ class HTMLParser {
+           // End tag:
+           const endTagMatch = html.match(endTag);
+           if (endTagMatch) {
++            if (handler.toSource && hidesMarkup(endTagMatch[0], false, false)) {
++              keepRest(html);
++              continue;
++            }
+             html = html.substring(endTagMatch[0].length);
+             await replaceAsync(endTagMatch[0], endTag, parseEndTag);
+             prevTag = '/' + endTagMatch[1].toLowerCase();
+@@ -182,12 +295,39 @@ class HTMLParser {
+           // Start tag:
+           const startTagMatch = parseStartTag(html);
+           if (startTagMatch) {
++            if (handler.toSource) {
++              const ownQuote = startTagMatch.attrs.some((attr) => holdsOwnQuote(attr, toSource));
++              if (hidesMarkup(html.slice(0, html.length - startTagMatch.rest.length), false, ownQuote)) {
++                keepRest(html);
++                continue;
++              }
++              if (ownQuote) {
++                startTagMatch.written = toSource(startTagMatch.attrs.map((attr) => attr[0]).join(''));
++              }
++            }
+             html = startTagMatch.rest;
+             await handleStartTag(startTagMatch);
+             prevTag = startTagMatch.tagName.toLowerCase();
+             continue;
+           }
+ 
++          // An ignored fragment may also hide the end of a tag or comment
++          if (handler.toSource && html.length <= tagChecked && /^<(?:\/?[a-z]|!--|!\[)/i.test(html)) {
++            if (html.length <= ignoredFound) {
++              const ignoredStart = html.search(handler.ignoredPattern);
++              ignoredFound = ignoredStart < 0 ? 0 : html.length - ignoredStart;
++            }
++            if (ignoredFound) {
++              const markupEnd = findMarkupEnd(html.slice(0, html.length - ignoredFound));
++              if (markupEnd >= 0) {
++                tagChecked = html.length - markupEnd;
++              } else if (handler.continueOnParseError || findMarkupEnd(toSource(html)) >= 0) {
++                keepRest(html);
++                continue;
++              }
++            }
++          }
++
+           // Treat `<` as text
+           if (handler.continueOnParseError) {
+             textEnd = html.indexOf('<', 1);
+@@ -222,9 +362,25 @@ class HTMLParser {
          prevTag = '';
        } else {
          const stackedTag = lastTag.toLowerCase();
 -        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
 +        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('^([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
- 
--        html = await replaceAsync(html, reStackedTag, async (_, text) => {
++
 +        // Without a `>` after the first end tag, the pattern scans the rest again from each other one
 +        const stackedTagStart = html.search(new RegExp('</' + stackedTag, 'i'));
-+        if (stackedTagStart >= 0 && html.indexOf('>', stackedTagStart) >= 0) html = await replaceAsync(html, reStackedTag, async (_, text) => {
++        const hasStackedEnd = stackedTagStart >= 0 && html.indexOf('>', stackedTagStart) >= 0;
++        const sourceText = handler.toSource && hasStackedEnd && reStackedTag.exec(html);
++        if (sourceText) {
++          // The comments around ignored markup are removed, which must not end the element early either
++          const rawSource = toSource(sourceText[0]);
++          if (
++            !endsLast(rawSource, reStackedTag) ||
++            !endsLast(rawSource.split('<!-- htmlmin:ignore -->').join(''), reStackedTag)
++          ) {
++            keepRest(html);
++            continue;
++          }
++        }
+ 
+-        html = await replaceAsync(html, reStackedTag, async (_, text) => {
++        if (hasStackedEnd) html = await replaceAsync(html, reStackedTag, async (_, text) => {
            if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
              text = text
                .replace(/<!--([\s\S]*?)-->/g, '$1')
-@@ -495,14 +497,90 @@ class TokenChain {
+@@ -376,7 +532,7 @@ class HTMLParser {
+       }
+ 
+       if (handler.start) {
+-        await handler.start(tagName, attrs, unary, unarySlash);
++        await handler.start(tagName, attrs, unary, unarySlash, false, match.written);
+       }
+     }
+ 
+@@ -495,14 +651,90 @@ class TokenChain {
    }
  }
  
@@ -118,7 +340,7 @@ index c876d72..d765dee 100644
    });
  }
  
-@@ -513,7 +591,7 @@ function collapseWhitespace(str, options, trimLeft, trimRight, collapseAll) {
+@@ -513,7 +745,7 @@ function collapseWhitespace(str, options, trimLeft, trimRight, collapseAll) {
      str = str.replace(/^[ \n\r\t\f]*?[\n\r][ \n\r\t\f]*/, function () {
        lineBreakBefore = '\n';
        return '';
@@ -127,7 +349,7 @@ index c876d72..d765dee 100644
        lineBreakAfter = '\n';
        return '';
      });
-@@ -526,18 +604,18 @@ function collapseWhitespace(str, options, trimLeft, trimRight, collapseAll) {
+@@ -526,18 +758,18 @@ function collapseWhitespace(str, options, trimLeft, trimRight, collapseAll) {
        if (conservative && spaces === '\t') {
          return '\t';
        }
@@ -149,7 +371,7 @@ index c876d72..d765dee 100644
      });
    }
  
-@@ -771,17 +849,17 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+@@ -771,17 +1003,17 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
      attrValue = trimWhitespace(attrValue);
      if (attrValue) {
        if (/;$/.test(attrValue) && !/&#?[0-9a-zA-Z]+;$/.test(attrValue)) {
@@ -170,7 +392,7 @@ index c876d72..d765dee 100644
        if (match) {
          url = url.slice(0, -match[0].length);
          const num = +match[1].slice(0, -1);
-@@ -793,7 +871,7 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+@@ -793,7 +1025,7 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
        return options.minifyURLs(url) + descriptor;
      }).join(', ');
    } else if (isMetaViewport(tag, attrs) && attrName === 'content') {
@@ -179,7 +401,7 @@ index c876d72..d765dee 100644
        // "0.90000" -> "0.9"
        // "1.0" -> "1"
        // "1.0001" -> "1.0001" (unchanged)
-@@ -804,7 +882,7 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+@@ -804,7 +1036,7 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
    } else if (options.customAttrCollapse && options.customAttrCollapse.test(attrName)) {
      attrValue = trimWhitespace(attrValue.replace(/ ?[\n\r]+ ?/g, '').replace(/\s{2,}/g, options.conservativeCollapse ? ' ' : ''));
    } else if (tag === 'script' && attrName === 'type') {
@@ -188,7 +410,7 @@ index c876d72..d765dee 100644
    } else if (isMediaQuery(tag, attrs, attrName)) {
      attrValue = trimWhitespace(attrValue);
      return options.minifyCSS(attrValue, 'media');
-@@ -858,7 +936,7 @@ function unwrapCSS(text, type) {
+@@ -858,25 +1090,39 @@ function unwrapCSS(text, type) {
        matches = text.match(/^\*\{([\s\S]*)\}$/);
        break;
      case 'media':
@@ -197,7 +419,15 @@ index c876d72..d765dee 100644
        break;
    }
    return matches ? matches[1] : text;
-@@ -872,11 +950,25 @@ async function cleanConditionalComment(comment, options) {
+ }
+ 
+-async function cleanConditionalComment(comment, options) {
++async function cleanConditionalComment(comment, options, toSource) {
+   return options.processConditionalComments
+     ? await replaceAsync(comment, /^(\[if\s[^\]]+]>)([\s\S]*?)(<!\[endif])$/, async function (match, prefix, text, suffix) {
+-      return prefix + await minifyHTML(text, options, true) + suffix;
++      return prefix + await minifyHTML(toSource ? toSource(text) : text, Object.create(options), true) + suffix;
+     })
      : comment;
  }
  
@@ -220,12 +450,32 @@ index c876d72..d765dee 100644
      if (currentAttrs[i].name.toLowerCase() === 'type' &&
        options.processScripts.indexOf(currentAttrs[i].value) > -1) {
 -      return await minifyHTML(text, options);
-+      const minified = await minifyHTML(text, options);
++      const minified = await minifyHTML(text, Object.create(options));
 +      return breaksRawText(minified, currentTag) ? text : minified;
      }
    }
    return text;
-@@ -1164,7 +1256,7 @@ const processOptions = (inputOptions) => {
+@@ -1066,7 +1312,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   };
+ }
+ 
+-function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
++function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, toSource) {
+   const attrName = normalized.name;
+   let attrValue = normalized.value;
+   const attr = normalized.attr;
+@@ -1084,6 +1330,10 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
+       } else {
+         attrQuote = options.quoteCharacter === '\'' ? '\'' : '"';
+       }
++      // ignored fragments and markup are put back verbatim, so a value cannot move into quotes they hold
++      if (attr.quote && attrQuote !== attr.quote && toSource && toSource(attrValue).indexOf(attrQuote) !== -1) {
++        attrQuote = attr.quote;
++      }
+       if (attrQuote === '"') {
+         attrValue = attrValue.replace(/"/g, '&#34;');
+       } else {
+@@ -1164,7 +1414,7 @@ const processOptions = (inputOptions) => {
        const cleanCssOptions = typeof option === 'object' ? option : {};
  
        options.minifyCSS = async function (text, type) {
@@ -234,7 +484,7 @@ index c876d72..d765dee 100644
            return prefix + quote + options.minifyURLs(url) + quote + suffix;
          });
  
-@@ -1196,7 +1288,7 @@ const processOptions = (inputOptions) => {
+@@ -1196,7 +1446,7 @@ const processOptions = (inputOptions) => {
  
        options.minifyJS = async function (text, inline) {
          const start = text.match(/^\s*<!--.*/);
@@ -243,7 +493,7 @@ index c876d72..d765dee 100644
  
          terserOptions.parse.bare_returns = inline;
  
-@@ -1223,7 +1315,27 @@ const processOptions = (inputOptions) => {
+@@ -1223,7 +1473,27 @@ const processOptions = (inputOptions) => {
  
        options.minifyURLs = function (text) {
          try {
@@ -272,7 +522,7 @@ index c876d72..d765dee 100644
          } catch (err) {
            options.log(err);
            return text;
-@@ -1337,6 +1449,8 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1337,6 +1607,8 @@ async function minifyHTML(value, options, partialMarkup) {
    }
  
    const buffer = [];
@@ -281,7 +531,45 @@ index c876d72..d765dee 100644
    let charsPrevTag;
    let currentChars = '';
    let hasChars;
-@@ -1376,12 +1490,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1352,11 +1624,7 @@ async function minifyHTML(value, options, partialMarkup) {
+   let uidAttr;
+   let uidPattern;
+ 
+-  // temporarily replace ignored chunks with comments,
+-  // so that we don't have to worry what's there.
+-  // for all we care there might be
+-  // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
+-  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1) {
++  function ignoreMarkup(markup) {
+     if (!uidIgnore) {
+       uidIgnore = uniqueId(value);
+       const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
+@@ -1368,20 +1636,35 @@ async function minifyHTML(value, options, partialMarkup) {
+       options.ignoreCustomComments.push(pattern);
+     }
+     const token = '<!--' + uidIgnore + ignoredMarkupChunks.length + '-->';
+-    ignoredMarkupChunks.push(group1);
++    ignoredMarkupChunks.push(markup);
+     return token;
++  }
++
++  // temporarily replace ignored chunks with comments,
++  // so that we don't have to worry what's there.
++  // for all we care there might be
++  // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
++  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1) {
++    return ignoreMarkup(group1);
+   });
+ 
++  function getIgnoredFragments(text) {
++    let fragments = '';
++    text.replace(uidPattern, function (match, prefix, index) {
++      fragments += ignoredCustomMarkupChunks[+index][0];
++    });
++    return fragments;
++  }
++
+   const customFragments = options.ignoreCustomFragments.map(function (re) {
      return re.source;
    });
    if (customFragments.length) {
@@ -296,7 +584,18 @@ index c876d72..d765dee 100644
  
          if (options.minifyCSS) {
            options.minifyCSS = (function (fn) {
-@@ -1425,7 +1538,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1415,6 +1698,10 @@ async function minifyHTML(value, options, partialMarkup) {
+         if (options.minifyJS) {
+           options.minifyJS = (function (fn) {
+             return function (text, type) {
++              // The string around a fragment may change its quotes, which must not be the ones the fragment holds
++              if (/["'`]/.test(text) && /["'`]|&(?:#|quot|apos)/i.test(getIgnoredFragments(text))) {
++                return text;
++              }
+               return fn(text.replace(uidPattern, function (match, prefix, index) {
+                 const chunks = ignoredCustomMarkupChunks[+index];
+                 return chunks[1] + uidAttr + index + uidAttr + chunks[2];
+@@ -1425,11 +1712,35 @@ async function minifyHTML(value, options, partialMarkup) {
        }
  
        const token = uidAttr + ignoredCustomMarkupChunks.length + uidAttr;
@@ -305,7 +604,35 @@ index c876d72..d765dee 100644
        return '\t' + token + '\t';
      });
    }
-@@ -1449,6 +1562,7 @@ async function minifyHTML(value, options, partialMarkup) {
+ 
++  // puts back what the placeholders in a string stand for, with the comments around ignored markup
++  let toSource;
++  let ignoredPattern;
++  if (uidAttr || uidIgnore) {
++    const fragmentToken = uidAttr && uidAttr + '([0-9]+)' + uidAttr;
++    const markupToken = uidIgnore && '<!--' + uidIgnore + '([0-9]+)-->';
++    const fragmentPattern = uidAttr && new RegExp('\\t?' + fragmentToken + '\\t?', 'g');
++    const markupPattern = uidIgnore && new RegExp(markupToken, 'g');
++    ignoredPattern = new RegExp([fragmentToken, markupToken].filter(Boolean).join('|'));
++    toSource = function (text) {
++      if (fragmentPattern) {
++        text = text.replace(fragmentPattern, function (match, index) {
++          return ignoredCustomMarkupChunks[+index][0];
++        });
++      }
++      if (markupPattern) {
++        text = text.replace(markupPattern, function (match, index) {
++          return '<!-- htmlmin:ignore -->' + ignoredMarkupChunks[+index] + '<!-- htmlmin:ignore -->';
++        });
++      }
++      return text;
++    };
++  }
++
+   if ((options.sortAttributes && typeof options.sortAttributes !== 'function') ||
+     (options.sortClassName && typeof options.sortClassName !== 'function')) {
+     await createSortFns(value, options, uidIgnore, uidAttr);
+@@ -1449,6 +1760,7 @@ async function minifyHTML(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -313,7 +640,7 @@ index c876d72..d765dee 100644
    }
  
    function removeEndTag() {
-@@ -1457,19 +1571,32 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1457,19 +1769,32 @@ async function minifyHTML(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -353,16 +680,55 @@ index c876d72..d765dee 100644
    }
  
    // look for trailing whitespaces from previously processed text
-@@ -1494,7 +1621,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1492,9 +1817,18 @@ async function minifyHTML(value, options, partialMarkup) {
+     customAttrAssign: options.customAttrAssign,
+     customAttrSurround: options.customAttrSurround,
      html5: options.html5,
++    toSource,
++    ignoredPattern,
++
++    rest: function (html) {
++      options.log('Kept the rest of the document as written, as an ignored fragment in it spans other markup');
++      optionalStartTag = '';
++      optionalEndTag = '';
++      buffer.push(ignoreMarkup(toSource(html)));
++    },
  
-     start: async function (tag, attrs, unary, unarySlash, autoGenerated) {
+-    start: async function (tag, attrs, unary, unarySlash, autoGenerated) {
 -      if (tag.toLowerCase() === 'svg') {
++    start: async function (tag, attrs, unary, unarySlash, autoGenerated, written) {
 +      if (tag.toLowerCase() === 'svg' && svgDepth++ === 0) {
          options = Object.create(options);
          options.caseSensitive = true;
          options.keepClosingSlash = true;
-@@ -1579,7 +1706,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1551,19 +1885,22 @@ async function minifyHTML(value, options, partialMarkup) {
+ 
+       buffer.push(openTag);
+ 
+-      if (options.sortAttributes) {
++      if (!written && options.sortAttributes) {
+         options.sortAttributes(tag, attrs);
+       }
+ 
+       const parts = [];
+-      for (let i = attrs.length, isLast = true; --i >= 0;) {
++      for (let i = written ? 0 : attrs.length, isLast = true; --i >= 0;) {
+         const normalized = await normalizeAttr(attrs[i], attrs, tag, options);
+         if (normalized) {
+-          parts.unshift(buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr));
++          parts.unshift(buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, toSource));
+           isLast = false;
+         }
+       }
+-      if (parts.length > 0) {
++      if (written) {
++        // the slash must not become part of an unquoted value
++        buffer.push(ignoreMarkup(written) + (hasUnarySlash ? ' ' : ''));
++      } else if (parts.length > 0) {
+         buffer.push(' ');
+         buffer.push.apply(buffer, parts);
+       } else if (optional && optionalStartTags.has(tag)) {
+@@ -1579,7 +1916,7 @@ async function minifyHTML(value, options, partialMarkup) {
        }
      },
      end: function (tag, attrs, autoGenerated) {
@@ -371,7 +737,7 @@ index c876d72..d765dee 100644
          options = Object.getPrototypeOf(options);
        }
        tag = options.name(tag);
-@@ -1656,7 +1783,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1656,7 +1993,7 @@ async function minifyHTML(value, options, partialMarkup) {
                }
                if (buffer.length > 1 && (!prevComment || (!options.conservativeCollapse && / $/.test(currentChars)))) {
                  const charsIndex = buffer.length - 2;
@@ -380,17 +746,31 @@ index c876d72..d765dee 100644
                    text = trailingSpaces + text;
                    return '';
                  });
-@@ -1690,7 +1817,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1690,7 +2027,12 @@ async function minifyHTML(value, options, partialMarkup) {
          }
        }
        if (options.processScripts && specialContentTags.has(currentTag)) {
 -        text = await processScript(text, options, currentAttrs);
-+        text = await processScript(text, options, currentTag, currentAttrs);
++        // The markup is parsed on its own, so it needs what the placeholders stand for
++        const script = toSource ? toSource(text) : text;
++        const processed = await processScript(script, options, currentTag, currentAttrs);
++        if (processed !== script) {
++          text = processed;
++        }
        }
        if (isExecutableScript(currentTag, currentAttrs)) {
          text = await options.minifyJS(text);
+@@ -1736,7 +2078,7 @@ async function minifyHTML(value, options, partialMarkup) {
+       const prefix = nonStandard ? '<!' : '<!--';
+       const suffix = nonStandard ? '>' : '-->';
+       if (isConditionalComment(text)) {
+-        text = prefix + await cleanConditionalComment(text, options) + suffix;
++        text = prefix + await cleanConditionalComment(text, options, toSource) + suffix;
+       } else if (options.removeComments) {
+         if (isIgnoredComment(text, options)) {
+           text = '<!--' + text + '-->';
 diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
-index df6bee1..b2d194d 100644
+index df6bee1..793ed89 100644
 --- a/dist/htmlminifier.esm.bundle.js
 +++ b/dist/htmlminifier.esm.bundle.js
 @@ -55708,7 +55708,7 @@ const qnameCapture = (function () {
@@ -402,21 +782,243 @@ index df6bee1..b2d194d 100644
  const doctype = /^<!DOCTYPE\s?[^>]+>/i;
  
  let IS_REGEX_CAPTURING_BROKEN = false;
-@@ -55875,9 +55875,11 @@ class HTMLParser {
+@@ -55738,6 +55738,64 @@ const nonPhrasing = new CaseInsensitiveSet(['address', 'article', 'aside', 'base
+ 
+ const reCache = {};
+ 
++const reAttributeStart = /[ \t\n\f\r/]*(?:(>)|[^ \t\n\f\r/>][^ \t\n\f\r/>=]*(?:[ \t\n\f\r]*=[ \t\n\f\r]*(["']?))?)/y;
++const reUnquotedEnd = /[ \t\n\f\r>]/g;
++
++// Finds the end of the tag at the start of `html` like browsers do, returns -1 if it is never closed
++function findTagEnd(html) {
++  let pos = html.search(/[ \t\n\f\r/>]/);
++  while (pos >= 0 && pos < html.length) {
++    reAttributeStart.lastIndex = pos;
++    const match = reAttributeStart.exec(html);
++    if (!match) {
++      return -1;
++    }
++    pos = reAttributeStart.lastIndex;
++    if (match[1]) {
++      return pos;
++    }
++    if (match[2]) {
++      pos = html.indexOf(match[2], pos) + 1 || -1;
++    } else if (match[2] === '') {
++      reUnquotedEnd.lastIndex = pos;
++      const end = reUnquotedEnd.exec(html);
++      pos = end ? end.index : -1;
++    }
++  }
++  return -1;
++}
++
++// Like `findTagEnd`, but also for comments, where it finds the start of the end delimiter
++function findMarkupEnd(html) {
++  if (html.charAt(1) === '!') {
++    return html.search(html.charAt(2) === '[' ? /\]>/ : /--!?>/);
++  }
++  return findTagEnd(html);
++}
++
++// Whether `source` is a single token, i.e. whether browsers also find its end only at the end of the string
++function endsLast(source, reToken) {
++  const match = reToken.exec(source);
++  return Boolean(match) && match[0].length === source.length;
++}
++
++// Whether a placeholder in an attribute value stands for text with the quote that ends the value,
++// or with any quote if the value is unquoted
++function holdsOwnQuote(attr, toSource) {
++  for (let i = 1; i < attr.length; i++) {
++    const value = attr[i];
++    const source = value ? toSource(value) : value;
++    if (source !== value) {
++      const quote = attr[0].slice(0, attr[0].lastIndexOf(value)).trim().slice(-1);
++      if (quote === '"' || quote === '\'' ? source.indexOf(quote) !== -1 : quote === '=' && /["']/.test(source)) {
++        return true;
++      }
++    }
++  }
++  const written = toSource(attr[0]);
++  return written !== attr[0] && findTagEnd('<a ' + written + '>') < 0;
++}
++
+ function attrForHandler(handler) {
+   let pattern = singleAttrIdentifier.source +
+     '(?:\\s*(' + joinSingleAttrAssigns(handler) + ')' +
+@@ -55778,10 +55836,46 @@ class HTMLParser {
+     const stack = []; let lastTag;
+     const attribute = attrForHandler(handler);
+     let last, prevTag, nextTag;
++    // Ignored fragments and markup are matched before the markup is parsed, so that a match may start in
++    // one value and end in another. Browsers then read the markup differently, which only stays safe as written.
++    const toSource =
++      handler.toSource ||
++      function (text) {
++        return text;
++      };
++    function hidesMarkup(token, isDoctype, ownQuote) {
++      const source = toSource(token);
++      if (source === token) return false;
++      const end = isDoctype ? source.indexOf('>') + 1 : findTagEnd(source);
++      if (end < 0) return true;
++      // Attribute-position fragments may contain PHP conditionals.
++      return (ownQuote ? /<[a-z!/?]/i : /<[a-z!/]/i).test(source.slice(end));
++    }
++
++    function keepRest(rest) {
++      handler.rest(rest);
++      html = '';
++      stack.length = 0;
++      lastTag = '';
++    }
++    // What was already checked, as the length of the input after it, so that nothing is scanned repeatedly
++    let textChecked = Infinity;
++    let tagChecked = Infinity;
++    let ignoredFound = Infinity;
++
+     while (html) {
+       last = html;
+       // Make sure we're not in a script or style element
+       if (!lastTag || !special.has(lastTag)) {
++        // Browsers read the content of these elements as text up to the end tag
++        if (handler.toSource && html.length <= textChecked && /^(?:textarea|title)$/i.test(lastTag)) {
++          const textLength = html.search(/<\/(?:textarea|title)/i);
++          if (/<\/(?:textarea|title)/i.test(toSource(textLength < 0 ? html : html.slice(0, textLength)))) {
++            keepRest(html);
++            continue;
++          }
++          textChecked = textLength < 0 ? 0 : html.length - textLength;
++        }
+         let textEnd = html.indexOf('<');
+         if (textEnd === 0) {
+           // Comment:
+@@ -55789,6 +55883,13 @@ class HTMLParser {
+             const commentEnd = html.indexOf('-->');
+ 
+             if (commentEnd >= 0) {
++              // Without the `<`, as the comment may be a placeholder itself
++              const comment = html.substring(1, commentEnd + 3);
++              const commentSource = toSource(comment);
++              if (commentSource !== comment && !endsLast(commentSource, /^!--(?:-?>|[\s\S]*?--!?>)/)) {
++                keepRest(html);
++                continue;
++              }
+               if (handler.comment) {
+                 await handler.comment(html.substring(4, commentEnd));
+               }
+@@ -55803,6 +55904,10 @@ class HTMLParser {
+             const conditionalEnd = html.indexOf(']>');
+ 
+             if (conditionalEnd >= 0) {
++              if (!endsLast(toSource(html.substring(0, conditionalEnd + 2)), /^[\s\S]*?\]>/)) {
++                keepRest(html);
++                continue;
++              }
+               if (handler.comment) {
+                 await handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
+               }
+@@ -55815,6 +55920,10 @@ class HTMLParser {
+           // Doctype:
+           const doctypeMatch = html.match(doctype);
+           if (doctypeMatch) {
++            if (handler.toSource && hidesMarkup(doctypeMatch[0], true, false)) {
++              keepRest(html);
++              continue;
++            }
+             if (handler.doctype) {
+               handler.doctype(doctypeMatch[0]);
+             }
+@@ -55826,6 +55935,10 @@ class HTMLParser {
+           // End tag:
+           const endTagMatch = html.match(endTag);
+           if (endTagMatch) {
++            if (handler.toSource && hidesMarkup(endTagMatch[0], false, false)) {
++              keepRest(html);
++              continue;
++            }
+             html = html.substring(endTagMatch[0].length);
+             await replaceAsync(endTagMatch[0], endTag, parseEndTag);
+             prevTag = '/' + endTagMatch[1].toLowerCase();
+@@ -55835,12 +55948,39 @@ class HTMLParser {
+           // Start tag:
+           const startTagMatch = parseStartTag(html);
+           if (startTagMatch) {
++            if (handler.toSource) {
++              const ownQuote = startTagMatch.attrs.some((attr) => holdsOwnQuote(attr, toSource));
++              if (hidesMarkup(html.slice(0, html.length - startTagMatch.rest.length), false, ownQuote)) {
++                keepRest(html);
++                continue;
++              }
++              if (ownQuote) {
++                startTagMatch.written = toSource(startTagMatch.attrs.map((attr) => attr[0]).join(''));
++              }
++            }
+             html = startTagMatch.rest;
+             await handleStartTag(startTagMatch);
+             prevTag = startTagMatch.tagName.toLowerCase();
+             continue;
+           }
+ 
++          // An ignored fragment may also hide the end of a tag or comment
++          if (handler.toSource && html.length <= tagChecked && /^<(?:\/?[a-z]|!--|!\[)/i.test(html)) {
++            if (html.length <= ignoredFound) {
++              const ignoredStart = html.search(handler.ignoredPattern);
++              ignoredFound = ignoredStart < 0 ? 0 : html.length - ignoredStart;
++            }
++            if (ignoredFound) {
++              const markupEnd = findMarkupEnd(html.slice(0, html.length - ignoredFound));
++              if (markupEnd >= 0) {
++                tagChecked = html.length - markupEnd;
++              } else if (handler.continueOnParseError || findMarkupEnd(toSource(html)) >= 0) {
++                keepRest(html);
++                continue;
++              }
++            }
++          }
++
+           // Treat `<` as text
+           if (handler.continueOnParseError) {
+             textEnd = html.indexOf('<', 1);
+@@ -55875,9 +56015,25 @@ class HTMLParser {
          prevTag = '';
        } else {
          const stackedTag = lastTag.toLowerCase();
 -        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
 +        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('^([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
- 
--        html = await replaceAsync(html, reStackedTag, async (_, text) => {
++
 +        // Without a `>` after the first end tag, the pattern scans the rest again from each other one
 +        const stackedTagStart = html.search(new RegExp('</' + stackedTag, 'i'));
-+        if (stackedTagStart >= 0 && html.indexOf('>', stackedTagStart) >= 0) html = await replaceAsync(html, reStackedTag, async (_, text) => {
++        const hasStackedEnd = stackedTagStart >= 0 && html.indexOf('>', stackedTagStart) >= 0;
++        const sourceText = handler.toSource && hasStackedEnd && reStackedTag.exec(html);
++        if (sourceText) {
++          // The comments around ignored markup are removed, which must not end the element early either
++          const rawSource = toSource(sourceText[0]);
++          if (
++            !endsLast(rawSource, reStackedTag) ||
++            !endsLast(rawSource.split('<!-- htmlmin:ignore -->').join(''), reStackedTag)
++          ) {
++            keepRest(html);
++            continue;
++          }
++        }
+ 
+-        html = await replaceAsync(html, reStackedTag, async (_, text) => {
++        if (hasStackedEnd) html = await replaceAsync(html, reStackedTag, async (_, text) => {
            if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
              text = text
                .replace(/<!--([\s\S]*?)-->/g, '$1')
-@@ -56148,14 +56150,90 @@ class TokenChain {
+@@ -56029,7 +56185,7 @@ class HTMLParser {
+       }
+ 
+       if (handler.start) {
+-        await handler.start(tagName, attrs, unary, unarySlash);
++        await handler.start(tagName, attrs, unary, unarySlash, false, match.written);
+       }
+     }
+ 
+@@ -56148,14 +56304,90 @@ class TokenChain {
    }
  }
  
@@ -509,7 +1111,7 @@ index df6bee1..b2d194d 100644
    });
  }
  
-@@ -56166,7 +56244,7 @@ function collapseWhitespace(str, options, trimLeft, trimRight, collapseAll) {
+@@ -56166,7 +56398,7 @@ function collapseWhitespace(str, options, trimLeft, trimRight, collapseAll) {
      str = str.replace(/^[ \n\r\t\f]*?[\n\r][ \n\r\t\f]*/, function () {
        lineBreakBefore = '\n';
        return '';
@@ -518,7 +1120,7 @@ index df6bee1..b2d194d 100644
        lineBreakAfter = '\n';
        return '';
      });
-@@ -56179,18 +56257,18 @@ function collapseWhitespace(str, options, trimLeft, trimRight, collapseAll) {
+@@ -56179,18 +56411,18 @@ function collapseWhitespace(str, options, trimLeft, trimRight, collapseAll) {
        if (conservative && spaces === '\t') {
          return '\t';
        }
@@ -540,7 +1142,7 @@ index df6bee1..b2d194d 100644
      });
    }
  
-@@ -56424,17 +56502,17 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+@@ -56424,17 +56656,17 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
      attrValue = trimWhitespace(attrValue);
      if (attrValue) {
        if (/;$/.test(attrValue) && !/&#?[0-9a-zA-Z]+;$/.test(attrValue)) {
@@ -561,7 +1163,7 @@ index df6bee1..b2d194d 100644
        if (match) {
          url = url.slice(0, -match[0].length);
          const num = +match[1].slice(0, -1);
-@@ -56446,7 +56524,7 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+@@ -56446,7 +56678,7 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
        return options.minifyURLs(url) + descriptor;
      }).join(', ');
    } else if (isMetaViewport(tag, attrs) && attrName === 'content') {
@@ -570,7 +1172,7 @@ index df6bee1..b2d194d 100644
        // "0.90000" -> "0.9"
        // "1.0" -> "1"
        // "1.0001" -> "1.0001" (unchanged)
-@@ -56457,7 +56535,7 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+@@ -56457,7 +56689,7 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
    } else if (options.customAttrCollapse && options.customAttrCollapse.test(attrName)) {
      attrValue = trimWhitespace(attrValue.replace(/ ?[\n\r]+ ?/g, '').replace(/\s{2,}/g, options.conservativeCollapse ? ' ' : ''));
    } else if (tag === 'script' && attrName === 'type') {
@@ -579,7 +1181,7 @@ index df6bee1..b2d194d 100644
    } else if (isMediaQuery(tag, attrs, attrName)) {
      attrValue = trimWhitespace(attrValue);
      return options.minifyCSS(attrValue, 'media');
-@@ -56511,7 +56589,7 @@ function unwrapCSS(text, type) {
+@@ -56511,25 +56743,39 @@ function unwrapCSS(text, type) {
        matches = text.match(/^\*\{([\s\S]*)\}$/);
        break;
      case 'media':
@@ -588,7 +1190,15 @@ index df6bee1..b2d194d 100644
        break;
    }
    return matches ? matches[1] : text;
-@@ -56525,11 +56603,25 @@ async function cleanConditionalComment(comment, options) {
+ }
+ 
+-async function cleanConditionalComment(comment, options) {
++async function cleanConditionalComment(comment, options, toSource) {
+   return options.processConditionalComments
+     ? await replaceAsync(comment, /^(\[if\s[^\]]+]>)([\s\S]*?)(<!\[endif])$/, async function (match, prefix, text, suffix) {
+-      return prefix + await minifyHTML(text, options, true) + suffix;
++      return prefix + await minifyHTML(toSource ? toSource(text) : text, Object.create(options), true) + suffix;
+     })
      : comment;
  }
  
@@ -611,12 +1221,32 @@ index df6bee1..b2d194d 100644
      if (currentAttrs[i].name.toLowerCase() === 'type' &&
        options.processScripts.indexOf(currentAttrs[i].value) > -1) {
 -      return await minifyHTML(text, options);
-+      const minified = await minifyHTML(text, options);
++      const minified = await minifyHTML(text, Object.create(options));
 +      return breaksRawText(minified, currentTag) ? text : minified;
      }
    }
    return text;
-@@ -56817,7 +56909,7 @@ const processOptions = (inputOptions) => {
+@@ -56719,7 +56965,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   };
+ }
+ 
+-function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
++function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, toSource) {
+   const attrName = normalized.name;
+   let attrValue = normalized.value;
+   const attr = normalized.attr;
+@@ -56737,6 +56983,10 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
+       } else {
+         attrQuote = options.quoteCharacter === '\'' ? '\'' : '"';
+       }
++      // ignored fragments and markup are put back verbatim, so a value cannot move into quotes they hold
++      if (attr.quote && attrQuote !== attr.quote && toSource && toSource(attrValue).indexOf(attrQuote) !== -1) {
++        attrQuote = attr.quote;
++      }
+       if (attrQuote === '"') {
+         attrValue = attrValue.replace(/"/g, '&#34;');
+       } else {
+@@ -56817,7 +57067,7 @@ const processOptions = (inputOptions) => {
        const cleanCssOptions = typeof option === 'object' ? option : {};
  
        options.minifyCSS = async function (text, type) {
@@ -625,7 +1255,7 @@ index df6bee1..b2d194d 100644
            return prefix + quote + options.minifyURLs(url) + quote + suffix;
          });
  
-@@ -56849,7 +56941,7 @@ const processOptions = (inputOptions) => {
+@@ -56849,7 +57099,7 @@ const processOptions = (inputOptions) => {
  
        options.minifyJS = async function (text, inline) {
          const start = text.match(/^\s*<!--.*/);
@@ -634,7 +1264,7 @@ index df6bee1..b2d194d 100644
  
          terserOptions.parse.bare_returns = inline;
  
-@@ -56876,7 +56968,27 @@ const processOptions = (inputOptions) => {
+@@ -56876,7 +57126,27 @@ const processOptions = (inputOptions) => {
  
        options.minifyURLs = function (text) {
          try {
@@ -663,7 +1293,7 @@ index df6bee1..b2d194d 100644
          } catch (err) {
            options.log(err);
            return text;
-@@ -56990,6 +57102,8 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -56990,6 +57260,8 @@ async function minifyHTML(value, options, partialMarkup) {
    }
  
    const buffer = [];
@@ -672,7 +1302,45 @@ index df6bee1..b2d194d 100644
    let charsPrevTag;
    let currentChars = '';
    let hasChars;
-@@ -57029,12 +57143,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57005,11 +57277,7 @@ async function minifyHTML(value, options, partialMarkup) {
+   let uidAttr;
+   let uidPattern;
+ 
+-  // temporarily replace ignored chunks with comments,
+-  // so that we don't have to worry what's there.
+-  // for all we care there might be
+-  // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
+-  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1) {
++  function ignoreMarkup(markup) {
+     if (!uidIgnore) {
+       uidIgnore = uniqueId(value);
+       const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
+@@ -57021,20 +57289,35 @@ async function minifyHTML(value, options, partialMarkup) {
+       options.ignoreCustomComments.push(pattern);
+     }
+     const token = '<!--' + uidIgnore + ignoredMarkupChunks.length + '-->';
+-    ignoredMarkupChunks.push(group1);
++    ignoredMarkupChunks.push(markup);
+     return token;
++  }
++
++  // temporarily replace ignored chunks with comments,
++  // so that we don't have to worry what's there.
++  // for all we care there might be
++  // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
++  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1) {
++    return ignoreMarkup(group1);
+   });
+ 
++  function getIgnoredFragments(text) {
++    let fragments = '';
++    text.replace(uidPattern, function (match, prefix, index) {
++      fragments += ignoredCustomMarkupChunks[+index][0];
++    });
++    return fragments;
++  }
++
+   const customFragments = options.ignoreCustomFragments.map(function (re) {
      return re.source;
    });
    if (customFragments.length) {
@@ -687,7 +1355,18 @@ index df6bee1..b2d194d 100644
  
          if (options.minifyCSS) {
            options.minifyCSS = (function (fn) {
-@@ -57078,7 +57191,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57068,6 +57351,10 @@ async function minifyHTML(value, options, partialMarkup) {
+         if (options.minifyJS) {
+           options.minifyJS = (function (fn) {
+             return function (text, type) {
++              // The string around a fragment may change its quotes, which must not be the ones the fragment holds
++              if (/["'`]/.test(text) && /["'`]|&(?:#|quot|apos)/i.test(getIgnoredFragments(text))) {
++                return text;
++              }
+               return fn(text.replace(uidPattern, function (match, prefix, index) {
+                 const chunks = ignoredCustomMarkupChunks[+index];
+                 return chunks[1] + uidAttr + index + uidAttr + chunks[2];
+@@ -57078,11 +57365,35 @@ async function minifyHTML(value, options, partialMarkup) {
        }
  
        const token = uidAttr + ignoredCustomMarkupChunks.length + uidAttr;
@@ -696,7 +1375,35 @@ index df6bee1..b2d194d 100644
        return '\t' + token + '\t';
      });
    }
-@@ -57102,6 +57215,7 @@ async function minifyHTML(value, options, partialMarkup) {
+ 
++  // puts back what the placeholders in a string stand for, with the comments around ignored markup
++  let toSource;
++  let ignoredPattern;
++  if (uidAttr || uidIgnore) {
++    const fragmentToken = uidAttr && uidAttr + '([0-9]+)' + uidAttr;
++    const markupToken = uidIgnore && '<!--' + uidIgnore + '([0-9]+)-->';
++    const fragmentPattern = uidAttr && new RegExp('\\t?' + fragmentToken + '\\t?', 'g');
++    const markupPattern = uidIgnore && new RegExp(markupToken, 'g');
++    ignoredPattern = new RegExp([fragmentToken, markupToken].filter(Boolean).join('|'));
++    toSource = function (text) {
++      if (fragmentPattern) {
++        text = text.replace(fragmentPattern, function (match, index) {
++          return ignoredCustomMarkupChunks[+index][0];
++        });
++      }
++      if (markupPattern) {
++        text = text.replace(markupPattern, function (match, index) {
++          return '<!-- htmlmin:ignore -->' + ignoredMarkupChunks[+index] + '<!-- htmlmin:ignore -->';
++        });
++      }
++      return text;
++    };
++  }
++
+   if ((options.sortAttributes && typeof options.sortAttributes !== 'function') ||
+     (options.sortClassName && typeof options.sortClassName !== 'function')) {
+     await createSortFns(value, options, uidIgnore, uidAttr);
+@@ -57102,6 +57413,7 @@ async function minifyHTML(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -704,7 +1411,7 @@ index df6bee1..b2d194d 100644
    }
  
    function removeEndTag() {
-@@ -57110,19 +57224,32 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57110,19 +57422,32 @@ async function minifyHTML(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -744,16 +1451,55 @@ index df6bee1..b2d194d 100644
    }
  
    // look for trailing whitespaces from previously processed text
-@@ -57147,7 +57274,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57145,9 +57470,18 @@ async function minifyHTML(value, options, partialMarkup) {
+     customAttrAssign: options.customAttrAssign,
+     customAttrSurround: options.customAttrSurround,
      html5: options.html5,
++    toSource,
++    ignoredPattern,
++
++    rest: function (html) {
++      options.log('Kept the rest of the document as written, as an ignored fragment in it spans other markup');
++      optionalStartTag = '';
++      optionalEndTag = '';
++      buffer.push(ignoreMarkup(toSource(html)));
++    },
  
-     start: async function (tag, attrs, unary, unarySlash, autoGenerated) {
+-    start: async function (tag, attrs, unary, unarySlash, autoGenerated) {
 -      if (tag.toLowerCase() === 'svg') {
++    start: async function (tag, attrs, unary, unarySlash, autoGenerated, written) {
 +      if (tag.toLowerCase() === 'svg' && svgDepth++ === 0) {
          options = Object.create(options);
          options.caseSensitive = true;
          options.keepClosingSlash = true;
-@@ -57232,7 +57359,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57204,19 +57538,22 @@ async function minifyHTML(value, options, partialMarkup) {
+ 
+       buffer.push(openTag);
+ 
+-      if (options.sortAttributes) {
++      if (!written && options.sortAttributes) {
+         options.sortAttributes(tag, attrs);
+       }
+ 
+       const parts = [];
+-      for (let i = attrs.length, isLast = true; --i >= 0;) {
++      for (let i = written ? 0 : attrs.length, isLast = true; --i >= 0;) {
+         const normalized = await normalizeAttr(attrs[i], attrs, tag, options);
+         if (normalized) {
+-          parts.unshift(buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr));
++          parts.unshift(buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, toSource));
+           isLast = false;
+         }
+       }
+-      if (parts.length > 0) {
++      if (written) {
++        // the slash must not become part of an unquoted value
++        buffer.push(ignoreMarkup(written) + (hasUnarySlash ? ' ' : ''));
++      } else if (parts.length > 0) {
+         buffer.push(' ');
+         buffer.push.apply(buffer, parts);
+       } else if (optional && optionalStartTags.has(tag)) {
+@@ -57232,7 +57569,7 @@ async function minifyHTML(value, options, partialMarkup) {
        }
      },
      end: function (tag, attrs, autoGenerated) {
@@ -762,7 +1508,7 @@ index df6bee1..b2d194d 100644
          options = Object.getPrototypeOf(options);
        }
        tag = options.name(tag);
-@@ -57309,7 +57436,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57309,7 +57646,7 @@ async function minifyHTML(value, options, partialMarkup) {
                }
                if (buffer.length > 1 && (!prevComment || (!options.conservativeCollapse && / $/.test(currentChars)))) {
                  const charsIndex = buffer.length - 2;
@@ -771,17 +1517,31 @@ index df6bee1..b2d194d 100644
                    text = trailingSpaces + text;
                    return '';
                  });
-@@ -57343,7 +57470,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57343,7 +57680,12 @@ async function minifyHTML(value, options, partialMarkup) {
          }
        }
        if (options.processScripts && specialContentTags.has(currentTag)) {
 -        text = await processScript(text, options, currentAttrs);
-+        text = await processScript(text, options, currentTag, currentAttrs);
++        // The markup is parsed on its own, so it needs what the placeholders stand for
++        const script = toSource ? toSource(text) : text;
++        const processed = await processScript(script, options, currentTag, currentAttrs);
++        if (processed !== script) {
++          text = processed;
++        }
        }
        if (isExecutableScript(currentTag, currentAttrs)) {
          text = await options.minifyJS(text);
+@@ -57389,7 +57731,7 @@ async function minifyHTML(value, options, partialMarkup) {
+       const prefix = nonStandard ? '<!' : '<!--';
+       const suffix = nonStandard ? '>' : '-->';
+       if (isConditionalComment(text)) {
+-        text = prefix + await cleanConditionalComment(text, options) + suffix;
++        text = prefix + await cleanConditionalComment(text, options, toSource) + suffix;
+       } else if (options.removeComments) {
+         if (isIgnoredComment(text, options)) {
+           text = '<!--' + text + '-->';
 diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
-index bfba9df..d37bba9 100644
+index bfba9df..04a1bea 100644
 --- a/dist/htmlminifier.umd.bundle.js
 +++ b/dist/htmlminifier.umd.bundle.js
 @@ -55714,7 +55714,7 @@
@@ -793,21 +1553,243 @@ index bfba9df..d37bba9 100644
  	const doctype = /^<!DOCTYPE\s?[^>]+>/i;
  
  	let IS_REGEX_CAPTURING_BROKEN = false;
-@@ -55881,9 +55881,11 @@
+@@ -55744,6 +55744,64 @@
+ 
+ 	const reCache = {};
+ 
++	const reAttributeStart = /[ \t\n\f\r/]*(?:(>)|[^ \t\n\f\r/>][^ \t\n\f\r/>=]*(?:[ \t\n\f\r]*=[ \t\n\f\r]*(["']?))?)/y;
++	const reUnquotedEnd = /[ \t\n\f\r>]/g;
++
++	// Finds the end of the tag at the start of `html` like browsers do, returns -1 if it is never closed
++	function findTagEnd(html) {
++	  let pos = html.search(/[ \t\n\f\r/>]/);
++	  while (pos >= 0 && pos < html.length) {
++	    reAttributeStart.lastIndex = pos;
++	    const match = reAttributeStart.exec(html);
++	    if (!match) {
++	      return -1;
++	    }
++	    pos = reAttributeStart.lastIndex;
++	    if (match[1]) {
++	      return pos;
++	    }
++	    if (match[2]) {
++	      pos = html.indexOf(match[2], pos) + 1 || -1;
++	    } else if (match[2] === '') {
++	      reUnquotedEnd.lastIndex = pos;
++	      const end = reUnquotedEnd.exec(html);
++	      pos = end ? end.index : -1;
++	    }
++	  }
++	  return -1;
++	}
++
++	// Like `findTagEnd`, but also for comments, where it finds the start of the end delimiter
++	function findMarkupEnd(html) {
++	  if (html.charAt(1) === '!') {
++	    return html.search(html.charAt(2) === '[' ? /\]>/ : /--!?>/);
++	  }
++	  return findTagEnd(html);
++	}
++
++	// Whether `source` is a single token, i.e. whether browsers also find its end only at the end of the string
++	function endsLast(source, reToken) {
++	  const match = reToken.exec(source);
++	  return Boolean(match) && match[0].length === source.length;
++	}
++
++	// Whether a placeholder in an attribute value stands for text with the quote that ends the value,
++	// or with any quote if the value is unquoted
++	function holdsOwnQuote(attr, toSource) {
++	  for (let i = 1; i < attr.length; i++) {
++	    const value = attr[i];
++	    const source = value ? toSource(value) : value;
++	    if (source !== value) {
++	      const quote = attr[0].slice(0, attr[0].lastIndexOf(value)).trim().slice(-1);
++	      if (quote === '"' || quote === '\'' ? source.indexOf(quote) !== -1 : quote === '=' && /["']/.test(source)) {
++	        return true;
++	      }
++	    }
++	  }
++	  const written = toSource(attr[0]);
++	  return written !== attr[0] && findTagEnd('<a ' + written + '>') < 0;
++	}
++
+ 	function attrForHandler(handler) {
+ 	  let pattern = singleAttrIdentifier.source +
+ 	    '(?:\\s*(' + joinSingleAttrAssigns(handler) + ')' +
+@@ -55784,10 +55842,46 @@
+ 	    const stack = []; let lastTag;
+ 	    const attribute = attrForHandler(handler);
+ 	    let last, prevTag, nextTag;
++	    // Ignored fragments and markup are matched before the markup is parsed, so that a match may start in
++	    // one value and end in another. Browsers then read the markup differently, which only stays safe as written.
++	    const toSource =
++	      handler.toSource ||
++	      function (text) {
++	        return text;
++	      };
++	    function hidesMarkup(token, isDoctype, ownQuote) {
++	      const source = toSource(token);
++	      if (source === token) return false;
++	      const end = isDoctype ? source.indexOf('>') + 1 : findTagEnd(source);
++	      if (end < 0) return true;
++	      // Attribute-position fragments may contain PHP conditionals.
++	      return (ownQuote ? /<[a-z!/?]/i : /<[a-z!/]/i).test(source.slice(end));
++	    }
++
++	    function keepRest(rest) {
++	      handler.rest(rest);
++	      html = '';
++	      stack.length = 0;
++	      lastTag = '';
++	    }
++	    // What was already checked, as the length of the input after it, so that nothing is scanned repeatedly
++	    let textChecked = Infinity;
++	    let tagChecked = Infinity;
++	    let ignoredFound = Infinity;
++
+ 	    while (html) {
+ 	      last = html;
+ 	      // Make sure we're not in a script or style element
+ 	      if (!lastTag || !special.has(lastTag)) {
++	        // Browsers read the content of these elements as text up to the end tag
++	        if (handler.toSource && html.length <= textChecked && /^(?:textarea|title)$/i.test(lastTag)) {
++	          const textLength = html.search(/<\/(?:textarea|title)/i);
++	          if (/<\/(?:textarea|title)/i.test(toSource(textLength < 0 ? html : html.slice(0, textLength)))) {
++	            keepRest(html);
++	            continue;
++	          }
++	          textChecked = textLength < 0 ? 0 : html.length - textLength;
++	        }
+ 	        let textEnd = html.indexOf('<');
+ 	        if (textEnd === 0) {
+ 	          // Comment:
+@@ -55795,6 +55889,13 @@
+ 	            const commentEnd = html.indexOf('-->');
+ 
+ 	            if (commentEnd >= 0) {
++	              // Without the `<`, as the comment may be a placeholder itself
++	              const comment = html.substring(1, commentEnd + 3);
++	              const commentSource = toSource(comment);
++	              if (commentSource !== comment && !endsLast(commentSource, /^!--(?:-?>|[\s\S]*?--!?>)/)) {
++	                keepRest(html);
++	                continue;
++	              }
+ 	              if (handler.comment) {
+ 	                await handler.comment(html.substring(4, commentEnd));
+ 	              }
+@@ -55809,6 +55910,10 @@
+ 	            const conditionalEnd = html.indexOf(']>');
+ 
+ 	            if (conditionalEnd >= 0) {
++	              if (!endsLast(toSource(html.substring(0, conditionalEnd + 2)), /^[\s\S]*?\]>/)) {
++	                keepRest(html);
++	                continue;
++	              }
+ 	              if (handler.comment) {
+ 	                await handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
+ 	              }
+@@ -55821,6 +55926,10 @@
+ 	          // Doctype:
+ 	          const doctypeMatch = html.match(doctype);
+ 	          if (doctypeMatch) {
++	            if (handler.toSource && hidesMarkup(doctypeMatch[0], true, false)) {
++	              keepRest(html);
++	              continue;
++	            }
+ 	            if (handler.doctype) {
+ 	              handler.doctype(doctypeMatch[0]);
+ 	            }
+@@ -55832,6 +55941,10 @@
+ 	          // End tag:
+ 	          const endTagMatch = html.match(endTag);
+ 	          if (endTagMatch) {
++	            if (handler.toSource && hidesMarkup(endTagMatch[0], false, false)) {
++	              keepRest(html);
++	              continue;
++	            }
+ 	            html = html.substring(endTagMatch[0].length);
+ 	            await replaceAsync(endTagMatch[0], endTag, parseEndTag);
+ 	            prevTag = '/' + endTagMatch[1].toLowerCase();
+@@ -55841,12 +55954,39 @@
+ 	          // Start tag:
+ 	          const startTagMatch = parseStartTag(html);
+ 	          if (startTagMatch) {
++	            if (handler.toSource) {
++	              const ownQuote = startTagMatch.attrs.some((attr) => holdsOwnQuote(attr, toSource));
++	              if (hidesMarkup(html.slice(0, html.length - startTagMatch.rest.length), false, ownQuote)) {
++	                keepRest(html);
++	                continue;
++	              }
++	              if (ownQuote) {
++	                startTagMatch.written = toSource(startTagMatch.attrs.map((attr) => attr[0]).join(''));
++	              }
++	            }
+ 	            html = startTagMatch.rest;
+ 	            await handleStartTag(startTagMatch);
+ 	            prevTag = startTagMatch.tagName.toLowerCase();
+ 	            continue;
+ 	          }
+ 
++	          // An ignored fragment may also hide the end of a tag or comment
++	          if (handler.toSource && html.length <= tagChecked && /^<(?:\/?[a-z]|!--|!\[)/i.test(html)) {
++	            if (html.length <= ignoredFound) {
++	              const ignoredStart = html.search(handler.ignoredPattern);
++	              ignoredFound = ignoredStart < 0 ? 0 : html.length - ignoredStart;
++	            }
++	            if (ignoredFound) {
++	              const markupEnd = findMarkupEnd(html.slice(0, html.length - ignoredFound));
++	              if (markupEnd >= 0) {
++	                tagChecked = html.length - markupEnd;
++	              } else if (handler.continueOnParseError || findMarkupEnd(toSource(html)) >= 0) {
++	                keepRest(html);
++	                continue;
++	              }
++	            }
++	          }
++
+ 	          // Treat `<` as text
+ 	          if (handler.continueOnParseError) {
+ 	            textEnd = html.indexOf('<', 1);
+@@ -55881,9 +56021,25 @@
  	        prevTag = '';
  	      } else {
  	        const stackedTag = lastTag.toLowerCase();
 -	        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
 +	        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('^([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
- 
--	        html = await replaceAsync(html, reStackedTag, async (_, text) => {
++
 +	        // Without a `>` after the first end tag, the pattern scans the rest again from each other one
 +	        const stackedTagStart = html.search(new RegExp('</' + stackedTag, 'i'));
-+	        if (stackedTagStart >= 0 && html.indexOf('>', stackedTagStart) >= 0) html = await replaceAsync(html, reStackedTag, async (_, text) => {
++	        const hasStackedEnd = stackedTagStart >= 0 && html.indexOf('>', stackedTagStart) >= 0;
++	        const sourceText = handler.toSource && hasStackedEnd && reStackedTag.exec(html);
++	        if (sourceText) {
++	          // The comments around ignored markup are removed, which must not end the element early either
++	          const rawSource = toSource(sourceText[0]);
++	          if (
++	            !endsLast(rawSource, reStackedTag) ||
++	            !endsLast(rawSource.split('<!-- htmlmin:ignore -->').join(''), reStackedTag)
++	          ) {
++	            keepRest(html);
++	            continue;
++	          }
++	        }
+ 
+-	        html = await replaceAsync(html, reStackedTag, async (_, text) => {
++	        if (hasStackedEnd) html = await replaceAsync(html, reStackedTag, async (_, text) => {
  	          if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
  	            text = text
  	              .replace(/<!--([\s\S]*?)-->/g, '$1')
-@@ -56154,14 +56156,90 @@
+@@ -56035,7 +56191,7 @@
+ 	      }
+ 
+ 	      if (handler.start) {
+-	        await handler.start(tagName, attrs, unary, unarySlash);
++	        await handler.start(tagName, attrs, unary, unarySlash, false, match.written);
+ 	      }
+ 	    }
+ 
+@@ -56154,14 +56310,90 @@
  	  }
  	}
  
@@ -900,7 +1882,7 @@ index bfba9df..d37bba9 100644
  	  });
  	}
  
-@@ -56172,7 +56250,7 @@
+@@ -56172,7 +56404,7 @@
  	    str = str.replace(/^[ \n\r\t\f]*?[\n\r][ \n\r\t\f]*/, function () {
  	      lineBreakBefore = '\n';
  	      return '';
@@ -909,7 +1891,7 @@ index bfba9df..d37bba9 100644
  	      lineBreakAfter = '\n';
  	      return '';
  	    });
-@@ -56185,18 +56263,18 @@
+@@ -56185,18 +56417,18 @@
  	      if (conservative && spaces === '\t') {
  	        return '\t';
  	      }
@@ -931,7 +1913,7 @@ index bfba9df..d37bba9 100644
  	    });
  	  }
  
-@@ -56430,17 +56508,17 @@
+@@ -56430,17 +56662,17 @@
  	    attrValue = trimWhitespace(attrValue);
  	    if (attrValue) {
  	      if (/;$/.test(attrValue) && !/&#?[0-9a-zA-Z]+;$/.test(attrValue)) {
@@ -952,7 +1934,7 @@ index bfba9df..d37bba9 100644
  	      if (match) {
  	        url = url.slice(0, -match[0].length);
  	        const num = +match[1].slice(0, -1);
-@@ -56452,7 +56530,7 @@
+@@ -56452,7 +56684,7 @@
  	      return options.minifyURLs(url) + descriptor;
  	    }).join(', ');
  	  } else if (isMetaViewport(tag, attrs) && attrName === 'content') {
@@ -961,7 +1943,7 @@ index bfba9df..d37bba9 100644
  	      // "0.90000" -> "0.9"
  	      // "1.0" -> "1"
  	      // "1.0001" -> "1.0001" (unchanged)
-@@ -56463,7 +56541,7 @@
+@@ -56463,7 +56695,7 @@
  	  } else if (options.customAttrCollapse && options.customAttrCollapse.test(attrName)) {
  	    attrValue = trimWhitespace(attrValue.replace(/ ?[\n\r]+ ?/g, '').replace(/\s{2,}/g, options.conservativeCollapse ? ' ' : ''));
  	  } else if (tag === 'script' && attrName === 'type') {
@@ -970,7 +1952,7 @@ index bfba9df..d37bba9 100644
  	  } else if (isMediaQuery(tag, attrs, attrName)) {
  	    attrValue = trimWhitespace(attrValue);
  	    return options.minifyCSS(attrValue, 'media');
-@@ -56517,7 +56595,7 @@
+@@ -56517,25 +56749,39 @@
  	      matches = text.match(/^\*\{([\s\S]*)\}$/);
  	      break;
  	    case 'media':
@@ -979,7 +1961,15 @@ index bfba9df..d37bba9 100644
  	      break;
  	  }
  	  return matches ? matches[1] : text;
-@@ -56531,11 +56609,25 @@
+ 	}
+ 
+-	async function cleanConditionalComment(comment, options) {
++	async function cleanConditionalComment(comment, options, toSource) {
+ 	  return options.processConditionalComments
+ 	    ? await replaceAsync(comment, /^(\[if\s[^\]]+]>)([\s\S]*?)(<!\[endif])$/, async function (match, prefix, text, suffix) {
+-	      return prefix + await minifyHTML(text, options, true) + suffix;
++	      return prefix + await minifyHTML(toSource ? toSource(text) : text, Object.create(options), true) + suffix;
+ 	    })
  	    : comment;
  	}
  
@@ -1002,12 +1992,32 @@ index bfba9df..d37bba9 100644
  	    if (currentAttrs[i].name.toLowerCase() === 'type' &&
  	      options.processScripts.indexOf(currentAttrs[i].value) > -1) {
 -	      return await minifyHTML(text, options);
-+	      const minified = await minifyHTML(text, options);
++	      const minified = await minifyHTML(text, Object.create(options));
 +	      return breaksRawText(minified, currentTag) ? text : minified;
  	    }
  	  }
  	  return text;
-@@ -56823,7 +56915,7 @@
+@@ -56725,7 +56971,7 @@
+ 	  };
+ 	}
+ 
+-	function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
++	function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, toSource) {
+ 	  const attrName = normalized.name;
+ 	  let attrValue = normalized.value;
+ 	  const attr = normalized.attr;
+@@ -56743,6 +56989,10 @@
+ 	      } else {
+ 	        attrQuote = options.quoteCharacter === '\'' ? '\'' : '"';
+ 	      }
++	      // ignored fragments and markup are put back verbatim, so a value cannot move into quotes they hold
++	      if (attr.quote && attrQuote !== attr.quote && toSource && toSource(attrValue).indexOf(attrQuote) !== -1) {
++	        attrQuote = attr.quote;
++	      }
+ 	      if (attrQuote === '"') {
+ 	        attrValue = attrValue.replace(/"/g, '&#34;');
+ 	      } else {
+@@ -56823,7 +57073,7 @@
  	      const cleanCssOptions = typeof option === 'object' ? option : {};
  
  	      options.minifyCSS = async function (text, type) {
@@ -1016,7 +2026,7 @@ index bfba9df..d37bba9 100644
  	          return prefix + quote + options.minifyURLs(url) + quote + suffix;
  	        });
  
-@@ -56855,7 +56947,7 @@
+@@ -56855,7 +57105,7 @@
  
  	      options.minifyJS = async function (text, inline) {
  	        const start = text.match(/^\s*<!--.*/);
@@ -1025,7 +2035,7 @@ index bfba9df..d37bba9 100644
  
  	        terserOptions.parse.bare_returns = inline;
  
-@@ -56882,7 +56974,27 @@
+@@ -56882,7 +57132,27 @@
  
  	      options.minifyURLs = function (text) {
  	        try {
@@ -1054,7 +2064,7 @@ index bfba9df..d37bba9 100644
  	        } catch (err) {
  	          options.log(err);
  	          return text;
-@@ -56996,6 +57108,8 @@
+@@ -56996,6 +57266,8 @@
  	  }
  
  	  const buffer = [];
@@ -1063,7 +2073,45 @@ index bfba9df..d37bba9 100644
  	  let charsPrevTag;
  	  let currentChars = '';
  	  let hasChars;
-@@ -57035,12 +57149,11 @@
+@@ -57011,11 +57283,7 @@
+ 	  let uidAttr;
+ 	  let uidPattern;
+ 
+-	  // temporarily replace ignored chunks with comments,
+-	  // so that we don't have to worry what's there.
+-	  // for all we care there might be
+-	  // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
+-	  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1) {
++	  function ignoreMarkup(markup) {
+ 	    if (!uidIgnore) {
+ 	      uidIgnore = uniqueId(value);
+ 	      const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
+@@ -57027,20 +57295,35 @@
+ 	      options.ignoreCustomComments.push(pattern);
+ 	    }
+ 	    const token = '<!--' + uidIgnore + ignoredMarkupChunks.length + '-->';
+-	    ignoredMarkupChunks.push(group1);
++	    ignoredMarkupChunks.push(markup);
+ 	    return token;
++	  }
++
++	  // temporarily replace ignored chunks with comments,
++	  // so that we don't have to worry what's there.
++	  // for all we care there might be
++	  // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
++	  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1) {
++	    return ignoreMarkup(group1);
+ 	  });
+ 
++	  function getIgnoredFragments(text) {
++	    let fragments = '';
++	    text.replace(uidPattern, function (match, prefix, index) {
++	      fragments += ignoredCustomMarkupChunks[+index][0];
++	    });
++	    return fragments;
++	  }
++
+ 	  const customFragments = options.ignoreCustomFragments.map(function (re) {
  	    return re.source;
  	  });
  	  if (customFragments.length) {
@@ -1078,7 +2126,18 @@ index bfba9df..d37bba9 100644
  
  	        if (options.minifyCSS) {
  	          options.minifyCSS = (function (fn) {
-@@ -57084,7 +57197,7 @@
+@@ -57074,6 +57357,10 @@
+ 	        if (options.minifyJS) {
+ 	          options.minifyJS = (function (fn) {
+ 	            return function (text, type) {
++	              // The string around a fragment may change its quotes, which must not be the ones the fragment holds
++	              if (/["'`]/.test(text) && /["'`]|&(?:#|quot|apos)/i.test(getIgnoredFragments(text))) {
++	                return text;
++	              }
+ 	              return fn(text.replace(uidPattern, function (match, prefix, index) {
+ 	                const chunks = ignoredCustomMarkupChunks[+index];
+ 	                return chunks[1] + uidAttr + index + uidAttr + chunks[2];
+@@ -57084,11 +57371,35 @@
  	      }
  
  	      const token = uidAttr + ignoredCustomMarkupChunks.length + uidAttr;
@@ -1087,7 +2146,35 @@ index bfba9df..d37bba9 100644
  	      return '\t' + token + '\t';
  	    });
  	  }
-@@ -57108,6 +57221,7 @@
+ 
++	  // puts back what the placeholders in a string stand for, with the comments around ignored markup
++	  let toSource;
++	  let ignoredPattern;
++	  if (uidAttr || uidIgnore) {
++	    const fragmentToken = uidAttr && uidAttr + '([0-9]+)' + uidAttr;
++	    const markupToken = uidIgnore && '<!--' + uidIgnore + '([0-9]+)-->';
++	    const fragmentPattern = uidAttr && new RegExp('\\t?' + fragmentToken + '\\t?', 'g');
++	    const markupPattern = uidIgnore && new RegExp(markupToken, 'g');
++	    ignoredPattern = new RegExp([fragmentToken, markupToken].filter(Boolean).join('|'));
++	    toSource = function (text) {
++	      if (fragmentPattern) {
++	        text = text.replace(fragmentPattern, function (match, index) {
++	          return ignoredCustomMarkupChunks[+index][0];
++	        });
++	      }
++	      if (markupPattern) {
++	        text = text.replace(markupPattern, function (match, index) {
++	          return '<!-- htmlmin:ignore -->' + ignoredMarkupChunks[+index] + '<!-- htmlmin:ignore -->';
++	        });
++	      }
++	      return text;
++	    };
++	  }
++
+ 	  if ((options.sortAttributes && typeof options.sortAttributes !== 'function') ||
+ 	    (options.sortClassName && typeof options.sortClassName !== 'function')) {
+ 	    await createSortFns(value, options, uidIgnore, uidAttr);
+@@ -57108,6 +57419,7 @@
  	      index--;
  	    }
  	    buffer.length = Math.max(0, index);
@@ -1095,7 +2182,7 @@ index bfba9df..d37bba9 100644
  	  }
  
  	  function removeEndTag() {
-@@ -57116,19 +57230,32 @@
+@@ -57116,19 +57428,32 @@
  	      index--;
  	    }
  	    buffer.length = Math.max(0, index);
@@ -1135,16 +2222,55 @@ index bfba9df..d37bba9 100644
  	  }
  
  	  // look for trailing whitespaces from previously processed text
-@@ -57153,7 +57280,7 @@
+@@ -57151,9 +57476,18 @@
+ 	    customAttrAssign: options.customAttrAssign,
+ 	    customAttrSurround: options.customAttrSurround,
  	    html5: options.html5,
++	    toSource,
++	    ignoredPattern,
++
++	    rest: function (html) {
++	      options.log('Kept the rest of the document as written, as an ignored fragment in it spans other markup');
++	      optionalStartTag = '';
++	      optionalEndTag = '';
++	      buffer.push(ignoreMarkup(toSource(html)));
++	    },
  
- 	    start: async function (tag, attrs, unary, unarySlash, autoGenerated) {
+-	    start: async function (tag, attrs, unary, unarySlash, autoGenerated) {
 -	      if (tag.toLowerCase() === 'svg') {
++	    start: async function (tag, attrs, unary, unarySlash, autoGenerated, written) {
 +	      if (tag.toLowerCase() === 'svg' && svgDepth++ === 0) {
  	        options = Object.create(options);
  	        options.caseSensitive = true;
  	        options.keepClosingSlash = true;
-@@ -57238,7 +57365,7 @@
+@@ -57210,19 +57544,22 @@
+ 
+ 	      buffer.push(openTag);
+ 
+-	      if (options.sortAttributes) {
++	      if (!written && options.sortAttributes) {
+ 	        options.sortAttributes(tag, attrs);
+ 	      }
+ 
+ 	      const parts = [];
+-	      for (let i = attrs.length, isLast = true; --i >= 0;) {
++	      for (let i = written ? 0 : attrs.length, isLast = true; --i >= 0;) {
+ 	        const normalized = await normalizeAttr(attrs[i], attrs, tag, options);
+ 	        if (normalized) {
+-	          parts.unshift(buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr));
++	          parts.unshift(buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, toSource));
+ 	          isLast = false;
+ 	        }
+ 	      }
+-	      if (parts.length > 0) {
++	      if (written) {
++	        // the slash must not become part of an unquoted value
++	        buffer.push(ignoreMarkup(written) + (hasUnarySlash ? ' ' : ''));
++	      } else if (parts.length > 0) {
+ 	        buffer.push(' ');
+ 	        buffer.push.apply(buffer, parts);
+ 	      } else if (optional && optionalStartTags.has(tag)) {
+@@ -57238,7 +57575,7 @@
  	      }
  	    },
  	    end: function (tag, attrs, autoGenerated) {
@@ -1153,7 +2279,7 @@ index bfba9df..d37bba9 100644
  	        options = Object.getPrototypeOf(options);
  	      }
  	      tag = options.name(tag);
-@@ -57315,7 +57442,7 @@
+@@ -57315,7 +57652,7 @@
  	              }
  	              if (buffer.length > 1 && (!prevComment || (!options.conservativeCollapse && / $/.test(currentChars)))) {
  	                const charsIndex = buffer.length - 2;
@@ -1162,17 +2288,31 @@ index bfba9df..d37bba9 100644
  	                  text = trailingSpaces + text;
  	                  return '';
  	                });
-@@ -57349,7 +57476,7 @@
+@@ -57349,7 +57686,12 @@
  	        }
  	      }
  	      if (options.processScripts && specialContentTags.has(currentTag)) {
 -	        text = await processScript(text, options, currentAttrs);
-+	        text = await processScript(text, options, currentTag, currentAttrs);
++	        // The markup is parsed on its own, so it needs what the placeholders stand for
++	        const script = toSource ? toSource(text) : text;
++	        const processed = await processScript(script, options, currentTag, currentAttrs);
++	        if (processed !== script) {
++	          text = processed;
++	        }
  	      }
  	      if (isExecutableScript(currentTag, currentAttrs)) {
  	        text = await options.minifyJS(text);
+@@ -57395,7 +57737,7 @@
+ 	      const prefix = nonStandard ? '<!' : '<!--';
+ 	      const suffix = nonStandard ? '>' : '-->';
+ 	      if (isConditionalComment(text)) {
+-	        text = prefix + await cleanConditionalComment(text, options) + suffix;
++	        text = prefix + await cleanConditionalComment(text, options, toSource) + suffix;
+ 	      } else if (options.removeComments) {
+ 	        if (isIgnoredComment(text, options)) {
+ 	          text = '<!--' + text + '-->';
 diff --git a/src/htmlminifier.js b/src/htmlminifier.js
-index 6c2d6dd..83361eb 100644
+index 6c2d6dd..ed1a7d7 100644
 --- a/src/htmlminifier.js
 +++ b/src/htmlminifier.js
 @@ -7,14 +7,90 @@ import { HTMLParser, endTag } from './htmlparser.js';
@@ -1338,7 +2478,7 @@ index 6c2d6dd..83361eb 100644
    } else if (isMediaQuery(tag, attrs, attrName)) {
      attrValue = trimWhitespace(attrValue);
      return options.minifyCSS(attrValue, 'media');
-@@ -370,7 +446,7 @@ function unwrapCSS(text, type) {
+@@ -370,25 +446,39 @@ function unwrapCSS(text, type) {
        matches = text.match(/^\*\{([\s\S]*)\}$/);
        break;
      case 'media':
@@ -1347,7 +2487,15 @@ index 6c2d6dd..83361eb 100644
        break;
    }
    return matches ? matches[1] : text;
-@@ -384,11 +460,25 @@ async function cleanConditionalComment(comment, options) {
+ }
+ 
+-async function cleanConditionalComment(comment, options) {
++async function cleanConditionalComment(comment, options, toSource) {
+   return options.processConditionalComments
+     ? await replaceAsync(comment, /^(\[if\s[^\]]+]>)([\s\S]*?)(<!\[endif])$/, async function (match, prefix, text, suffix) {
+-      return prefix + await minifyHTML(text, options, true) + suffix;
++      return prefix + await minifyHTML(toSource ? toSource(text) : text, Object.create(options), true) + suffix;
+     })
      : comment;
  }
  
@@ -1370,12 +2518,32 @@ index 6c2d6dd..83361eb 100644
      if (currentAttrs[i].name.toLowerCase() === 'type' &&
        options.processScripts.indexOf(currentAttrs[i].value) > -1) {
 -      return await minifyHTML(text, options);
-+      const minified = await minifyHTML(text, options);
++      const minified = await minifyHTML(text, Object.create(options));
 +      return breaksRawText(minified, currentTag) ? text : minified;
      }
    }
    return text;
-@@ -676,7 +766,7 @@ const processOptions = (inputOptions) => {
+@@ -578,7 +668,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   };
+ }
+ 
+-function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
++function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, toSource) {
+   const attrName = normalized.name;
+   let attrValue = normalized.value;
+   const attr = normalized.attr;
+@@ -596,6 +686,10 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
+       } else {
+         attrQuote = options.quoteCharacter === '\'' ? '\'' : '"';
+       }
++      // ignored fragments and markup are put back verbatim, so a value cannot move into quotes they hold
++      if (attr.quote && attrQuote !== attr.quote && toSource && toSource(attrValue).indexOf(attrQuote) !== -1) {
++        attrQuote = attr.quote;
++      }
+       if (attrQuote === '"') {
+         attrValue = attrValue.replace(/"/g, '&#34;');
+       } else {
+@@ -676,7 +770,7 @@ const processOptions = (inputOptions) => {
        const cleanCssOptions = typeof option === 'object' ? option : {};
  
        options.minifyCSS = async function (text, type) {
@@ -1384,7 +2552,7 @@ index 6c2d6dd..83361eb 100644
            return prefix + quote + options.minifyURLs(url) + quote + suffix;
          });
  
-@@ -708,7 +798,7 @@ const processOptions = (inputOptions) => {
+@@ -708,7 +802,7 @@ const processOptions = (inputOptions) => {
  
        options.minifyJS = async function (text, inline) {
          const start = text.match(/^\s*<!--.*/);
@@ -1393,7 +2561,7 @@ index 6c2d6dd..83361eb 100644
  
          terserOptions.parse.bare_returns = inline;
  
-@@ -735,7 +825,27 @@ const processOptions = (inputOptions) => {
+@@ -735,7 +829,27 @@ const processOptions = (inputOptions) => {
  
        options.minifyURLs = function (text) {
          try {
@@ -1422,7 +2590,7 @@ index 6c2d6dd..83361eb 100644
          } catch (err) {
            options.log(err);
            return text;
-@@ -849,6 +959,8 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -849,6 +963,8 @@ async function minifyHTML(value, options, partialMarkup) {
    }
  
    const buffer = [];
@@ -1431,7 +2599,45 @@ index 6c2d6dd..83361eb 100644
    let charsPrevTag;
    let currentChars = '';
    let hasChars;
-@@ -888,12 +1000,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -864,11 +980,7 @@ async function minifyHTML(value, options, partialMarkup) {
+   let uidAttr;
+   let uidPattern;
+ 
+-  // temporarily replace ignored chunks with comments,
+-  // so that we don't have to worry what's there.
+-  // for all we care there might be
+-  // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
+-  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1) {
++  function ignoreMarkup(markup) {
+     if (!uidIgnore) {
+       uidIgnore = uniqueId(value);
+       const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
+@@ -880,20 +992,35 @@ async function minifyHTML(value, options, partialMarkup) {
+       options.ignoreCustomComments.push(pattern);
+     }
+     const token = '<!--' + uidIgnore + ignoredMarkupChunks.length + '-->';
+-    ignoredMarkupChunks.push(group1);
++    ignoredMarkupChunks.push(markup);
+     return token;
++  }
++
++  // temporarily replace ignored chunks with comments,
++  // so that we don't have to worry what's there.
++  // for all we care there might be
++  // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
++  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1) {
++    return ignoreMarkup(group1);
+   });
+ 
++  function getIgnoredFragments(text) {
++    let fragments = '';
++    text.replace(uidPattern, function (match, prefix, index) {
++      fragments += ignoredCustomMarkupChunks[+index][0];
++    });
++    return fragments;
++  }
++
+   const customFragments = options.ignoreCustomFragments.map(function (re) {
      return re.source;
    });
    if (customFragments.length) {
@@ -1446,7 +2652,18 @@ index 6c2d6dd..83361eb 100644
  
          if (options.minifyCSS) {
            options.minifyCSS = (function (fn) {
-@@ -937,7 +1048,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -927,6 +1054,10 @@ async function minifyHTML(value, options, partialMarkup) {
+         if (options.minifyJS) {
+           options.minifyJS = (function (fn) {
+             return function (text, type) {
++              // The string around a fragment may change its quotes, which must not be the ones the fragment holds
++              if (/["'`]/.test(text) && /["'`]|&(?:#|quot|apos)/i.test(getIgnoredFragments(text))) {
++                return text;
++              }
+               return fn(text.replace(uidPattern, function (match, prefix, index) {
+                 const chunks = ignoredCustomMarkupChunks[+index];
+                 return chunks[1] + uidAttr + index + uidAttr + chunks[2];
+@@ -937,11 +1068,35 @@ async function minifyHTML(value, options, partialMarkup) {
        }
  
        const token = uidAttr + ignoredCustomMarkupChunks.length + uidAttr;
@@ -1455,7 +2672,35 @@ index 6c2d6dd..83361eb 100644
        return '\t' + token + '\t';
      });
    }
-@@ -961,6 +1072,7 @@ async function minifyHTML(value, options, partialMarkup) {
+ 
++  // puts back what the placeholders in a string stand for, with the comments around ignored markup
++  let toSource;
++  let ignoredPattern;
++  if (uidAttr || uidIgnore) {
++    const fragmentToken = uidAttr && uidAttr + '([0-9]+)' + uidAttr;
++    const markupToken = uidIgnore && '<!--' + uidIgnore + '([0-9]+)-->';
++    const fragmentPattern = uidAttr && new RegExp('\\t?' + fragmentToken + '\\t?', 'g');
++    const markupPattern = uidIgnore && new RegExp(markupToken, 'g');
++    ignoredPattern = new RegExp([fragmentToken, markupToken].filter(Boolean).join('|'));
++    toSource = function (text) {
++      if (fragmentPattern) {
++        text = text.replace(fragmentPattern, function (match, index) {
++          return ignoredCustomMarkupChunks[+index][0];
++        });
++      }
++      if (markupPattern) {
++        text = text.replace(markupPattern, function (match, index) {
++          return '<!-- htmlmin:ignore -->' + ignoredMarkupChunks[+index] + '<!-- htmlmin:ignore -->';
++        });
++      }
++      return text;
++    };
++  }
++
+   if ((options.sortAttributes && typeof options.sortAttributes !== 'function') ||
+     (options.sortClassName && typeof options.sortClassName !== 'function')) {
+     await createSortFns(value, options, uidIgnore, uidAttr);
+@@ -961,6 +1116,7 @@ async function minifyHTML(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -1463,7 +2708,7 @@ index 6c2d6dd..83361eb 100644
    }
  
    function removeEndTag() {
-@@ -969,19 +1081,32 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -969,19 +1125,32 @@ async function minifyHTML(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -1503,16 +2748,55 @@ index 6c2d6dd..83361eb 100644
    }
  
    // look for trailing whitespaces from previously processed text
-@@ -1006,7 +1131,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1004,9 +1173,18 @@ async function minifyHTML(value, options, partialMarkup) {
+     customAttrAssign: options.customAttrAssign,
+     customAttrSurround: options.customAttrSurround,
      html5: options.html5,
++    toSource,
++    ignoredPattern,
++
++    rest: function (html) {
++      options.log('Kept the rest of the document as written, as an ignored fragment in it spans other markup');
++      optionalStartTag = '';
++      optionalEndTag = '';
++      buffer.push(ignoreMarkup(toSource(html)));
++    },
  
-     start: async function (tag, attrs, unary, unarySlash, autoGenerated) {
+-    start: async function (tag, attrs, unary, unarySlash, autoGenerated) {
 -      if (tag.toLowerCase() === 'svg') {
++    start: async function (tag, attrs, unary, unarySlash, autoGenerated, written) {
 +      if (tag.toLowerCase() === 'svg' && svgDepth++ === 0) {
          options = Object.create(options);
          options.caseSensitive = true;
          options.keepClosingSlash = true;
-@@ -1091,7 +1216,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1063,19 +1241,22 @@ async function minifyHTML(value, options, partialMarkup) {
+ 
+       buffer.push(openTag);
+ 
+-      if (options.sortAttributes) {
++      if (!written && options.sortAttributes) {
+         options.sortAttributes(tag, attrs);
+       }
+ 
+       const parts = [];
+-      for (let i = attrs.length, isLast = true; --i >= 0;) {
++      for (let i = written ? 0 : attrs.length, isLast = true; --i >= 0;) {
+         const normalized = await normalizeAttr(attrs[i], attrs, tag, options);
+         if (normalized) {
+-          parts.unshift(buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr));
++          parts.unshift(buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, toSource));
+           isLast = false;
+         }
+       }
+-      if (parts.length > 0) {
++      if (written) {
++        // the slash must not become part of an unquoted value
++        buffer.push(ignoreMarkup(written) + (hasUnarySlash ? ' ' : ''));
++      } else if (parts.length > 0) {
+         buffer.push(' ');
+         buffer.push.apply(buffer, parts);
+       } else if (optional && optionalStartTags.has(tag)) {
+@@ -1091,7 +1272,7 @@ async function minifyHTML(value, options, partialMarkup) {
        }
      },
      end: function (tag, attrs, autoGenerated) {
@@ -1521,7 +2805,7 @@ index 6c2d6dd..83361eb 100644
          options = Object.getPrototypeOf(options);
        }
        tag = options.name(tag);
-@@ -1168,7 +1293,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1168,7 +1349,7 @@ async function minifyHTML(value, options, partialMarkup) {
                }
                if (buffer.length > 1 && (!prevComment || (!options.conservativeCollapse && / $/.test(currentChars)))) {
                  const charsIndex = buffer.length - 2;
@@ -1530,16 +2814,31 @@ index 6c2d6dd..83361eb 100644
                    text = trailingSpaces + text;
                    return '';
                  });
-@@ -1202,7 +1327,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1202,7 +1383,12 @@ async function minifyHTML(value, options, partialMarkup) {
          }
        }
        if (options.processScripts && specialContentTags.has(currentTag)) {
 -        text = await processScript(text, options, currentAttrs);
-+        text = await processScript(text, options, currentTag, currentAttrs);
++        // The markup is parsed on its own, so it needs what the placeholders stand for
++        const script = toSource ? toSource(text) : text;
++        const processed = await processScript(script, options, currentTag, currentAttrs);
++        if (processed !== script) {
++          text = processed;
++        }
        }
        if (isExecutableScript(currentTag, currentAttrs)) {
          text = await options.minifyJS(text);
+@@ -1248,7 +1434,7 @@ async function minifyHTML(value, options, partialMarkup) {
+       const prefix = nonStandard ? '<!' : '<!--';
+       const suffix = nonStandard ? '>' : '-->';
+       if (isConditionalComment(text)) {
+-        text = prefix + await cleanConditionalComment(text, options) + suffix;
++        text = prefix + await cleanConditionalComment(text, options, toSource) + suffix;
+       } else if (options.removeComments) {
+         if (isIgnoredComment(text, options)) {
+           text = '<!--' + text + '-->';
 diff --git a/src/htmlparser.js b/src/htmlparser.js
+index f31c2bb..55d5058 100644
 --- a/src/htmlparser.js
 +++ b/src/htmlparser.js
 @@ -59,7 +59,7 @@ const qnameCapture = (function () {
@@ -1551,19 +2850,242 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
  const doctype = /^<!DOCTYPE\s?[^>]+>/i;
  
  let IS_REGEX_CAPTURING_BROKEN = false;
-@@ -226,9 +226,11 @@ export class HTMLParser {
+@@ -89,6 +89,64 @@ const nonPhrasing = new CaseInsensitiveSet(['address', 'article', 'aside', 'base
+ 
+ const reCache = {};
+ 
++const reAttributeStart = /[ \t\n\f\r/]*(?:(>)|[^ \t\n\f\r/>][^ \t\n\f\r/>=]*(?:[ \t\n\f\r]*=[ \t\n\f\r]*(["']?))?)/y;
++const reUnquotedEnd = /[ \t\n\f\r>]/g;
++
++// Finds the end of the tag at the start of `html` like browsers do, returns -1 if it is never closed
++function findTagEnd(html) {
++  let pos = html.search(/[ \t\n\f\r/>]/);
++  while (pos >= 0 && pos < html.length) {
++    reAttributeStart.lastIndex = pos;
++    const match = reAttributeStart.exec(html);
++    if (!match) {
++      return -1;
++    }
++    pos = reAttributeStart.lastIndex;
++    if (match[1]) {
++      return pos;
++    }
++    if (match[2]) {
++      pos = html.indexOf(match[2], pos) + 1 || -1;
++    } else if (match[2] === '') {
++      reUnquotedEnd.lastIndex = pos;
++      const end = reUnquotedEnd.exec(html);
++      pos = end ? end.index : -1;
++    }
++  }
++  return -1;
++}
++
++// Like `findTagEnd`, but also for comments, where it finds the start of the end delimiter
++function findMarkupEnd(html) {
++  if (html.charAt(1) === '!') {
++    return html.search(html.charAt(2) === '[' ? /\]>/ : /--!?>/);
++  }
++  return findTagEnd(html);
++}
++
++// Whether `source` is a single token, i.e. whether browsers also find its end only at the end of the string
++function endsLast(source, reToken) {
++  const match = reToken.exec(source);
++  return Boolean(match) && match[0].length === source.length;
++}
++
++// Whether a placeholder in an attribute value stands for text with the quote that ends the value,
++// or with any quote if the value is unquoted
++function holdsOwnQuote(attr, toSource) {
++  for (let i = 1; i < attr.length; i++) {
++    const value = attr[i];
++    const source = value ? toSource(value) : value;
++    if (source !== value) {
++      const quote = attr[0].slice(0, attr[0].lastIndexOf(value)).trim().slice(-1);
++      if (quote === '"' || quote === '\'' ? source.indexOf(quote) !== -1 : quote === '=' && /["']/.test(source)) {
++        return true;
++      }
++    }
++  }
++  const written = toSource(attr[0]);
++  return written !== attr[0] && findTagEnd('<a ' + written + '>') < 0;
++}
++
+ function attrForHandler(handler) {
+   let pattern = singleAttrIdentifier.source +
+     '(?:\\s*(' + joinSingleAttrAssigns(handler) + ')' +
+@@ -129,10 +187,46 @@ export class HTMLParser {
+     const stack = []; let lastTag;
+     const attribute = attrForHandler(handler);
+     let last, prevTag, nextTag;
++    // Ignored fragments and markup are matched before the markup is parsed, so that a match may start in
++    // one value and end in another. Browsers then read the markup differently, which only stays safe as written.
++    const toSource =
++      handler.toSource ||
++      function (text) {
++        return text;
++      };
++    function hidesMarkup(token, isDoctype, ownQuote) {
++      const source = toSource(token);
++      if (source === token) return false;
++      const end = isDoctype ? source.indexOf('>') + 1 : findTagEnd(source);
++      if (end < 0) return true;
++      // Attribute-position fragments may contain PHP conditionals.
++      return (ownQuote ? /<[a-z!/?]/i : /<[a-z!/]/i).test(source.slice(end));
++    }
++
++    function keepRest(rest) {
++      handler.rest(rest);
++      html = '';
++      stack.length = 0;
++      lastTag = '';
++    }
++    // What was already checked, as the length of the input after it, so that nothing is scanned repeatedly
++    let textChecked = Infinity;
++    let tagChecked = Infinity;
++    let ignoredFound = Infinity;
++
+     while (html) {
+       last = html;
+       // Make sure we're not in a script or style element
+       if (!lastTag || !special.has(lastTag)) {
++        // Browsers read the content of these elements as text up to the end tag
++        if (handler.toSource && html.length <= textChecked && /^(?:textarea|title)$/i.test(lastTag)) {
++          const textLength = html.search(/<\/(?:textarea|title)/i);
++          if (/<\/(?:textarea|title)/i.test(toSource(textLength < 0 ? html : html.slice(0, textLength)))) {
++            keepRest(html);
++            continue;
++          }
++          textChecked = textLength < 0 ? 0 : html.length - textLength;
++        }
+         let textEnd = html.indexOf('<');
+         if (textEnd === 0) {
+           // Comment:
+@@ -140,6 +234,13 @@ export class HTMLParser {
+             const commentEnd = html.indexOf('-->');
+ 
+             if (commentEnd >= 0) {
++              // Without the `<`, as the comment may be a placeholder itself
++              const comment = html.substring(1, commentEnd + 3);
++              const commentSource = toSource(comment);
++              if (commentSource !== comment && !endsLast(commentSource, /^!--(?:-?>|[\s\S]*?--!?>)/)) {
++                keepRest(html);
++                continue;
++              }
+               if (handler.comment) {
+                 await handler.comment(html.substring(4, commentEnd));
+               }
+@@ -154,6 +255,10 @@ export class HTMLParser {
+             const conditionalEnd = html.indexOf(']>');
+ 
+             if (conditionalEnd >= 0) {
++              if (!endsLast(toSource(html.substring(0, conditionalEnd + 2)), /^[\s\S]*?\]>/)) {
++                keepRest(html);
++                continue;
++              }
+               if (handler.comment) {
+                 await handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
+               }
+@@ -166,6 +271,10 @@ export class HTMLParser {
+           // Doctype:
+           const doctypeMatch = html.match(doctype);
+           if (doctypeMatch) {
++            if (handler.toSource && hidesMarkup(doctypeMatch[0], true, false)) {
++              keepRest(html);
++              continue;
++            }
+             if (handler.doctype) {
+               handler.doctype(doctypeMatch[0]);
+             }
+@@ -177,6 +286,10 @@ export class HTMLParser {
+           // End tag:
+           const endTagMatch = html.match(endTag);
+           if (endTagMatch) {
++            if (handler.toSource && hidesMarkup(endTagMatch[0], false, false)) {
++              keepRest(html);
++              continue;
++            }
+             html = html.substring(endTagMatch[0].length);
+             await replaceAsync(endTagMatch[0], endTag, parseEndTag);
+             prevTag = '/' + endTagMatch[1].toLowerCase();
+@@ -186,12 +299,39 @@ export class HTMLParser {
+           // Start tag:
+           const startTagMatch = parseStartTag(html);
+           if (startTagMatch) {
++            if (handler.toSource) {
++              const ownQuote = startTagMatch.attrs.some((attr) => holdsOwnQuote(attr, toSource));
++              if (hidesMarkup(html.slice(0, html.length - startTagMatch.rest.length), false, ownQuote)) {
++                keepRest(html);
++                continue;
++              }
++              if (ownQuote) {
++                startTagMatch.written = toSource(startTagMatch.attrs.map((attr) => attr[0]).join(''));
++              }
++            }
+             html = startTagMatch.rest;
+             await handleStartTag(startTagMatch);
+             prevTag = startTagMatch.tagName.toLowerCase();
+             continue;
+           }
+ 
++          // An ignored fragment may also hide the end of a tag or comment
++          if (handler.toSource && html.length <= tagChecked && /^<(?:\/?[a-z]|!--|!\[)/i.test(html)) {
++            if (html.length <= ignoredFound) {
++              const ignoredStart = html.search(handler.ignoredPattern);
++              ignoredFound = ignoredStart < 0 ? 0 : html.length - ignoredStart;
++            }
++            if (ignoredFound) {
++              const markupEnd = findMarkupEnd(html.slice(0, html.length - ignoredFound));
++              if (markupEnd >= 0) {
++                tagChecked = html.length - markupEnd;
++              } else if (handler.continueOnParseError || findMarkupEnd(toSource(html)) >= 0) {
++                keepRest(html);
++                continue;
++              }
++            }
++          }
++
+           // Treat `<` as text
+           if (handler.continueOnParseError) {
+             textEnd = html.indexOf('<', 1);
+@@ -226,9 +366,25 @@ export class HTMLParser {
          prevTag = '';
        } else {
          const stackedTag = lastTag.toLowerCase();
 -        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
 +        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('^([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
- 
--        html = await replaceAsync(html, reStackedTag, async (_, text) => {
++
 +        // Without a `>` after the first end tag, the pattern scans the rest again from each other one
 +        const stackedTagStart = html.search(new RegExp('</' + stackedTag, 'i'));
-+        if (stackedTagStart >= 0 && html.indexOf('>', stackedTagStart) >= 0) html = await replaceAsync(html, reStackedTag, async (_, text) => {
++        const hasStackedEnd = stackedTagStart >= 0 && html.indexOf('>', stackedTagStart) >= 0;
++        const sourceText = handler.toSource && hasStackedEnd && reStackedTag.exec(html);
++        if (sourceText) {
++          // The comments around ignored markup are removed, which must not end the element early either
++          const rawSource = toSource(sourceText[0]);
++          if (
++            !endsLast(rawSource, reStackedTag) ||
++            !endsLast(rawSource.split('<!-- htmlmin:ignore -->').join(''), reStackedTag)
++          ) {
++            keepRest(html);
++            continue;
++          }
++        }
+ 
+-        html = await replaceAsync(html, reStackedTag, async (_, text) => {
++        if (hasStackedEnd) html = await replaceAsync(html, reStackedTag, async (_, text) => {
            if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
              text = text
                .replace(/<!--([\s\S]*?)-->/g, '$1')
+@@ -380,7 +536,7 @@ export class HTMLParser {
+       }
+ 
+       if (handler.start) {
+-        await handler.start(tagName, attrs, unary, unarySlash);
++        await handler.start(tagName, attrs, unary, unarySlash, false, match.written);
+       }
+     }
+ 
 diff --git a/dist/htmlminifier.umd.bundle.min.js b/dist/htmlminifier.umd.bundle.min.js
 deleted file mode 100644
+index 44f1639..0000000
