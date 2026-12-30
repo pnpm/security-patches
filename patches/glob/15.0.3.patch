@@ -35,40 +35,57 @@ index 55f77c5..2431346 100644
              });
              const children = globParts[globParts.length - 1] === '**';
 diff --git a/dist/commonjs/walker.js b/dist/commonjs/walker.js
-index 40e461d..2ad4c55 100644
+index 40e461d..f3c525b 100644
 --- a/dist/commonjs/walker.js
 +++ b/dist/commonjs/walker.js
-@@ -1,6 +1,7 @@
- "use strict";
+@@ -2,4 +2,5 @@
  Object.defineProperty(exports, "__esModule", { value: true });
  exports.GlobWalker = void 0;
 +const minimatch_1 = require("minimatch");
  const path_scurry_1 = require("path-scurry");
  const ignore_js_1 = require("./ignore.js");
- const processor_js_1 = require("./processor.js");
-@@ -237,8 +238,20 @@ class GlobWalker {
-         }
+@@ -69,4 +70,5 @@ class GlobWalker {
+     #strings;
+     #ignore;
++    #literalIgnore;
+     // The ignore object, if the walk can test a directory entry with
+     // Ignore#ignoredPath(), with no Path object.
+@@ -153,8 +155,10 @@ class GlobWalker {
+         return ignore ?
+             ignore.ignoredPath(ignore.relative.length ? this.#relative(path) : '', ignore.absolute.length ? path.fullpath() : '')
+-            : !!this.#ignore?.ignored?.(path);
++            : !!this.#ignore?.ignored?.(path) ||
++            !!this.#literalIgnore?.ignored(path);
+     }
+     #childrenIgnored(path) {
+-        return !!this.#ignore?.childrenIgnored?.(path);
++        return !!this.#ignore?.childrenIgnored?.(path) ||
++            !!this.#literalIgnore?.childrenIgnored(path);
+     }
+     // do the requisite realpath/stat checking, and return the path
+@@ -238,6 +242,20 @@ class GlobWalker {
          // we know we have an ignore if this is false, but TS doesn't
          if (!this.includeChildMatches && this.#ignore?.add) {
 -            const ign = `${e.relativePosix()}/**`;
 -            this.#ignore.add(ign);
 +            // The path is a literal string, not a pattern.
 +            const path = e.relativePosix();
-+            if (this.#ignore instanceof ignore_js_1.Ignore) {
++            const { windowsPathsNoEscape, allowWindowsEscape } = this.opts;
++            const noEscape = windowsPathsNoEscape || allowWindowsEscape === false;
++            // Older parsers expand braces inside classes and treat leading
++            // # and ! as comments and negations in custom patterns.
++            if (this.#ignore instanceof ignore_js_1.Ignore || (noEscape && /^[!#]|[{}\\]/.test(path))) {
++                const filter = this.#ignore instanceof ignore_js_1.Ignore ? this.#ignore
++                    : (this.#literalIgnore || (this.#literalIgnore = new ignore_js_1.Ignore([], this.opts)));
 +                const ign = (0, minimatch_1.escape)(path, { magicalBraces: true });
-+                this.#ignore.add(`${ign}/**`, true);
++                filter.add(`${ign}/**`, true);
 +            }
 +            else {
-+                const { windowsPathsNoEscape, allowWindowsEscape } = this.opts;
-+                const ign = (0, minimatch_1.escape)(path, {
-+                    windowsPathsNoEscape: !!windowsPathsNoEscape || allowWindowsEscape === false,
-+                    magicalBraces: true,
-+                });
-+                this.#ignore.add(`${ign}/**`);
++                const pattern = noEscape ? path.replace(/[?*()[\]]/g, '[$&]') : (0, minimatch_1.escape)(path, { magicalBraces: true }).replace(/^[!#]/, '\\$&');
++                this.#ignore.add(`${pattern}/**`);
 +            }
          }
          const abs = this.opts.absolute === undefined ? absolute : this.opts.absolute;
-         const mark = this.opts.mark && e.isDirectory() ? this.#sep : '';
 diff --git a/dist/esm/ignore.js b/dist/esm/ignore.js
 index 841e3b4..2c52037 100644
 --- a/dist/esm/ignore.js
@@ -106,37 +123,55 @@ index 841e3b4..2c52037 100644
              });
              const children = globParts[globParts.length - 1] === '**';
 diff --git a/dist/esm/walker.js b/dist/esm/walker.js
-index cac6607..b27b43e 100644
+index cac6607..7dc4e72 100644
 --- a/dist/esm/walker.js
 +++ b/dist/esm/walker.js
-@@ -1,3 +1,4 @@
+@@ -1,2 +1,3 @@
 +import { escape } from 'minimatch';
  import { ITERATE_BUFFER } from 'path-scurry';
  import { Ignore } from './ignore.js';
- import { HasWalkedCache, MatchRecord, Processor } from './processor.js';
-@@ -234,8 +235,20 @@ export class GlobWalker {
-         }
+@@ -66,4 +67,5 @@ export class GlobWalker {
+     #strings;
+     #ignore;
++    #literalIgnore;
+     // The ignore object, if the walk can test a directory entry with
+     // Ignore#ignoredPath(), with no Path object.
+@@ -150,8 +152,10 @@ export class GlobWalker {
+         return ignore ?
+             ignore.ignoredPath(ignore.relative.length ? this.#relative(path) : '', ignore.absolute.length ? path.fullpath() : '')
+-            : !!this.#ignore?.ignored?.(path);
++            : !!this.#ignore?.ignored?.(path) ||
++            !!this.#literalIgnore?.ignored(path);
+     }
+     #childrenIgnored(path) {
+-        return !!this.#ignore?.childrenIgnored?.(path);
++        return !!this.#ignore?.childrenIgnored?.(path) ||
++            !!this.#literalIgnore?.childrenIgnored(path);
+     }
+     // do the requisite realpath/stat checking, and return the path
+@@ -235,6 +239,20 @@ export class GlobWalker {
          // we know we have an ignore if this is false, but TS doesn't
          if (!this.includeChildMatches && this.#ignore?.add) {
 -            const ign = `${e.relativePosix()}/**`;
 -            this.#ignore.add(ign);
 +            // The path is a literal string, not a pattern.
 +            const path = e.relativePosix();
-+            if (this.#ignore instanceof Ignore) {
++            const { windowsPathsNoEscape, allowWindowsEscape } = this.opts;
++            const noEscape = windowsPathsNoEscape || allowWindowsEscape === false;
++            // Older parsers expand braces inside classes and treat leading
++            // # and ! as comments and negations in custom patterns.
++            if (this.#ignore instanceof Ignore || (noEscape && /^[!#]|[{}\\]/.test(path))) {
++                const filter = this.#ignore instanceof Ignore ? this.#ignore
++                    : (this.#literalIgnore || (this.#literalIgnore = new Ignore([], this.opts)));
 +                const ign = escape(path, { magicalBraces: true });
-+                this.#ignore.add(`${ign}/**`, true);
++                filter.add(`${ign}/**`, true);
 +            }
 +            else {
-+                const { windowsPathsNoEscape, allowWindowsEscape } = this.opts;
-+                const ign = escape(path, {
-+                    windowsPathsNoEscape: !!windowsPathsNoEscape || allowWindowsEscape === false,
-+                    magicalBraces: true,
-+                });
-+                this.#ignore.add(`${ign}/**`);
++                const pattern = noEscape ? path.replace(/[?*()[\]]/g, '[$&]') : escape(path, { magicalBraces: true }).replace(/^[!#]/, '\\$&');
++                this.#ignore.add(`${pattern}/**`);
 +            }
          }
          const abs = this.opts.absolute === undefined ? absolute : this.opts.absolute;
-         const mark = this.opts.mark && e.isDirectory() ? this.#sep : '';
 diff --git a/package.json b/package.json
 index aacfaa1..d183b0f 100644
 --- a/package.json
@@ -217,40 +252,54 @@ index e026ce8..7c026e5 100644
        })
        const children = globParts[globParts.length - 1] === '**'
 diff --git a/src/walker.ts b/src/walker.ts
-index 8b7e1a4..254c4f9 100644
+index 8b7e1a4..cccda3b 100644
 --- a/src/walker.ts
 +++ b/src/walker.ts
-@@ -5,6 +5,7 @@
-  * @module
-  */
+@@ -7,2 +7,3 @@
  import type { Form } from 'minimatch'
 +import { escape } from 'minimatch'
  import type { DirEntries, Path } from 'path-scurry'
- import { ITERATE_BUFFER } from 'path-scurry'
- import type { IgnoreLike } from './ignore.js'
-@@ -330,8 +331,20 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
-     }
-     // we know we have an ignore if this is false, but TS doesn't
+@@ -148,2 +149,3 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
+   #ignore?: IgnoreLike
++  #literalIgnore?: Ignore
+   // The ignore object, if the walk can test a directory entry with
+@@ -245,6 +247,10 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
+         )
+-      : !!this.#ignore?.ignored?.(path)
++      : !!this.#ignore?.ignored?.(path) ||
++        !!this.#literalIgnore?.ignored(path)
+   }
+   #childrenIgnored(path: Path): boolean {
+-    return !!this.#ignore?.childrenIgnored?.(path)
++    return (
++      !!this.#ignore?.childrenIgnored?.(path) ||
++      !!this.#literalIgnore?.childrenIgnored(path)
++    )
+   }
+@@ -332,4 +338,21 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
      if (!this.includeChildMatches && this.#ignore?.add) {
 -      const ign = `${e.relativePosix()}/**`
 -      this.#ignore.add(ign)
 +      // The path is a literal string, not a pattern.
 +      const path = e.relativePosix()
++      const { windowsPathsNoEscape, allowWindowsEscape } = this.opts
++      const noEscape = windowsPathsNoEscape || allowWindowsEscape === false
++      const ign = escape(path, { magicalBraces: true })
++      // Older parsers expand braces inside classes and treat leading
++      // # and ! as comments and negations in custom patterns.
 +      if (this.#ignore instanceof Ignore) {
-+        const ign = escape(path, { magicalBraces: true })
 +        this.#ignore.add(`${ign}/**`, true)
++      } else if (noEscape && /^[!#]|[{}\\]/.test(path)) {
++        this.#literalIgnore ??= new Ignore([], this.opts)
++        this.#literalIgnore.add(`${ign}/**`, true)
 +      } else {
-+        const { windowsPathsNoEscape, allowWindowsEscape } = this.opts
-+        const ign = escape(path, {
-+          windowsPathsNoEscape:
-+            !!windowsPathsNoEscape || allowWindowsEscape === false,
-+          magicalBraces: true,
-+        })
-+        this.#ignore.add(`${ign}/**`)
++        const pattern =
++          noEscape ?
++            path.replace(/[?*()[\]]/g, '[$&]')
++          : ign.replace(/^[!#]/, '\\$&')
++        this.#ignore.add(`${pattern}/**`)
 +      }
      }
-     const abs =
-       this.opts.absolute === undefined ? absolute : this.opts.absolute
 diff --git a/dist/commonjs/index.min.js b/dist/commonjs/index.min.js
 deleted file mode 100644
 diff --git a/dist/commonjs/index.min.js.map b/dist/commonjs/index.min.js.map
