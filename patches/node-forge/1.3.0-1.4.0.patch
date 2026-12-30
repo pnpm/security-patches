@@ -282,7 +282,7 @@ index a426482..991209a 100644
      throw new Error('Invalid key generation algorithm: ' + algorithm);
    }
 diff --git a/lib/x509.js b/lib/x509.js
-index ca6c74f..3b24fb3 100644
+index b4a4f6d..aea8be5 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -334,7 +334,7 @@ var rsassaPssParameterValidator = {
@@ -341,7 +341,38 @@ index ca6c74f..3b24fb3 100644
    // if the oid is known, get its name
    if(e.id in oids) {
      e.name = oids[e.id];
-@@ -3001,7 +3005,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -2850,6 +2854,30 @@ pki.certificateError = {
+   unknown_ca: 'forge.pki.UnknownCertificateAuthority'
+ };
+ 
++// the most work done to verify signatures with keys from one chain, which
++// bounds the work an attacker's certificates can cause before the chain is
++// known to be trusted, in the units of _getVerifyWork(); enough for about 480
++// checks with a 2048-bit key and the usual exponent 65537
++var _maxChainVerifyWork = Math.pow(2, 35);
++
++/**
++ * Estimates the work to verify a signature with an RSA public key, which grows
++ * with the square of the size of the modulus and the size of the exponent.
++ *
++ * @param key the public key.
++ *
++ * @return the work.
++ */
++function _getVerifyWork(key) {
++  if(!key || !key.n || !key.e) {
++    return 0;
++  }
++  var eBits = key.e.bitLength();
++  // the exponent of a valid key is smaller than the modulus
++  var bits = Math.max(key.n.bitLength(), eBits);
++  return bits * bits * eBits;
++}
++
+ /**
+  * Verifies a certificate chain against the given Certificate Authority store
+  * with an optional custom verify callback.
+@@ -3001,7 +3029,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
      7. The other steps in the algorithm for basic path processing involve
         handling the policy extension which is not presently supported in this
         implementation. Instead, if a critical policy extension is found, the
@@ -351,7 +382,41 @@ index ca6c74f..3b24fb3 100644
      8. If the certificate is not the first or if its the only certificate in
         the chain (having no parent from the CA store or is self-signed) and it
         has a critical key usage extension, verify that the keyCertSign bit is
-@@ -3130,22 +3135,34 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3033,5 +3062,6 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+   // verify each cert in the chain using its parent, where the parent
+   // is either the next in the chain or from the CA store
++  var verifyWork = 0;
+   var first = true;
+   var error = null;
+   var depth = 0;
+@@ -3083,4 +3113,17 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+ 
++        // the sender of the chain chose this key, unless it is from the CA
++        // store
++        if(chain.length > 0 || selfSigned) {
++          verifyWork += _getVerifyWork(parent.publicKey);
++        }
++        if(verifyWork > _maxChainVerifyWork) {
++          parents = [];
++          error = {
++            message: 'Certificate chain signatures require too much work.',
++            error: pki.certificateError.unsupported_certificate
++          };
++        }
++
+         // try to verify with each possible parent (typically only one)
+         var verified = false;
+         while(!verified && parents.length > 0) {
+@@ -3092,7 +3135,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+           }
+         }
+ 
+-        if(!verified) {
++        if(error === null && !verified) {
+           error = {
+             message: 'Certificate signature is invalid.',
+             error: pki.certificateError.bad_certificate
+@@ -3130,22 +3173,34 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
  
      // 6. TODO: check names against excluded names tree
  
