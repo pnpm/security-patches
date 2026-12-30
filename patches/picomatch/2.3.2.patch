@@ -1,5 +1,5 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index caa2b86aa5a567df33cef4bda3c7a97794f439f8..c2dca76ab4b4dabf0c0a9cb6596d97c5740d1eef 100644
+index caa2b86aa5a567df33cef4bda3c7a97794f439f8..8cc5b25d445926a05536c2d382060a31e4a8bb15 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
 @@ -316,6 +316,201 @@ const analyzeRepeatedExtglob = (body, options) => {
@@ -39,7 +39,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..c2dca76ab4b4dabf0c0a9cb6596d97c5
 +  const bounded = (source, uniqueSegment = false) => ({
 +    uniqueSegment,
 +    risky: true,
-+    safeOutput: '(?:' + source + ')' + (optional ? '?' : '')
++    safeOutput: '(?:' + source + ')' + (optional ? '?' : '{1}')
 +  });
 +  // A nested rewrite can still contain an unbounded star, even though
 +  // its source tokens have been replaced with a single text token.
@@ -241,14 +241,41 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..c2dca76ab4b4dabf0c0a9cb6596d97c5
        open.value = literal;
        open.output = safeOutput || utils.escapeRegex(literal);
  
-@@ -536,6 +742,10 @@ const parse = (input, options) => {
+@@ -531,11 +737,16 @@ const parse = (input, options) => {
+       state.output = token.output + open.output;
+       state.backtrack = true;
+ 
+-      push({ type: 'paren', extglob: true, value, output: '' });
++      push({ type: 'paren', extglob: true, value, output: '', rewritten: !!safeOutput });
+       decrement('parens');
        return;
      }
  
 +    if (analysis.collapse === true && (token.type === 'plus' || token.type === 'star')) {
-+      token.close = token.type === 'plus' ? ')' : ')?';
++      // Keep a quantifier so a following + or ? cannot repeat the group.
++      token.close = token.type === 'plus' ? '){1}' : ')?';
 +    }
 +
      let output = token.close + (opts.capture ? ')' : '');
      let rest;
+ 
+@@ -566,7 +777,7 @@ const parse = (input, options) => {
+       }
+     }
+ 
+-    push({ type: 'paren', extglob: true, value, output });
++    push({ type: 'paren', extglob: true, value, output, rewritten: analysis.collapse });
+     decrement('parens');
+   };
+ 
+@@ -1055,7 +1266,9 @@ const parse = (input, options) => {
+       }
+ 
+       if ((prev && (prev.type === 'bracket' || prev.type === 'paren' || prev.type === 'brace')) || state.parens > 0) {
+-        push({ type: 'plus', value });
++        // A capture wraps the quantifier. Repeating the captured rewrite
++        // is redundant and would nest its wildcard again.
++        push({ type: 'plus', value, output: opts.capture && prev && prev.rewritten ? '{1}' : value });
+         continue;
+       }
  
