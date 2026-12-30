@@ -1,0 +1,287 @@
+diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
+index c876d72..350faa0 100644
+--- a/dist/htmlminifier.cjs
++++ b/dist/htmlminifier.cjs
+@@ -750,10 +750,39 @@ function isSrcset(attrName, tag) {
+   return attrName === 'srcset' && srcsetTags.has(tag);
+ }
+ 
++// Ampersands that may start a character reference, also if a custom fragment follows its name
++const referenceAmpersands = /&(?=#|[0-9a-zA-Z]+;|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt))/g;
++
++// References that browsers read in attribute values without the semicolon
++const unterminatedReferences = /&(#[0-9]+|#[xX][0-9a-fA-F]+|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?![=0-9a-zA-Z]));?/g;
++
++function decodeEventHandler(value) {
++  return entities.decodeHTMLStrict(value.replace(unterminatedReferences, '&$1;'));
++}
++
++function escapeEventHandler(value) {
++  return value && value.replace(referenceAmpersands, '&amp;');
++}
++
++async function minifyEventHandler(attrValue, options) {
++  if (options.decodeEntities || !options.minifiesJS) {
++    // With `decodeEntities`, the caller decodes and escapes the value
++    return options.minifyJS(attrValue, true);
++  }
++  // Keep handlers with references other than `&amp;`, or with one that a custom fragment may complete
++  const rest = attrValue.replace(/&amp;/g, ' ');
++  if (decodeEventHandler(rest) !== rest || /&amp;#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
++    return attrValue;
++  }
++  const code = attrValue.replace(/&amp;/g, '&');
++  const minified = await options.minifyJS(code, true);
++  return minified === code ? attrValue : escapeEventHandler(minified);
++}
++
+ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+   if (isEventAttribute(attrName, options)) {
+     attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
+-    return options.minifyJS(attrValue, true);
++    return minifyEventHandler(attrValue, options);
+   } else if (attrName === 'class') {
+     attrValue = trimWhitespace(attrValue);
+     if (options.sortClassName) {
+@@ -1034,7 +1063,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   let attrValue = attr.value;
+ 
+   if (options.decodeEntities && attrValue) {
+-    attrValue = entities.decodeHTMLStrict(attrValue);
++    attrValue = isEventAttribute(attrName, options) ? decodeEventHandler(attrValue) : entities.decodeHTMLStrict(attrValue);
+   }
+ 
+   if ((options.removeRedundantAttributes &&
+@@ -1056,7 +1085,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   }
+ 
+   if (options.decodeEntities && attrValue) {
+-    attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
++    attrValue = isEventAttribute(attrName, options) ? escapeEventHandler(attrValue) : attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
+   }
+ 
+   return {
+@@ -1233,6 +1262,7 @@ const processOptions = (inputOptions) => {
+       options[key] = option;
+     }
+   });
++  options.minifiesJS = options.minifyJS !== identity;
+   return options;
+ };
+ 
+diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
+index df6bee1..8db26d8 100644
+--- a/dist/htmlminifier.esm.bundle.js
++++ b/dist/htmlminifier.esm.bundle.js
+@@ -56403,10 +56403,39 @@ function isSrcset(attrName, tag) {
+   return attrName === 'srcset' && srcsetTags.has(tag);
+ }
+ 
++// Ampersands that may start a character reference, also if a custom fragment follows its name
++const referenceAmpersands = /&(?=#|[0-9a-zA-Z]+;|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt))/g;
++
++// References that browsers read in attribute values without the semicolon
++const unterminatedReferences = /&(#[0-9]+|#[xX][0-9a-fA-F]+|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?![=0-9a-zA-Z]));?/g;
++
++function decodeEventHandler(value) {
++  return decodeHTMLStrict(value.replace(unterminatedReferences, '&$1;'));
++}
++
++function escapeEventHandler(value) {
++  return value && value.replace(referenceAmpersands, '&amp;');
++}
++
++async function minifyEventHandler(attrValue, options) {
++  if (options.decodeEntities || !options.minifiesJS) {
++    // With `decodeEntities`, the caller decodes and escapes the value
++    return options.minifyJS(attrValue, true);
++  }
++  // Keep handlers with references other than `&amp;`, or with one that a custom fragment may complete
++  const rest = attrValue.replace(/&amp;/g, ' ');
++  if (decodeEventHandler(rest) !== rest || /&amp;#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
++    return attrValue;
++  }
++  const code = attrValue.replace(/&amp;/g, '&');
++  const minified = await options.minifyJS(code, true);
++  return minified === code ? attrValue : escapeEventHandler(minified);
++}
++
+ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+   if (isEventAttribute(attrName, options)) {
+     attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
+-    return options.minifyJS(attrValue, true);
++    return minifyEventHandler(attrValue, options);
+   } else if (attrName === 'class') {
+     attrValue = trimWhitespace(attrValue);
+     if (options.sortClassName) {
+@@ -56687,7 +56716,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   let attrValue = attr.value;
+ 
+   if (options.decodeEntities && attrValue) {
+-    attrValue = decodeHTMLStrict(attrValue);
++    attrValue = isEventAttribute(attrName, options) ? decodeEventHandler(attrValue) : decodeHTMLStrict(attrValue);
+   }
+ 
+   if ((options.removeRedundantAttributes &&
+@@ -56709,7 +56738,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   }
+ 
+   if (options.decodeEntities && attrValue) {
+-    attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
++    attrValue = isEventAttribute(attrName, options) ? escapeEventHandler(attrValue) : attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
+   }
+ 
+   return {
+@@ -56886,6 +56915,7 @@ const processOptions = (inputOptions) => {
+       options[key] = option;
+     }
+   });
++  options.minifiesJS = options.minifyJS !== identity;
+   return options;
+ };
+ 
+diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
+index bfba9df..7a0bdfe 100644
+--- a/dist/htmlminifier.umd.bundle.js
++++ b/dist/htmlminifier.umd.bundle.js
+@@ -56409,10 +56409,39 @@
+ 	  return attrName === 'srcset' && srcsetTags.has(tag);
+ 	}
+ 
++	// Ampersands that may start a character reference, also if a custom fragment follows its name
++	const referenceAmpersands = /&(?=#|[0-9a-zA-Z]+;|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt))/g;
++
++	// References that browsers read in attribute values without the semicolon
++	const unterminatedReferences = /&(#[0-9]+|#[xX][0-9a-fA-F]+|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?![=0-9a-zA-Z]));?/g;
++
++	function decodeEventHandler(value) {
++	  return decodeHTMLStrict(value.replace(unterminatedReferences, '&$1;'));
++	}
++
++	function escapeEventHandler(value) {
++	  return value && value.replace(referenceAmpersands, '&amp;');
++	}
++
++	async function minifyEventHandler(attrValue, options) {
++	  if (options.decodeEntities || !options.minifiesJS) {
++	    // With `decodeEntities`, the caller decodes and escapes the value
++	    return options.minifyJS(attrValue, true);
++	  }
++	  // Keep handlers with references other than `&amp;`, or with one that a custom fragment may complete
++	  const rest = attrValue.replace(/&amp;/g, ' ');
++	  if (decodeEventHandler(rest) !== rest || /&amp;#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
++	    return attrValue;
++	  }
++	  const code = attrValue.replace(/&amp;/g, '&');
++	  const minified = await options.minifyJS(code, true);
++	  return minified === code ? attrValue : escapeEventHandler(minified);
++	}
++
+ 	async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+ 	  if (isEventAttribute(attrName, options)) {
+ 	    attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
+-	    return options.minifyJS(attrValue, true);
++	    return minifyEventHandler(attrValue, options);
+ 	  } else if (attrName === 'class') {
+ 	    attrValue = trimWhitespace(attrValue);
+ 	    if (options.sortClassName) {
+@@ -56693,7 +56722,7 @@
+ 	  let attrValue = attr.value;
+ 
+ 	  if (options.decodeEntities && attrValue) {
+-	    attrValue = decodeHTMLStrict(attrValue);
++	    attrValue = isEventAttribute(attrName, options) ? decodeEventHandler(attrValue) : decodeHTMLStrict(attrValue);
+ 	  }
+ 
+ 	  if ((options.removeRedundantAttributes &&
+@@ -56715,7 +56744,7 @@
+ 	  }
+ 
+ 	  if (options.decodeEntities && attrValue) {
+-	    attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
++	    attrValue = isEventAttribute(attrName, options) ? escapeEventHandler(attrValue) : attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
+ 	  }
+ 
+ 	  return {
+@@ -56892,6 +56921,7 @@
+ 	      options[key] = option;
+ 	    }
+ 	  });
++	  options.minifiesJS = options.minifyJS !== identity;
+ 	  return options;
+ 	};
+ 
+diff --git a/dist/htmlminifier.umd.bundle.min.js b/dist/htmlminifier.umd.bundle.min.js
+deleted file mode 100644
+index 44f1639..0000000
+diff --git a/src/htmlminifier.js b/src/htmlminifier.js
+index 6c2d6dd..402891a 100644
+--- a/src/htmlminifier.js
++++ b/src/htmlminifier.js
+@@ -262,10 +262,39 @@ function isSrcset(attrName, tag) {
+   return attrName === 'srcset' && srcsetTags.has(tag);
+ }
+ 
++// Ampersands that may start a character reference, also if a custom fragment follows its name
++const referenceAmpersands = /&(?=#|[0-9a-zA-Z]+;|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt))/g;
++
++// References that browsers read in attribute values without the semicolon
++const unterminatedReferences = /&(#[0-9]+|#[xX][0-9a-fA-F]+|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?![=0-9a-zA-Z]));?/g;
++
++function decodeEventHandler(value) {
++  return decodeHTMLStrict(value.replace(unterminatedReferences, '&$1;'));
++}
++
++function escapeEventHandler(value) {
++  return value && value.replace(referenceAmpersands, '&amp;');
++}
++
++async function minifyEventHandler(attrValue, options) {
++  if (options.decodeEntities || !options.minifiesJS) {
++    // With `decodeEntities`, the caller decodes and escapes the value
++    return options.minifyJS(attrValue, true);
++  }
++  // Keep handlers with references other than `&amp;`, or with one that a custom fragment may complete
++  const rest = attrValue.replace(/&amp;/g, ' ');
++  if (decodeEventHandler(rest) !== rest || /&amp;#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
++    return attrValue;
++  }
++  const code = attrValue.replace(/&amp;/g, '&');
++  const minified = await options.minifyJS(code, true);
++  return minified === code ? attrValue : escapeEventHandler(minified);
++}
++
+ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+   if (isEventAttribute(attrName, options)) {
+     attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
+-    return options.minifyJS(attrValue, true);
++    return minifyEventHandler(attrValue, options);
+   } else if (attrName === 'class') {
+     attrValue = trimWhitespace(attrValue);
+     if (options.sortClassName) {
+@@ -546,7 +575,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   let attrValue = attr.value;
+ 
+   if (options.decodeEntities && attrValue) {
+-    attrValue = decodeHTMLStrict(attrValue);
++    attrValue = isEventAttribute(attrName, options) ? decodeEventHandler(attrValue) : decodeHTMLStrict(attrValue);
+   }
+ 
+   if ((options.removeRedundantAttributes &&
+@@ -568,7 +597,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   }
+ 
+   if (options.decodeEntities && attrValue) {
+-    attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
++    attrValue = isEventAttribute(attrName, options) ? escapeEventHandler(attrValue) : attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
+   }
+ 
+   return {
+@@ -745,6 +774,7 @@ const processOptions = (inputOptions) => {
+       options[key] = option;
+     }
+   });
++  options.minifiesJS = options.minifyJS !== identity;
+   return options;
+ };
+ 

@@ -1,0 +1,59 @@
+diff --git a/src/htmlminifier.js b/src/htmlminifier.js
+index f59851c..131d0b4 100644
+--- a/src/htmlminifier.js
++++ b/src/htmlminifier.js
+@@ -265,10 +265,36 @@ function isSrcset(attrName, tag) {
+   return attrName === 'srcset' && srcsetTags(tag);
+ }
+ 
++// Ampersands that may start a character reference, also if a custom fragment follows its name
++var referenceAmpersands = /&(?=#|[0-9a-zA-Z]+;|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt))/g;
++
++function decodeEventHandler(value) {
++  return decode(value, { isAttributeValue: true });
++}
++
++function escapeEventHandler(value) {
++  return value && value.replace(referenceAmpersands, '&amp;');
++}
++
++async function minifyEventHandler(attrValue, options) {
++  if (options.decodeEntities || !options.minifiesJS) {
++    // With `decodeEntities`, the caller decodes and escapes the value
++    return options.minifyJS(attrValue, true);
++  }
++  // Keep handlers with references other than `&amp;`, or with one that a custom fragment may complete
++  var rest = attrValue.replace(/&amp;/g, ' ');
++  if (decodeEventHandler(rest) !== rest || /&amp;#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
++    return attrValue;
++  }
++  var code = attrValue.replace(/&amp;/g, '&');
++  var minified = await options.minifyJS(code, true);
++  return minified === code ? attrValue : escapeEventHandler(minified);
++}
++
+ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+   if (isEventAttribute(attrName, options)) {
+     attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
+-    return await options.minifyJS(attrValue, true);
++    return minifyEventHandler(attrValue, options);
+   }
+   else if (attrName === 'class') {
+     attrValue = trimWhitespace(attrValue);
+@@ -580,7 +606,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   }
+ 
+   if (options.decodeEntities && attrValue) {
+-    attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
++    attrValue = isEventAttribute(attrName, options) ? escapeEventHandler(attrValue) : attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
+   }
+ 
+   return {
+@@ -746,6 +772,7 @@ function processOptions(values) {
+       options[key] = value;
+     }
+   });
++  options.minifiesJS = options.minifyJS !== identity;
+   return options;
+ }
+ 
