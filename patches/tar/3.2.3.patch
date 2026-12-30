@@ -1,8 +1,66 @@
+diff --git a/lib/create.js b/lib/create.js
+index 5d46b3b..f17fa4c 100644
+--- a/lib/create.js
++++ b/lib/create.js
+@@ -59,6 +59,7 @@ const createFile = (opt, files, cb) => {
+   const promise = new Promise((res, rej) => {
+     stream.on('error', rej)
+     stream.on('close', res)
++    p.once('error', _ => stream.end())
+     p.on('error', rej)
+   })
+ 
+@@ -90,7 +91,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.substr(1)),
+         noResume: true,
+         onentry: entry => p.add(entry)
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     else
+       p.add(file)
+   }
+diff --git a/lib/extract.js b/lib/extract.js
+index 53ecf67..7b0f46b 100644
+--- a/lib/extract.js
++++ b/lib/extract.js
+@@ -112,6 +112,8 @@ const extractFile = (opt, cb) => {
+         })
+         stream.on('error', reject)
+         stream.pipe(u)
++        // The parser stops reading when it aborts, so close the file.
++        u.on('abort', _ => stream.destroy())
+       }
+     })
+   })
 diff --git a/lib/header.js b/lib/header.js
-index db002e8..6d22575 100644
+index db002e8..c4fdb83 100644
 --- a/lib/header.js
 +++ b/lib/header.js
-@@ -52,7 +52,7 @@ class Header {
+@@ -11,7 +11,7 @@ const large = require('./large-numbers.js')
+ const TYPE = Symbol('type')
+ 
+ class Header {
+-  constructor (data, off) {
++  constructor (data, off, ex) {
+     this.cksumValid = false
+     this.needPax = false
+     this.nullBlock = false
+@@ -34,12 +34,12 @@ class Header {
+     this.ctime = null
+ 
+     if (Buffer.isBuffer(data)) {
+-      this.decode(data, off || 0)
++      this.decode(data, off || 0, ex)
+     } else if (data)
+       this.set(data)
+   }
+ 
+-  decode (buf, off) {
++  decode (buf, off, ex) {
+     if (!off)
+       off = 0
+ 
+@@ -52,14 +52,12 @@ class Header {
      this.gid = decNumber(buf, off + 116, 8)
      this.size = decNumber(buf, off + 124, 12)
      this.mtime = decDate(buf, off + 136, 12)
@@ -11,9 +69,23 @@ index db002e8..6d22575 100644
  
      // old tar versions marked dirs as a file with a trailing /
      this[TYPE] = decString(buf, off + 156, 1)
-@@ -70,7 +70,8 @@ class Header {
+     if (this[TYPE] === '')
+       this[TYPE] = '0'
+-    if (this[TYPE] === '0' && this.path.substr(-1) === '/')
+-      this[TYPE] = '5'
+ 
+     // tar implementations sometimes incorrectly put the stat(dir).size
+     // as the size in the tarball, even though Directory entries are
+@@ -69,8 +67,15 @@ class Header {
+     if (this[TYPE] === '5')
        this.size = 0
  
++    // GNU tar and Python read the body of a file with a name that
++    // ends with a slash. bsdtar does not. The size stays, so that the
++    // parser can stop at a size that is not 0.
++    if (this[TYPE] === '0' && String(ex && ex.path || this.path).substr(-1) === '/')
++      this[TYPE] = '5'
++
      this.linkpath = decString(buf, off + 157, 100)
 -    if (buf.slice(off + 257, off + 265).toString() === 'ustar\u000000') {
 +    // Other tar programs do not check the version after the magic.
@@ -21,7 +93,7 @@ index db002e8..6d22575 100644
        this.uname = decString(buf, off + 265, 32)
        this.gname = decString(buf, off + 297, 32)
        this.devmaj = decNumber(buf, off + 329, 8)
-@@ -228,6 +229,31 @@ const decNumber = (buf, off, size) =>
+@@ -228,6 +233,31 @@ const decNumber = (buf, off, size) =>
    buf[off] & 0x80 ? large.parse(buf.slice(off, off + size))
      : decSmallNumber(buf, off, size)
  
@@ -53,11 +125,44 @@ index db002e8..6d22575 100644
  const nanNull = value => isNaN(value) ? null : value
  
  const decSmallNumber = (buf, off, size) =>
+diff --git a/lib/list.js b/lib/list.js
+index 1f5e70b..2cdfc58 100644
+--- a/lib/list.js
++++ b/lib/list.js
+@@ -123,6 +123,8 @@ const listFile = (opt, cb) => {
+         })
+         stream.on('error', reject)
+         stream.pipe(parse)
++        // The parser stops reading when it aborts, so close the file.
++        parse.on('abort', _ => stream.destroy())
+       }
+     })
+   })
 diff --git a/lib/parse.js b/lib/parse.js
-index 63c7ee9..7718adc 100644
+index 63c7ee9..1d5bf97 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -105,18 +105,31 @@ module.exports = warner(class Parser extends EE {
+@@ -26,6 +26,8 @@ const Header = require('./header.js')
+ const EE = require('events')
+ const Yallist = require('yallist')
+ const maxMetaEntrySize = 1024 * 1024
++// PAX and GNU meta entries, and GNU dump directories.
++const BODY_WITH_DIR_NAME = /ExtendedHeader$|^NextFileHas|^OldGnuLongPath$|^GNUDumpDir$/
+ const Entry = require('./read-entry.js')
+ const Pax = require('./pax.js')
+ const zlib = require('minizlib')
+@@ -101,22 +103,51 @@ module.exports = warner(class Parser extends EE {
+   }
+ 
+   [CONSUMEHEADER] (chunk, position) {
+-    const header = new Header(chunk, position)
++    const ex = this[EX]
++    const gex = this[GEX]
++    const header = new Header(chunk, position, ex)
++    const path = ex && ex.path || header.path
++    // A PAX size is not used for an entry of the directory type.
++    const size = header.size || chunk[position + 156] !== 0x35 &&
++      (ex && ex.size || gex && gex.size)
  
      if (header.nullBlock)
        this[EMIT]('nullBlock')
@@ -75,6 +180,16 @@ index 63c7ee9..7718adc 100644
 -        this.warn('invalid: linkpath forbidden', header)
 -      else {
 -        const entry = this[WRITEENTRY] = new Entry(header, this[EX], this[GEX])
++    } else if (size && String(path).endsWith('/') &&
++        !BODY_WITH_DIR_NAME.test(header.type)) {
++      // bsdtar reads an entry with a name that ends with a slash as a
++      // directory with no body. GNU tar and Python read the body. All
++      // of them read the body of a GNU dump directory.
++      const er = new Error('entry with a body and a directory name')
++      this.abort(er.message, er)
++      // in strict mode, abort() emits the error
++      if (!this.strict)
++        this.emit('error', er)
 +    } else {
 +      const entry = new Entry(header, this[EX], this[GEX])
 +      // Other tar programs do not use the name of a meta entry.
@@ -182,4 +297,25 @@ index aa369c7..94246aa 100644
 +          !(global && k === 'path') && !(k === 'size' && ex[k] === 0))
          this[k] = ex[k]
      }
+   }
+diff --git a/lib/replace.js b/lib/replace.js
+index aac6b57..cc950d8 100644
+--- a/lib/replace.js
++++ b/lib/replace.js
+@@ -170,6 +170,7 @@ const replace = (opt, files, cb) => {
+           p.pipe(stream)
+           stream.on('error', reject)
+           stream.on('close', resolve)
++          p.once('error', _ => stream.end())
+           addFilesAsync(p, files)
+         })
+       })
+@@ -203,7 +204,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.substr(1)),
+         noResume: true,
+         onentry: entry => p.add(entry)
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     else
+       p.add(file)
    }

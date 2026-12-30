@@ -1,8 +1,80 @@
+diff --git a/lib/create.js b/lib/create.js
+index 9c860d4..e137b82 100644
+--- a/lib/create.js
++++ b/lib/create.js
+@@ -45,7 +45,12 @@ const createFileSync = (opt, files) => {
+     mode: opt.mode || 0o666,
+   })
+   p.pipe(stream)
+-  addFilesSync(p, files)
++  try {
++    addFilesSync(p, files)
++  } catch (er) {
++    try { stream.end() } catch (_) {}
++    throw er
++  }
+ }
+ 
+ const createFile = (opt, files, cb) => {
+@@ -58,6 +63,11 @@ const createFile = (opt, files, cb) => {
+   const promise = new Promise((res, rej) => {
+     stream.on('error', rej)
+     stream.on('close', res)
++    p.once('error', () => {
++      p.unpipe(stream)
++      stream.end()
++      p.resume()
++    })
+     p.on('error', rej)
+   })
+ 
+@@ -90,7 +100,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.slice(1)),
+         noResume: true,
+         onentry: entry => p.add(entry),
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     } else {
+       p.add(file)
+     }
+diff --git a/lib/extract.js b/lib/extract.js
+index 5476798..10d926f 100644
+--- a/lib/extract.js
++++ b/lib/extract.js
+@@ -70,15 +70,19 @@ const extractFileSync = opt => {
+   const u = new Unpack.Sync(opt)
+ 
+   const file = opt.file
+-  const stat = fs.statSync(file)
+-  // This trades a zero-byte read() syscall for a stat
+-  // However, it will usually result in less memory allocation
+-  const readSize = opt.maxReadSize || 16 * 1024 * 1024
+-  const stream = new fsm.ReadStreamSync(file, {
+-    readSize: readSize,
+-    size: stat.size,
+-  })
+-  stream.pipe(u)
++  const fd = fs.openSync(file, 'r')
++  try {
++    const stat = fs.fstatSync(fd)
++    const stream = new fsm.ReadStreamSync(file, {
++      fd,
++      autoClose: false,
++      readSize: opt.maxReadSize || 16 * 1024 * 1024,
++      size: stat.size
++    })
++    stream.pipe(u)
++  } finally {
++    fs.closeSync(fd)
++  }
+ }
+ 
+ const extractFile = (opt, cb) => {
 diff --git a/lib/header.js b/lib/header.js
-index 411d5e4..fedefc5 100644
+index 411d5e4..ce8cbc5 100644
 --- a/lib/header.js
 +++ b/lib/header.js
-@@ -56,15 +56,16 @@ class Header {
+@@ -56,21 +56,19 @@ class Header {
      this.gid = decNumber(buf, off + 116, 8)
      this.size = decNumber(buf, off + 124, 12)
      this.mtime = decDate(buf, off + 136, 12)
@@ -25,9 +97,23 @@ index 411d5e4..fedefc5 100644
      if (this[TYPE] === '') {
        this[TYPE] = '0'
      }
-@@ -82,7 +83,8 @@ class Header {
+-    if (this[TYPE] === '0' && this.path.slice(-1) === '/') {
+-      this[TYPE] = '5'
+-    }
+ 
+     // tar implementations sometimes incorrectly put the stat(dir).size
+     // as the size in the tarball, even though Directory entries are
+@@ -81,8 +79,16 @@ class Header {
+       this.size = 0
      }
  
++    // GNU tar and Python read the body of a file with a name that
++    // ends with a slash. bsdtar does not. The size stays, so that the
++    // parser can stop at a size that is not 0.
++    if (this[TYPE] === '0' && this.path.slice(-1) === '/') {
++      this[TYPE] = '5'
++    }
++
      this.linkpath = decString(buf, off + 157, 100)
 -    if (buf.slice(off + 257, off + 265).toString() === 'ustar\u000000') {
 +    // Other tar programs do not check the version after the magic.
@@ -35,7 +121,7 @@ index 411d5e4..fedefc5 100644
        this.uname = decString(buf, off + 265, 32)
        this.gname = decString(buf, off + 297, 32)
        this.devmaj = decNumber(buf, off + 329, 8)
-@@ -121,7 +123,7 @@ class Header {
+@@ -121,7 +127,7 @@ class Header {
        // we slurp in everything except for the path attribute in
        // a global extended header, because that's weird.
        if (ex[k] !== null && ex[k] !== undefined &&
@@ -44,7 +130,7 @@ index 411d5e4..fedefc5 100644
          this[k] = ex[k]
        }
      }
-@@ -260,6 +262,31 @@ const decNumber = (buf, off, size) =>
+@@ -260,6 +266,31 @@ const decNumber = (buf, off, size) =>
    buf[off] & 0x80 ? large.parse(buf.slice(off, off + size))
    : decSmallNumber(buf, off, size)
  
@@ -77,18 +163,22 @@ index 411d5e4..fedefc5 100644
  
  const decSmallNumber = (buf, off, size) =>
 diff --git a/lib/parse.js b/lib/parse.js
-index 94e5304..eee076c 100644
+index 94e5304..44aa8c1 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -27,6 +27,7 @@ const Yallist = require('yallist')
+@@ -25,8 +25,11 @@ const Header = require('./header.js')
+ const EE = require('events')
+ const Yallist = require('yallist')
  const maxMetaEntrySize = 1024 * 1024
++// PAX and GNU meta entries, and GNU dump directories.
++const BODY_WITH_DIR_NAME = /ExtendedHeader$|^NextFileHas|^OldGnuLongPath$|^GNUDumpDir$/
  const Entry = require('./read-entry.js')
  const Pax = require('./pax.js')
 +const { hasSparseExtension, hasNextSparseExtension } = require('./sparse.js')
  const zlib = require('minizlib')
  const { nextTick } = require('process')
  
-@@ -39,6 +40,7 @@ const PROCESSENTRY = Symbol('processEntry')
+@@ -39,6 +42,7 @@ const PROCESSENTRY = Symbol('processEntry')
  const EX = Symbol('extendedHeader')
  const GEX = Symbol('globalExtendedHeader')
  const META = Symbol('meta')
@@ -96,7 +186,7 @@ index 94e5304..eee076c 100644
  const EMITMETA = Symbol('emitMeta')
  const BUFFER = Symbol('buffer')
  const QUEUE = Symbol('queue')
-@@ -60,6 +62,8 @@ const DONE = Symbol('onDone')
+@@ -60,6 +64,8 @@ const DONE = Symbol('onDone')
  const SAW_VALID_ENTRY = Symbol('sawValidEntry')
  const SAW_NULL_BLOCK = Symbol('sawNullBlock')
  const SAW_EOF = Symbol('sawEOF')
@@ -105,7 +195,7 @@ index 94e5304..eee076c 100644
  const CLOSESTREAM = Symbol('closeStream')
  
  const noop = _ => true
-@@ -125,6 +129,8 @@ module.exports = warner(class Parser extends EE {
+@@ -125,6 +131,8 @@ module.exports = warner(class Parser extends EE {
      this[ABORTED] = false
      this[SAW_NULL_BLOCK] = false
      this[SAW_EOF] = false
@@ -114,7 +204,7 @@ index 94e5304..eee076c 100644
  
      this.on('end', () => this[CLOSESTREAM]())
  
-@@ -144,6 +150,7 @@ module.exports = warner(class Parser extends EE {
+@@ -144,6 +152,7 @@ module.exports = warner(class Parser extends EE {
      try {
        header = new Header(chunk, position, this[EX], this[GEX])
      } catch (er) {
@@ -122,7 +212,7 @@ index 94e5304..eee076c 100644
        return this.warn('TAR_ENTRY_INVALID', er)
      }
  
-@@ -161,18 +168,39 @@ module.exports = warner(class Parser extends EE {
+@@ -161,18 +170,46 @@ module.exports = warner(class Parser extends EE {
        }
      } else {
        this[SAW_NULL_BLOCK] = false
@@ -139,6 +229,13 @@ index 94e5304..eee076c 100644
          this.warn('TAR_ENTRY_INVALID', 'checksum failure', { header })
 -      } else if (!header.path) {
 -        this.warn('TAR_ENTRY_INVALID', 'path is required', { header })
++      } else if (header.size &&
++          String(header.path).endsWith('/') &&
++          !BODY_WITH_DIR_NAME.test(header.type)) {
++        // bsdtar reads an entry with a name that ends with a slash as a
++        // directory with no body. GNU tar and Python read the body. All
++        // of them read the body of a GNU dump directory.
++        this.abort(new Error('entry with a body and a directory name'))
        } else {
 -        const type = header.type
 -        if (/^(Symbolic)?Link$/.test(type) && !header.linkpath) {
@@ -170,7 +267,7 @@ index 94e5304..eee076c 100644
  
            // we do this for meta & ignored entries as well, because they
            // are still valid tar, or else we wouldn't know to ignore them
-@@ -198,7 +226,11 @@ module.exports = warner(class Parser extends EE {
+@@ -198,7 +235,11 @@ module.exports = warner(class Parser extends EE {
                entry.resume()
              } else if (entry.size > 0) {
                this[META] = ''
@@ -183,7 +280,7 @@ index 94e5304..eee076c 100644
                this[STATE] = 'meta'
              }
            } else {
-@@ -227,10 +259,25 @@ module.exports = warner(class Parser extends EE {
+@@ -227,10 +268,25 @@ module.exports = warner(class Parser extends EE {
              }
            }
          }
@@ -209,7 +306,7 @@ index 94e5304..eee076c 100644
    [CLOSESTREAM] () {
      nextTick(() => this.emit('close'))
    }
-@@ -321,11 +368,19 @@ module.exports = warner(class Parser extends EE {
+@@ -321,11 +377,19 @@ module.exports = warner(class Parser extends EE {
      switch (entry.type) {
        case 'ExtendedHeader':
        case 'OldExtendedHeader':
@@ -231,7 +328,7 @@ index 94e5304..eee076c 100644
          break
  
        case 'NextFileHasLongPath':
-@@ -464,12 +519,21 @@ module.exports = warner(class Parser extends EE {
+@@ -464,12 +528,21 @@ module.exports = warner(class Parser extends EE {
            entry.write(this[BUFFER])
          }
          entry.end()
@@ -253,7 +350,7 @@ index 94e5304..eee076c 100644
      if (this[CONSUMING]) {
        this[BUFFERCONCAT](chunk)
      } else if (!chunk && !this[BUFFER]) {
-@@ -514,6 +578,11 @@ module.exports = warner(class Parser extends EE {
+@@ -514,6 +587,11 @@ module.exports = warner(class Parser extends EE {
            position += 512
            break
  
@@ -370,7 +467,7 @@ index 6186266..f798675 100644
        }
      }
 diff --git a/lib/replace.js b/lib/replace.js
-index 8db6800..d2fe170 100644
+index 8db6800..7859749 100644
 --- a/lib/replace.js
 +++ b/lib/replace.js
 @@ -15,6 +15,7 @@ const path = require('path')
@@ -404,7 +501,21 @@ index 8db6800..d2fe170 100644
          break
        }
        // the 512 for the header we just parsed will be added as well
-@@ -128,6 +143,7 @@ const replace = (opt, files, cb) => {
+@@ -106,7 +121,12 @@ const streamSync = (opt, p, position, fd, files) => {
+     start: position,
+   })
+   p.pipe(stream)
+-  addFilesSync(p, files)
++  try {
++    addFilesSync(p, files)
++  } catch (er) {
++    try { stream.end() } catch (_) {}
++    throw er
++  }
+ }
+ 
+ const replace = (opt, files, cb) => {
+@@ -128,6 +148,7 @@ const replace = (opt, files, cb) => {
      }
  
      let bufPos = 0
@@ -412,7 +523,7 @@ index 8db6800..d2fe170 100644
      const headBuf = Buffer.alloc(512)
      const onread = (er, bytes) => {
        if (er) {
-@@ -150,14 +166,33 @@ const replace = (opt, files, cb) => {
+@@ -150,14 +171,33 @@ const replace = (opt, files, cb) => {
          return cb(null, position)
        }
  
@@ -449,6 +560,27 @@ index 8db6800..d2fe170 100644
        }
  
        position += entryBlockSize + 512
+@@ -203,6 +243,11 @@ const replace = (opt, files, cb) => {
+           p.pipe(stream)
+           stream.on('error', reject)
+           stream.on('close', resolve)
++          p.once('error', () => {
++            p.unpipe(stream)
++            stream.end()
++            p.resume()
++          })
+           addFilesAsync(p, files)
+         })
+       })
+@@ -237,7 +282,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.slice(1)),
+         noResume: true,
+         onentry: entry => p.add(entry),
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     } else {
+       p.add(file)
+     }
 diff --git a/lib/sparse.js b/lib/sparse.js
 new file mode 100644
 index 0000000..d5781d3

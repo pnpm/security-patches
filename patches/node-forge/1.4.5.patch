@@ -1,3 +1,161 @@
+diff --git a/lib/pem.js b/lib/pem.js
+index f61ceda..f009127 100644
+--- a/lib/pem.js
++++ b/lib/pem.js
+@@ -85,6 +85,26 @@ pem.encode = function(msg, options) {
+   return rval;
+ };
+ 
++// Keep header values out of all boundary searches, including the check
++// for nested BEGIN lines. Preserve offsets to read the original values.
++function _maskHeaderEnds(str) {
++  var headers = false;
++  var folding = false;
++  return str.replace(/[^\n]*\n|[^\n]+$/g, function(line) {
++    if(/^\s*-----BEGIN /.test(line)) {
++      headers = true;
++      folding = false;
++    } else if(headers) {
++      if(/^[!-9;-~]+:/.test(line) || (folding && /^[ \t]/.test(line))) {
++        folding = true;
++        return line.replace(/-----END /g, '!!!!!END ');
++      }
++      headers = false;
++    }
++    return line;
++  });
++}
++
+ /**
+  * Decodes (deserializes) all PEM messages found in the given string.
+  *
+@@ -96,10 +116,11 @@ pem.decode = function(str) {
+   var rval = [];
+ 
+   // convert non-strings like a Buffer as the previous regex search did
+-  str = String(str);
++  var original = String(str);
++  str = _maskHeaderEnds(original);
+ 
+   // split string into PEM messages (be lenient w/EOF on BEGIN line)
+-  var messages = _pemMessageScanner(str);
++  var messages = _pemMessageScanner(str, original);
+   // the name must start at the beginning of a run of printable chars, which
+   // gives the same match as an unanchored search without quadratic retries
+   var rHeader = /(?:^|[^\x21-\x7e])([\x21-\x7e]+):\s*([\x21-\x7e\s^:]+)/;
+@@ -253,7 +274,10 @@ function rtrim(str) {
+ /**
+  * Creates a scanner for the PEM messages in a string. It finds the same
+  * matches as this regular expression, except that only the shortest label
+- * followed by '-----' is tried (RFC 7468 labels can't contain '--'):
++ * followed by '-----' is tried (RFC 7468 labels can't contain '--') and
++ * that a message ends at its first matching END line (the headers group
++ * can't contain one). It throws if a BEGIN line follows another one with no
++ * END line between them, or if a message with an END line doesn't match:
+  *
+  * /\s*-----BEGIN ([A-Z0-9- ]+)-----\r?\n?([\x21-\x7e\s]+?(?:\r?\n\r?\n))?
+  *   ([:A-Za-z0-9+\/=\s]+?)-----END \1-----/g
+@@ -267,7 +291,7 @@ function rtrim(str) {
+  * @return an object whose next() returns the next match as
+  *   [match, label, headers, body] (headers may be undefined), or null.
+  */
+-function _pemMessageScanner(str) {
++function _pemMessageScanner(str, original) {
+   var rBody = /[:A-Za-z0-9+\/=\s]/;
+   var rNotBody = /[^:A-Za-z0-9+\/=\s]/g;
+   var rNotHeader = /[^\x21-\x7e\s]/g;
+@@ -317,7 +341,7 @@ function _pemMessageScanner(str) {
+ 
+   // the headers group ends at a blank line inside the run of body chars
+   // before an END line; index END lines by label, with the first such
+-  // blank line
++  // blank line (or -1)
+   var ends = {};
+   for(var end = str.indexOf('-----END '); end !== -1;
+     end = str.indexOf('-----END ', end + 1)) {
+@@ -327,14 +351,21 @@ function _pemMessageScanner(str) {
+       --start;
+     }
+     var blank = firstBlankLine(start, end);
+-    if(endLabel !== null && blank !== -1) {
++    // ignore a marker inside of a header value, but not one after base64 text,
++    // as OpenSSL splits long lines and can read it as an END line
++    var run = str.substring(start, end);
++    var line = run.lastIndexOf('\n') + 1;
++    if(endLabel !== null && (blank !== -1 ||
++      ((line > 0 || start === 0) && run.indexOf(':', line) === -1))) {
+       var key = '$' + endLabel;
+-      (ends[key] = ends[key] || []).push({end: end, blank: blank});
++      (ends[key] = ends[key] || []).push(
++        {end: end, blank: blank});
+     }
+   }
+ 
+   var pos = 0;
+   var headerEnd = -1;
++  var lastEnd = str.lastIndexOf('-----END ');
+   return {
+     next: function() {
+       var begin;
+@@ -346,6 +377,16 @@ function _pemMessageScanner(str) {
+         }
+         var q = begin + 16 + label.length;
+ 
++        // a message can't contain another BEGIN line; other parsers read the
++        // first message, so don't skip an unclosed one
++        if((begin === 0 || str.charAt(begin - 1) === '\n') &&
++          begin < lastEnd) {
++          var nextBegin = str.indexOf('\n-----BEGIN ', q);
++          if(nextBegin !== -1 && nextBegin < str.indexOf('-----END ', q)) {
++            throw new Error('Invalid PEM formatted message.');
++          }
++        }
++
+         // the body is the run of body chars that ends at a matching END line
+         var bodyEnd = indexOfRegex(rNotBody, q);
+         var bodyEndOk = str.substr(bodyEnd, 9) === '-----END ' &&
+@@ -354,7 +395,8 @@ function _pemMessageScanner(str) {
+         if(q > headerEnd) {
+           headerEnd = indexOfRegex(rNotHeader, q);
+         }
+-        // first later matching END line with a blank line before it
++        // first matching END line after the body chars; a message ends
++        // at its first matching END line, so headers never span one
+         var later = null;
+         var list = ends['$' + label];
+         if(list) {
+@@ -389,7 +431,7 @@ function _pemMessageScanner(str) {
+           // body and the END line follow
+           var blank = bodyEndOk ? firstBlankLine(t + 1, bodyEnd) : -1;
+           var end = bodyEnd;
+-          if(blank === -1 && later) {
++          if(!bodyEndOk && later) {
+             blank = later.blank;
+             end = later.end;
+           }
+@@ -397,7 +439,7 @@ function _pemMessageScanner(str) {
+             var v = blankLineEnd(blank);
+             pos = end + 14 + label.length;
+             return [str.substring(begin, pos), label,
+-              str.substring(t, v), str.substring(v, end)];
++              original.substring(t, v), str.substring(v, end)];
+           }
+           // no headers
+           if(bodyEndOk && t < bodyEnd) {
+@@ -406,6 +448,13 @@ function _pemMessageScanner(str) {
+               undefined, str.substring(t, bodyEnd)];
+           }
+         }
++
++        // the message has an END line, but is malformed; other parsers may
++        // still read it, so don't skip it
++        if(list && list[list.length - 1].end > begin &&
++          (begin === 0 || str.charAt(begin - 1) === '\n')) {
++          throw new Error('Invalid PEM formatted message.');
++        }
+       }
+       return null;
+     }
 diff --git a/dist/forge.all.min.js b/dist/forge.all.min.js
 deleted file mode 100644
 diff --git a/dist/forge.all.min.js.map b/dist/forge.all.min.js.map
@@ -301,7 +459,7 @@ index fdb2b7e..f248c45 100644
        // decoded at least 2 bytes
        output += String.fromCharCode(((enc2 & 15) << 4) | (enc3 >> 2));
 diff --git a/lib/x509.js b/lib/x509.js
-index 5aecd5a..8ccb7f9 100644
+index 5aecd5a..efaacb9 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -334,7 +334,7 @@ var rsassaPssParameterValidator = {
@@ -380,11 +538,11 @@ index 5aecd5a..8ccb7f9 100644
 -  } else {
 -    e.value = ext.value[1].value;
 +    extnValue = ext.value[2];
-   }
++  }
 +  if(!extnValue || extnValue.tagClass !== asn1.Class.UNIVERSAL ||
 +    extnValue.type !== asn1.Type.OCTETSTRING || extnValue.constructed) {
 +    throw new Error('Extension value is not an OCTET STRING.');
-+  }
+   }
 +  e.value = extnValue.value;
    // if the oid is known, get its name
    if(e.id in oids) {
@@ -439,7 +597,73 @@ index 5aecd5a..8ccb7f9 100644
        }
        fullNameGeneralNames.value.push(asn1.create(
          asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
-@@ -3037,12 +3070,15 @@ function _prepareSubtrees(subtrees) {
+@@ -2977,6 +3010,29 @@ var _generalNameTypes = {
+ // trusted (OpenSSL limits names * subtrees to 2^20 too, NAME_CHECK_MAX)
+ var _maxNameConstraintChecks = 1 << 20;
+ 
++// the most work done to verify signatures with keys from one chain, for the
++// same reason, in the units of _getVerifyWork(); enough for one check with the
++// largest key that is allowed, or for about 480 checks with a 2048-bit key and
++// the usual exponent 65537
++var _maxChainVerifyWork = Math.pow(2, 35);
++
++/**
++ * Estimates the work to verify a signature with an RSA public key, which grows
++ * with the square of the size of the modulus and the size of the exponent.
++ *
++ * @param key the public key.
++ *
++ * @return the work, at most _maxChainVerifyWork (larger keys are rejected when
++ *           they are used).
++ */
++function _getVerifyWork(key) {
++  if(!key || !key.n || !key.e) {
++    return 0;
++  }
++  var bits = key.n.bitLength();
++  return Math.min(bits * bits * key.e.bitLength(), _maxChainVerifyWork);
++}
++
+ /**
+  * Gets the name constraints from each id-ce-nameConstraints extension of a
+  * certificate, prepared for checking. The extension value is always parsed
+@@ -2985,8 +3041,9 @@ var _maxNameConstraintChecks = 1 << 20;
+  *
+  * @param cert the certificate.
+  *
+- * @return an array of objects with permitted and excluded subtrees or, if
+- *           the extension could not be parsed, invalid set to true.
++ * @return an array of objects with permitted and excluded subtrees and the
++ *           number of attributes in their directory names or, if the extension
++ *           could not be parsed, invalid set to true.
+  */
+ function _getNameConstraints(cert) {
+   var rval = [];
+@@ -3006,10 +3063,20 @@ function _getNameConstraints(cert) {
+       rval.push({invalid: true});
+       continue;
+     }
+-    rval.push({
++    var prepared = {
+       permitted: _prepareSubtrees(nc.permittedSubtrees),
+-      excluded: _prepareSubtrees(nc.excludedSubtrees)
+-    });
++      excluded: _prepareSubtrees(nc.excludedSubtrees),
++      // number of attributes in directoryName subtrees
++      attributes: 0
++    };
++    var all = prepared.permitted.concat(prepared.excluded);
++    for(var n = 0; n < all.length; ++n) {
++      var rdns = all[n].rdns || [];
++      for(var r = 0; r < rdns.length; ++r) {
++        prepared.attributes += rdns[r].size;
++      }
++    }
++    rval.push(prepared);
+   }
+   return rval;
+ }
+@@ -3037,12 +3104,15 @@ function _prepareSubtrees(subtrees) {
            st.host = subtree.value.substr(at + 1).toLowerCase();
            break;
          case 2:
@@ -457,7 +681,7 @@ index 5aecd5a..8ccb7f9 100644
            break;
          case 7:
            st.value = subtree.value;
-@@ -3137,33 +3173,91 @@ function _decodeAttributeValue(value, type) {
+@@ -3137,33 +3207,91 @@ function _decodeAttributeValue(value, type) {
   *
   * @param attrs the attributes.
   *
@@ -568,7 +792,7 @@ index 5aecd5a..8ccb7f9 100644
  /**
   * Returns true if a commonName value looks like a host name: letters,
   * digits, '_', and '-' and '.' only inside labels, with at least two
-@@ -3182,11 +3276,12 @@ function _isHostName(value) {
+@@ -3182,11 +3310,12 @@ function _isHostName(value) {
      value = value.substr(0, value.length - 1);
    }
    var labels = false;
@@ -582,7 +806,7 @@ index 5aecd5a..8ccb7f9 100644
        continue;
      }
      if(i > 0 && i < value.length - 1) {
-@@ -3310,12 +3405,18 @@ function _addConstrainedName(names, type, value) {
+@@ -3310,12 +3439,18 @@ function _addConstrainedName(names, type, value) {
        ok = (typeof value === 'string');
        if(ok) {
          name.host = value.toLowerCase();
@@ -603,7 +827,7 @@ index 5aecd5a..8ccb7f9 100644
        }
        break;
      case 6:
-@@ -3371,6 +3472,19 @@ function _trimHost(host) {
+@@ -3371,6 +3506,19 @@ function _trimHost(host) {
    return host;
  }
  
@@ -623,7 +847,7 @@ index 5aecd5a..8ccb7f9 100644
  /**
   * Returns true if a host name can't be compared with name constraints even
   * without a trailing '.': it is '.' or ends with '..'.
-@@ -3408,10 +3522,11 @@ function _hostMatchesConstraint(host, base) {
+@@ -3408,10 +3556,11 @@ function _hostMatchesConstraint(host, base) {
   *
   * @param name the name from _getConstrainedNames.
   * @param subtree the subtree from _prepareSubtrees.
@@ -636,7 +860,7 @@ index 5aecd5a..8ccb7f9 100644
    var value = _trimHost(name.host);
    var base = _trimHost(subtree.host);
    var i;
-@@ -3438,15 +3553,14 @@ function _nameMatchesConstraint(name, subtree) {
+@@ -3438,15 +3587,14 @@ function _nameMatchesConstraint(name, subtree) {
        // uniformResourceIdentifier: constraint applies to the host part
        return value !== null && _hostMatchesConstraint(value, base);
      case 4:
@@ -658,7 +882,7 @@ index 5aecd5a..8ccb7f9 100644
            return false;
          }
        }
-@@ -3473,11 +3587,14 @@ function _nameMatchesConstraint(name, subtree) {
+@@ -3473,11 +3621,14 @@ function _nameMatchesConstraint(name, subtree) {
   * Returns true if a dNSName with a wildcard in its left-most label, such as
   * "*.example.com" or "ba*.example.com", can match a name within an excluded
   * subtree. Host name matching (RFC 6125 6.4.3) lets the left-most label
@@ -678,7 +902,7 @@ index 5aecd5a..8ccb7f9 100644
   *
   * @param name the name from _getConstrainedNames.
   * @param subtree the excluded subtree from _prepareSubtrees.
-@@ -3485,23 +3602,9 @@ function _nameMatchesConstraint(name, subtree) {
+@@ -3485,23 +3636,9 @@ function _nameMatchesConstraint(name, subtree) {
   * @return true if the wildcard can match a name within the subtree.
   */
  function _wildcardMatchesConstraint(name, subtree) {
@@ -705,7 +929,30 @@ index 5aecd5a..8ccb7f9 100644
  }
  
  /**
-@@ -3626,7 +3729,7 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+@@ -3553,7 +3690,11 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+ 
+   // host names that can't be compared even without a trailing '.' fail
+   // closed below, like other names that can't be checked
++  var directoryNames = 0;
+   for(k = 0; k < names.length; ++k) {
++    if(names[k].type === 4) {
++      ++directoryNames;
++    }
+     if(_isMalformedHost(names[k].host)) {
+       subject.unsupported[names[k].type] = true;
+     }
+@@ -3563,6 +3704,10 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+     nc = constraints[i];
+     work.checks += (names.length + 1) *
+       (nc.invalid ? 1 : nc.permitted.length + nc.excluded.length + 1);
++    if(!nc.invalid) {
++      // directory names are compared one attribute at a time
++      work.checks += directoryNames * nc.attributes;
++    }
+   }
+   if(work.checks > _maxNameConstraintChecks) {
+     return {
+@@ -3626,7 +3771,7 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
        for(n = 0; n < nc.excluded.length; ++n) {
          subtree = nc.excluded[n];
          if(subtree.type === name.type &&
@@ -714,6 +961,43 @@ index 5aecd5a..8ccb7f9 100644
            _wildcardMatchesConstraint(name, subtree))) {
            return {
              message: 'Certificate subject name is excluded by a name ' +
+@@ -3877,6 +4022,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+ 
+   // verify each cert in the chain using its parent, where the parent
+   // is either the next in the chain or from the CA store
++  var verifyWork = 0;
+   var first = true;
+   var error = null;
+   var depth = 0;
+@@ -3925,6 +4071,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+         // certificates from the store
+         var parents = forge.util.isArray(parent) ? parent.slice() : [parent];
+ 
++        // the sender of the chain chose this key, unless it is from the CA
++        // store
++        if(chain.length > 0 || selfSigned) {
++          verifyWork += _getVerifyWork(parent.publicKey);
++        }
++        if(verifyWork > _maxChainVerifyWork) {
++          parents = [];
++          error = {
++            message: 'Certificate chain signatures require too much work.',
++            error: pki.certificateError.unsupported_certificate
++          };
++        }
++
+         // try to verify with each possible parent (typically only one)
+         var verified = false;
+         while(!verified && parents.length > 0) {
+@@ -3936,7 +4095,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+           }
+         }
+ 
+-        if(!verified) {
++        if(error === null && !verified) {
+           error = {
+             message: 'Certificate signature is invalid.',
+             error: pki.certificateError.bad_certificate
 diff --git a/lib/pkcs12.js b/lib/pkcs12.js
 index 4351bec..d08751a 100644
 --- a/lib/pkcs12.js
