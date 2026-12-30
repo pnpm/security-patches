@@ -1,19 +1,88 @@
+diff --git a/lib/create.js b/lib/create.js
+index a37aa52..69c0894 100644
+--- a/lib/create.js
++++ b/lib/create.js
+@@ -41,7 +41,12 @@ const createFileSync = (opt, files) => {
+     mode: opt.mode || 0o666
+   })
+   p.pipe(stream)
+-  addFilesSync(p, files)
++  try {
++    addFilesSync(p, files)
++  } catch (er) {
++    try { stream.end() } catch (_) {}
++    throw er
++  }
+ }
+ 
+ const createFile = (opt, files, cb) => {
+@@ -54,6 +59,17 @@ const createFile = (opt, files, cb) => {
+   const promise = new Promise((res, rej) => {
+     stream.on('error', rej)
+     stream.on('close', res)
++    p.once('error', () => {
++      if (typeof p.unpipe === 'function') {
++        p.unpipe(stream)
++      } else {
++        // Older Minipass uses a list for the sole output pipe.
++        const pipe = p.pipes.shift()
++        if (pipe) stream.removeListener('drain', pipe.ondrain)
++      }
++      stream.end()
++      p.resume()
++    })
+     p.on('error', rej)
+   })
+ 
+@@ -86,6 +102,7 @@ const addFilesAsync = (p, files) => {
+         noResume: true,
+         onentry: entry => p.add(entry)
+       }).then(_ => addFilesAsync(p, files))
++        .catch(er => p.emit('error', er))
+     else
+       p.add(file)
+   }
 diff --git a/lib/header.js b/lib/header.js
-index 5d88f6c..defa097 100644
+index 5d88f6c..07aaa88 100644
 --- a/lib/header.js
 +++ b/lib/header.js
-@@ -53,7 +53,7 @@ class Header {
+@@ -53,19 +53,18 @@ class Header {
      this.gid = decNumber(buf, off + 116, 8)
      this.size = decNumber(buf, off + 124, 12)
      this.mtime = decDate(buf, off + 136, 12)
 -    this.cksum = decNumber(buf, off + 148, 12)
 +    this.cksum = decCksum(buf, off + 148)
  
-     // if we have extended or global extended headers, apply them now
-     // See https://github.com/npm/node-tar/pull/187
-@@ -76,7 +76,8 @@ class Header {
+-    // if we have extended or global extended headers, apply them now
+-    // See https://github.com/npm/node-tar/pull/187
+-    this[SLURP](ex)
+-    this[SLURP](gex, true)
++    this[TYPE] = decString(buf, off + 156, 1)
++    // Pending PAX fields describe the next real entry, not a metadata record.
++    if (!/^[gxXKLN]$/.test(this[TYPE])) {
++      this[SLURP](ex)
++      this[SLURP](gex, true)
++    }
+ 
+     // old tar versions marked dirs as a file with a trailing /
+-    this[TYPE] = decString(buf, off + 156, 1)
+     if (this[TYPE] === '')
+       this[TYPE] = '0'
+-    if (this[TYPE] === '0' && this.path.substr(-1) === '/')
+-      this[TYPE] = '5'
+ 
+     // tar implementations sometimes incorrectly put the stat(dir).size
+     // as the size in the tarball, even though Directory entries are
+@@ -75,8 +74,15 @@ class Header {
+     if (this[TYPE] === '5')
        this.size = 0
  
++    // GNU tar and Python read the body of a file with a name that
++    // ends with a slash. bsdtar does not. The size stays, so that the
++    // parser can stop at a size that is not 0.
++    if (this[TYPE] === '0' && this.path.substr(-1) === '/')
++      this[TYPE] = '5'
++
      this.linkpath = decString(buf, off + 157, 100)
 -    if (buf.slice(off + 257, off + 265).toString() === 'ustar\u000000') {
 +    // Other tar programs do not check the version after the magic.
@@ -21,7 +90,7 @@ index 5d88f6c..defa097 100644
        this.uname = decString(buf, off + 265, 32)
        this.gname = decString(buf, off + 297, 32)
        this.devmaj = decNumber(buf, off + 329, 8)
-@@ -244,6 +245,31 @@ const decNumber = (buf, off, size) =>
+@@ -244,6 +250,31 @@ const decNumber = (buf, off, size) =>
    buf[off] & 0x80 ? large.parse(buf.slice(off, off + size))
      : decSmallNumber(buf, off, size)
  
@@ -53,6 +122,92 @@ index 5d88f6c..defa097 100644
  const nanNull = value => isNaN(value) ? null : value
  
  const decSmallNumber = (buf, off, size) =>
+diff --git a/lib/parse.js b/lib/parse.js
+index d9a49ad..d5292a5 100644
+--- a/lib/parse.js
++++ b/lib/parse.js
+@@ -26,6 +26,8 @@ const Header = require('./header.js')
+ const EE = require('events')
+ const Yallist = require('yallist')
+ const maxMetaEntrySize = 1024 * 1024
++// PAX and GNU meta entries, and GNU dump directories.
++const BODY_WITH_DIR_NAME = /ExtendedHeader$|^NextFileHas|^OldGnuLongPath$|^GNUDumpDir$/
+ const Entry = require('./read-entry.js')
+ const Pax = require('./pax.js')
+ const zlib = require('minizlib')
+@@ -145,7 +147,13 @@ module.exports = warner(class Parser extends EE {
+       this[SAW_NULL_BLOCK] = false
+       if (!header.cksumValid)
+         this.warn('TAR_ENTRY_INVALID', 'checksum failure', {header})
+-      else if (!header.path)
++      else if (header.size && String(header.path).endsWith('/') &&
++          !BODY_WITH_DIR_NAME.test(header.type)) {
++        // bsdtar reads an entry with a name that ends with a slash as a
++        // directory with no body. GNU tar and Python read the body. All
++        // of them read the body of a GNU dump directory.
++        this.abort(new Error('entry with a body and a directory name'))
++      } else if (!header.path)
+         this.warn('TAR_ENTRY_INVALID', 'path is required', {header})
+       else {
+         const type = header.type
+@@ -173,10 +181,9 @@ module.exports = warner(class Parser extends EE {
+ 
+           if (entry.meta) {
+             if (entry.size > this.maxMetaEntrySize) {
+-              entry.ignore = true
+-              this[EMIT]('ignoredEntry', entry)
+-              this[STATE] = 'ignore'
+-              entry.resume()
++              // The header can set the size and the name of the next entry, so the
++              // parser cannot continue without it.
++              this.abort(new Error(`${entry.type} entry larger than maxMetaEntrySize`))
+             } else if (entry.size > 0) {
+               this[META] = ''
+               entry.on('data', c => this[META] += c)
+diff --git a/lib/replace.js b/lib/replace.js
+index 84525fb..339cd52 100644
+--- a/lib/replace.js
++++ b/lib/replace.js
+@@ -95,7 +95,12 @@ const streamSync = (opt, p, position, fd, files) => {
+     start: position
+   })
+   p.pipe(stream)
+-  addFilesSync(p, files)
++  try {
++    addFilesSync(p, files)
++  } catch (er) {
++    try { stream.end() } catch (_) {}
++    throw er
++  }
+ }
+ 
+ const replace = (opt, files, cb) => {
+@@ -179,6 +184,17 @@ const replace = (opt, files, cb) => {
+           p.pipe(stream)
+           stream.on('error', reject)
+           stream.on('close', resolve)
++          p.once('error', () => {
++            if (typeof p.unpipe === 'function') {
++              p.unpipe(stream)
++            } else {
++              // Older Minipass uses a list for the sole output pipe.
++              const pipe = p.pipes.shift()
++              if (pipe) stream.removeListener('drain', pipe.ondrain)
++            }
++            stream.end()
++            p.resume()
++          })
+           addFilesAsync(p, files)
+         })
+       })
+@@ -213,6 +229,7 @@ const addFilesAsync = (p, files) => {
+         noResume: true,
+         onentry: entry => p.add(entry)
+       }).then(_ => addFilesAsync(p, files))
++        .catch(er => p.emit('error', er))
+     else
+       p.add(file)
+   }
 diff --git a/lib/strip-absolute-path.js b/lib/strip-absolute-path.js
 index 1aa2d2a..772b7c5 100644
 --- a/lib/strip-absolute-path.js
@@ -156,112 +311,6 @@ index 8761d83..0052399 100644
      this.absolute = normPath(opt.absolute || path.resolve(this.cwd, p))
  
      if (this.path === '')
-diff --git a/lib/create.js b/lib/create.js
-index a37aa52..69c0894 100644
---- a/lib/create.js
-+++ b/lib/create.js
-@@ -41,7 +41,12 @@ const createFileSync = (opt, files) => {
-     mode: opt.mode || 0o666
-   })
-   p.pipe(stream)
--  addFilesSync(p, files)
-+  try {
-+    addFilesSync(p, files)
-+  } catch (er) {
-+    try { stream.end() } catch (_) {}
-+    throw er
-+  }
- }
- 
- const createFile = (opt, files, cb) => {
-@@ -54,6 +59,17 @@ const createFile = (opt, files, cb) => {
-   const promise = new Promise((res, rej) => {
-     stream.on('error', rej)
-     stream.on('close', res)
-+    p.once('error', () => {
-+      if (typeof p.unpipe === 'function') {
-+        p.unpipe(stream)
-+      } else {
-+        // Older Minipass uses a list for the sole output pipe.
-+        const pipe = p.pipes.shift()
-+        if (pipe) stream.removeListener('drain', pipe.ondrain)
-+      }
-+      stream.end()
-+      p.resume()
-+    })
-     p.on('error', rej)
-   })
- 
-@@ -86,6 +102,7 @@ const addFilesAsync = (p, files) => {
-         noResume: true,
-         onentry: entry => p.add(entry)
-       }).then(_ => addFilesAsync(p, files))
-+        .catch(er => p.emit('error', er))
-     else
-       p.add(file)
-   }
-diff --git a/lib/parse.js b/lib/parse.js
-index d9a49ad..c98c13b 100644
---- a/lib/parse.js
-+++ b/lib/parse.js
-@@ -173,10 +173,9 @@ module.exports = warner(class Parser extends EE {
- 
-           if (entry.meta) {
-             if (entry.size > this.maxMetaEntrySize) {
--              entry.ignore = true
--              this[EMIT]('ignoredEntry', entry)
--              this[STATE] = 'ignore'
--              entry.resume()
-+              // The header can set the size and the name of the next entry, so the
-+              // parser cannot continue without it.
-+              this.abort(new Error(`${entry.type} entry larger than maxMetaEntrySize`))
-             } else if (entry.size > 0) {
-               this[META] = ''
-               entry.on('data', c => this[META] += c)
-diff --git a/lib/replace.js b/lib/replace.js
-index 84525fb..339cd52 100644
---- a/lib/replace.js
-+++ b/lib/replace.js
-@@ -95,7 +95,12 @@ const streamSync = (opt, p, position, fd, files) => {
-     start: position
-   })
-   p.pipe(stream)
--  addFilesSync(p, files)
-+  try {
-+    addFilesSync(p, files)
-+  } catch (er) {
-+    try { stream.end() } catch (_) {}
-+    throw er
-+  }
- }
- 
- const replace = (opt, files, cb) => {
-@@ -179,6 +184,17 @@ const replace = (opt, files, cb) => {
-           p.pipe(stream)
-           stream.on('error', reject)
-           stream.on('close', resolve)
-+          p.once('error', () => {
-+            if (typeof p.unpipe === 'function') {
-+              p.unpipe(stream)
-+            } else {
-+              // Older Minipass uses a list for the sole output pipe.
-+              const pipe = p.pipes.shift()
-+              if (pipe) stream.removeListener('drain', pipe.ondrain)
-+            }
-+            stream.end()
-+            p.resume()
-+          })
-           addFilesAsync(p, files)
-         })
-       })
-@@ -213,6 +229,7 @@ const addFilesAsync = (p, files) => {
-         noResume: true,
-         onentry: entry => p.add(entry)
-       }).then(_ => addFilesAsync(p, files))
-+        .catch(er => p.emit('error', er))
-     else
-       p.add(file)
-   }
 diff --git a/lib/extract.js b/lib/extract.js
 index 6d03201..9492cee 100644
 --- a/lib/extract.js
@@ -297,3 +346,18 @@ index 6d03201..9492cee 100644
  }
  
  const extractFile = (opt, cb) => {
+diff --git a/lib/read-entry.js b/lib/read-entry.js
+index 6ea3135..7322ea6 100644
+--- a/lib/read-entry.js
++++ b/lib/read-entry.js
+@@ -64,8 +64,8 @@ module.exports = class ReadEntry extends MiniPass {
+     this.uname = header.uname
+     this.gname = header.gname
+ 
+-    if (ex) this[SLURP](ex)
+-    if (gex) this[SLURP](gex, true)
++    if (!this.meta && ex) this[SLURP](ex)
++    if (!this.meta && gex) this[SLURP](gex, true)
+   }
+ 
+   write (data) {
