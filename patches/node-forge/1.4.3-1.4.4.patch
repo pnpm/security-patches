@@ -830,7 +830,7 @@ index 11f22e2..8fc0205 100644
      }
  
 diff --git a/lib/pkcs12.js b/lib/pkcs12.js
-index 47f7749..ddab4c9 100644
+index 47f7749..d08751a 100644
 --- a/lib/pkcs12.js
 +++ b/lib/pkcs12.js
 @@ -262,7 +262,7 @@ var certBagValidator = {
@@ -842,7 +842,22 @@ index 47f7749..ddab4c9 100644
        constructed: false,
        capture: 'cert'
      }]
-@@ -505,7 +505,13 @@ function _decodePkcs7Data(data) {
+@@ -469,6 +469,14 @@ p12.pkcs12FromAsn1 = function(obj, strict, password) {
+     if(!(macIterations >= 1)) {
+       throw new Error('PKCS#12 MAC iteration count must be >= 1.');
+     }
++    // a long INTEGER parses as Infinity or an inexact number
++    if(macIterations > 0x1fffffffffffff) {
++      throw new Error('PKCS#12 MAC iteration count is too large.');
++    }
++    if(macIterations > pki.pbe.maxIterations) {
++      throw new Error('PKCS#12 MAC iteration count is greater than the ' +
++        'maximum of ' + pki.pbe.maxIterations + ' (pbe.maxIterations).');
++    }
+     var macKey = p12.generateKey(
+       password, macSalt, 3, macIterations, macKeyBytes, md);
+     var mac = forge.hmac.create();
+@@ -505,7 +513,13 @@ function _decodePkcs7Data(data) {
    if(data.composed || data.constructed) {
      var value = forge.util.createBuffer();
      for(var i = 0; i < data.value.length; ++i) {
@@ -857,3 +872,54 @@ index 47f7749..ddab4c9 100644
      }
      data.composed = data.constructed = false;
      data.value = value.getBytes();
+diff --git a/lib/pbe.js b/lib/pbe.js
+index 9154a05..2cabb83 100644
+--- a/lib/pbe.js
++++ b/lib/pbe.js
+@@ -42,6 +42,30 @@ var pki = forge.pki = forge.pki || {};
+ module.exports = pki.pbe = forge.pbe = forge.pbe || {};
+ var oids = pki.oids;
+ 
++/**
++ * Sets the maximum iteration count accepted when reading password-based
++ * encryption parameters (PBES2, PKCS#12 PBE) and PKCS#12 MACs. The count
++ * comes from the data being read, and key derivation runs synchronously,
++ * so an unbounded count lets a small file block for hours. Raise it to
++ * read data that uses more iterations. Counts chosen when encrypting are
++ * not limited.
++ */
++pki.pbe.maxIterations = 1000000;
++
++/**
++ * Throws if an iteration count read from encrypted data is above
++ * pbe.maxIterations.
++ *
++ * @param count the iteration count.
++ * @param name the name of the count for the error message.
++ */
++function _checkMaxIterations(count, name) {
++  if(count > pki.pbe.maxIterations) {
++    throw new Error(name + ' iteration count is greater than the maximum ' +
++      'of ' + pki.pbe.maxIterations + ' (pbe.maxIterations).');
++  }
++}
++
+ // validator for an EncryptedPrivateKeyInfo structure
+ // Note: Currently only works w/algorithm params
+ var encryptedPrivateKeyValidator = {
+@@ -828,6 +852,7 @@ pki.pbe.getCipherForPBES2 = function(oid, params, password) {
+   var salt = capture.kdfSalt;
+   var count = forge.util.createBuffer(capture.kdfIterationCount);
+   count = count.getInt(count.length() << 3);
++  _checkMaxIterations(count, 'PBES2');
+   var dkLen;
+   var cipherFn;
+   switch(pki.oids[oid]) {
+@@ -891,6 +916,7 @@ pki.pbe.getCipherForPKCS12PBE = function(oid, params, password) {
+   var salt = forge.util.createBuffer(capture.salt);
+   var count = forge.util.createBuffer(capture.iterations);
+   count = count.getInt(count.length() << 3);
++  _checkMaxIterations(count, 'PKCS#12 PBE');
+ 
+   var dkLen, dIvLen, cipherFn;
+   switch(oid) {
