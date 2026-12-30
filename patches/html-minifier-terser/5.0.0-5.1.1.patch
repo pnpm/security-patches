@@ -1,0 +1,207 @@
+diff --git a/src/htmlminifier.js b/src/htmlminifier.js
+--- a/src/htmlminifier.js
++++ b/src/htmlminifier.js
+@@ -7,6 +7,7 @@ var RelateUrl = require('relateurl');
+ var TokenChain = require('./tokenchain');
+ var Terser = require('terser');
+ var utils = require('./utils');
++var fallbackEnd = require('./htmlparser').fallbackEnd;
+ 
+ function trimWhitespace(str) {
+   return str && str.replace(/^[ \n\r\t\f]+/, '').replace(/[ \n\r\t\f]+$/, '');
+@@ -582,6 +583,12 @@ function normalizeAttr(attr, attrs, tag, options) {
+     attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
+   }
+ 
++  // Decoding references or CSS and JavaScript escapes may have written an end tag that
++  // closes a `noscript` element around this one
++  if (attrValue) {
++    attrValue = attrValue.replace(fallbackEnd, '&lt;');
++  }
++
+   return {
+     attr: attr,
+     name: attrName,
+@@ -798,6 +805,7 @@ function createSortFns(value, options, uidIgnore, uidAttr) {
+       end: function() {
+         currentTag = '';
+       },
++      rest: identity,
+       chars: function(text) {
+         if (options.processScripts && specialContentTags(currentTag) &&
+             options.processScripts.indexOf(currentType) > -1) {
+@@ -1200,6 +1208,7 @@ function minify(value, options, partialMarkup) {
+           text = collapseWhitespace(text, options, false, false, true);
+         }
+       }
++      var source = text;
+       if (options.processScripts && specialContentTags(currentTag)) {
+         text = processScript(text, options, currentAttrs);
+       }
+@@ -1209,6 +1218,10 @@ function minify(value, options, partialMarkup) {
+       if (isStyleSheet(currentTag, currentAttrs)) {
+         text = options.minifyCSS(text);
+       }
++      // Minifying decodes escapes, too, but scripts have no escape that is safe anywhere
++      if (text !== source && this.openFallbacks.length && text.search(fallbackEnd) !== -1) {
++        text = source;
++      }
+       if (options.removeOptionalTags && text) {
+         // <html> may be omitted if first thing inside is not comment
+         // <body> may be omitted if first thing inside is not space, comment, <meta>, <link>, <script>, <style> or <template>
+@@ -1247,7 +1260,8 @@ function minify(value, options, partialMarkup) {
+       var prefix = nonStandard ? '<!' : '<!--';
+       var suffix = nonStandard ? '>' : '-->';
+       if (isConditionalComment(text)) {
+-        text = prefix + cleanConditionalComment(text, options) + suffix;
++        var content = cleanConditionalComment(text, options);
++        text = prefix + (this.openFallbacks.length && content.search(fallbackEnd) !== -1 ? text : content) + suffix;
+       }
+       else if (options.removeComments) {
+         if (isIgnoredComment(text, options)) {
+@@ -1267,6 +1281,11 @@ function minify(value, options, partialMarkup) {
+       }
+       buffer.push(text);
+     },
++    rest: function(text) {
++      optionalStartTag = '';
++      optionalEndTag = '';
++      buffer.push(text);
++    },
+     doctype: function(doctype) {
+       buffer.push(options.useShortDoctype ? '<!doctype' +
+         (options.removeTagWhitespace ? '' : ' ') + 'html>' :
+diff --git a/src/htmlparser.js b/src/htmlparser.js
+--- a/src/htmlparser.js
++++ b/src/htmlparser.js
+@@ -62,6 +62,11 @@ var singleAttrIdentifier = /([^\s"'<>/=]+)/,
+     endTag = new RegExp('^<\\/' + qnameCapture + '[^>]*>'),
+     doctype = /^<!DOCTYPE\s?[^>]+>/i;
+ 
++// Browsers (with scripting enabled) read the content of these elements as text that ends at the
++// first matching end tag, even one in an attribute value, comment, script, or style sheet
++var fallbackEnd = /<(?=\/(?:noscript|noframes|noembed)[\s/>])/gi;
++exports.fallbackEnd = fallbackEnd;
++
+ var IS_REGEX_CAPTURING_BROKEN = false;
+ 'x'.replace(/x(.)?/g, function(m, g) {
+   IS_REGEX_CAPTURING_BROKEN = g === '';
+@@ -120,6 +125,8 @@ function HTMLParser(html, handler) {
+   var stack = [], lastTag;
+   var attribute = attrForHandler(handler);
+   var last, prevTag, nextTag;
++  // Elements that end at `fallbackEnd` and are open in the output
++  var openFallbacks = handler.openFallbacks = [];
+   while (html) {
+     last = html;
+     // Make sure we're not in a script or style element
+@@ -131,6 +138,9 @@ function HTMLParser(html, handler) {
+           var commentEnd = html.indexOf('-->');
+ 
+           if (commentEnd >= 0) {
++            if (keepRest(html.substring(0, commentEnd + 3))) {
++              continue;
++            }
+             if (handler.comment) {
+               handler.comment(html.substring(4, commentEnd));
+             }
+@@ -145,6 +155,9 @@ function HTMLParser(html, handler) {
+           var conditionalEnd = html.indexOf(']>');
+ 
+           if (conditionalEnd >= 0) {
++            if (keepRest(html.substring(0, conditionalEnd + 2))) {
++              continue;
++            }
+             if (handler.comment) {
+               handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
+             }
+@@ -157,6 +170,9 @@ function HTMLParser(html, handler) {
+         // Doctype:
+         var doctypeMatch = html.match(doctype);
+         if (doctypeMatch) {
++          if (keepRest(doctypeMatch[0])) {
++            continue;
++          }
+           if (handler.doctype) {
+             handler.doctype(doctypeMatch[0]);
+           }
+@@ -168,8 +184,15 @@ function HTMLParser(html, handler) {
+         // End tag:
+         var endTagMatch = html.match(endTag);
+         if (endTagMatch) {
++          if (keepRest(endTagMatch[0].slice(2))) {
++            continue;
++          }
+           html = html.substring(endTagMatch[0].length);
++          var isOpen = findTag(endTagMatch[1]) >= 0;
+           endTagMatch[0].replace(endTag, parseEndTag);
++          if (isOpen && findTag(endTagMatch[1]) < 0) {
++            closeFallback(endTagMatch[1]);
++          }
+           prevTag = '/' + endTagMatch[1].toLowerCase();
+           continue;
+         }
+@@ -178,6 +201,9 @@ function HTMLParser(html, handler) {
+         var startTagMatch = parseStartTag(html);
+         if (startTagMatch) {
+           html = startTagMatch.rest;
++          if (/^(?:noscript|noframes|noembed)$/i.test(startTagMatch.tagName)) {
++            openFallbacks.push(startTagMatch.tagName.toLowerCase());
++          }
+           handleStartTag(startTagMatch);
+           prevTag = startTagMatch.tagName.toLowerCase();
+           continue;
+@@ -189,6 +215,10 @@ function HTMLParser(html, handler) {
+         }
+       }
+ 
++      if (keepRest(textEnd < 0 ? html : html.substring(0, textEnd))) {
++        continue;
++      }
++
+       var text;
+       if (textEnd >= 0) {
+         text = html.substring(0, textEnd);
+@@ -222,6 +252,10 @@ function HTMLParser(html, handler) {
+     else {
+       var stackedTag = lastTag.toLowerCase();
+       var reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
++      var rawText = openFallbacks.length && html.match(reStackedTag);
++      if (rawText && keepRest(rawText[0])) {
++        continue;
++      }
+ 
+       html = html.replace(reStackedTag, function(all, text) {
+         if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
+@@ -250,6 +284,31 @@ function HTMLParser(html, handler) {
+     parseEndTag();
+   }
+ 
++  // Where browsers end an open element within `markup`, they read what follows in another place
++  // than this parser does, so that only the source is safe to write from there on
++  function keepRest(markup) {
++    var ended = openFallbacks.some(function(tag) {
++      return new RegExp('</' + tag + '[\\s/>]', 'i').test(markup);
++    });
++    if (!ended || !handler.rest) {
++      return false;
++    }
++    handler.rest(html);
++    html = '';
++    stack.length = 0;
++    lastTag = '';
++    return true;
++  }
++
++  function closeFallback(tagName) {
++    var tag = tagName.toLowerCase();
++    for (var i = openFallbacks.length - 1; i >= 0; i--) {
++      if (openFallbacks[i] === tag) {
++        openFallbacks.splice(i, 1);
++      }
++    }
++  }
++
+   function parseStartTag(input) {
+     var start = input.match(startTagOpen);
+     if (start) {
