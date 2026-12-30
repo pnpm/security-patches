@@ -1,8 +1,16 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index 94e5304..337a310 100644
+index 94e5304..43adc10 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -39,6 +39,7 @@ const PROCESSENTRY = Symbol('processEntry')
+@@ -27,6 +27,7 @@ const Yallist = require('yallist')
+ const maxMetaEntrySize = 1024 * 1024
+ const Entry = require('./read-entry.js')
+ const Pax = require('./pax.js')
++const { hasSparseExtension, hasNextSparseExtension } = require('./sparse.js')
+ const zlib = require('minizlib')
+ const { nextTick } = require('process')
+ 
+@@ -39,6 +40,7 @@ const PROCESSENTRY = Symbol('processEntry')
  const EX = Symbol('extendedHeader')
  const GEX = Symbol('globalExtendedHeader')
  const META = Symbol('meta')
@@ -10,7 +18,40 @@ index 94e5304..337a310 100644
  const EMITMETA = Symbol('emitMeta')
  const BUFFER = Symbol('buffer')
  const QUEUE = Symbol('queue')
-@@ -198,7 +199,11 @@ module.exports = warner(class Parser extends EE {
+@@ -60,6 +62,8 @@ const DONE = Symbol('onDone')
+ const SAW_VALID_ENTRY = Symbol('sawValidEntry')
+ const SAW_NULL_BLOCK = Symbol('sawNullBlock')
+ const SAW_EOF = Symbol('sawEOF')
++const CONSUMESPARSE = Symbol('consumeSparse')
++const AFTERSPARSE = Symbol('afterSparse')
+ const CLOSESTREAM = Symbol('closeStream')
+ 
+ const noop = _ => true
+@@ -125,6 +129,8 @@ module.exports = warner(class Parser extends EE {
+     this[ABORTED] = false
+     this[SAW_NULL_BLOCK] = false
+     this[SAW_EOF] = false
++    // The state after the extension blocks of a GNU sparse header.
++    this[AFTERSPARSE] = 'header'
+ 
+     this.on('end', () => this[CLOSESTREAM]())
+ 
+@@ -161,6 +167,14 @@ module.exports = warner(class Parser extends EE {
+       }
+     } else {
+       this[SAW_NULL_BLOCK] = false
++      let extended = false
++      if (header.cksumValid) {
++        try {
++          extended = hasSparseExtension(header, chunk, position)
++        } catch (er) {
++          return this.abort(er)
++        }
++      }
+       if (!header.cksumValid) {
+         this.warn('TAR_ENTRY_INVALID', 'checksum failure', { header })
+       } else if (!header.path) {
+@@ -198,7 +212,11 @@ module.exports = warner(class Parser extends EE {
                entry.resume()
              } else if (entry.size > 0) {
                this[META] = ''
@@ -23,7 +64,34 @@ index 94e5304..337a310 100644
                this[STATE] = 'meta'
              }
            } else {
-@@ -321,11 +326,19 @@ module.exports = warner(class Parser extends EE {
+@@ -226,11 +244,26 @@ module.exports = warner(class Parser extends EE {
+               }
+             }
+           }
++
++          if (extended) {
++            this[AFTERSPARSE] = this[STATE]
++            this[STATE] = 'sparse'
++          }
+         }
+       }
+     }
+   }
+ 
++  [CONSUMESPARSE] (chunk, position) {
++    try {
++      if (!hasNextSparseExtension(chunk, position)) {
++        this[STATE] = this[AFTERSPARSE]
++      }
++    } catch (er) {
++      this.abort(er)
++    }
++  }
++
+   [CLOSESTREAM] () {
+     nextTick(() => this.emit('close'))
+   }
+@@ -321,11 +354,19 @@ module.exports = warner(class Parser extends EE {
      switch (entry.type) {
        case 'ExtendedHeader':
        case 'OldExtendedHeader':
@@ -45,7 +113,17 @@ index 94e5304..337a310 100644
          break
  
        case 'NextFileHasLongPath':
-@@ -470,6 +483,11 @@ module.exports = warner(class Parser extends EE {
+@@ -464,12 +505,21 @@ module.exports = warner(class Parser extends EE {
+           entry.write(this[BUFFER])
+         }
+         entry.end()
++      } else if (this[STATE] === 'sparse') {
++        this.warn('TAR_BAD_ARCHIVE',
++          'Truncated input (in the extension blocks of a GNU sparse header)',
++          { entry })
+       }
+       this[EMIT](DONE)
+     }
    }
  
    [CONSUMECHUNK] (chunk) {
@@ -57,6 +135,18 @@ index 94e5304..337a310 100644
      if (this[CONSUMING]) {
        this[BUFFERCONCAT](chunk)
      } else if (!chunk && !this[BUFFER]) {
+@@ -514,6 +564,11 @@ module.exports = warner(class Parser extends EE {
+           position += 512
+           break
+ 
++        case 'sparse':
++          this[CONSUMESPARSE](chunk, position)
++          position += 512
++          break
++
+         case 'ignore':
+         case 'body':
+           position += this[CONSUMEBODY](chunk, position)
 diff --git a/lib/pax.js b/lib/pax.js
 index 4a7ca85..cbcf0cd 100644
 --- a/lib/pax.js
@@ -97,6 +187,145 @@ index 4a7ca85..cbcf0cd 100644
  const parseKV = string =>
    string
      .replace(/\n$/, '')
+diff --git a/lib/replace.js b/lib/replace.js
+index 8db6800..d2fe170 100644
+--- a/lib/replace.js
++++ b/lib/replace.js
+@@ -15,6 +15,7 @@ const path = require('path')
+ // Write the new Pack stream starting there.
+ 
+ const Header = require('./header.js')
++const { hasSparseExtension, hasNextSparseExtension } = require('./sparse.js')
+ 
+ module.exports = (opt_, files, cb) => {
+   const opt = hlo(opt_)
+@@ -78,7 +79,21 @@ const replaceSync = (opt, files) => {
+         break
+       }
+       const entryBlockSize = 512 * Math.ceil(h.size / 512)
+-      if (position + entryBlockSize + 512 > st.size) {
++      // jump ahead the extension blocks of a GNU sparse header
++      const start = position
++      let extended = hasSparseExtension(h, headBuf, 0)
++      while (extended && position + 1024 <= st.size) {
++        position += 512
++        for (let bufPos = 0, bytes = 0; bufPos < 512; bufPos += bytes) {
++          bytes = fs.readSync(fd, headBuf, bufPos, 512 - bufPos, position + bufPos)
++          if (!bytes) {
++            throw new Error('unexpected end of file')
++          }
++        }
++        extended = hasNextSparseExtension(headBuf, 0)
++      }
++      if (extended || position + entryBlockSize + 512 > st.size) {
++        position = start
+         break
+       }
+       // the 512 for the header we just parsed will be added as well
+@@ -128,6 +143,7 @@ const replace = (opt, files, cb) => {
+     }
+ 
+     let bufPos = 0
++    let sparse
+     const headBuf = Buffer.alloc(512)
+     const onread = (er, bytes) => {
+       if (er) {
+@@ -150,14 +166,33 @@ const replace = (opt, files, cb) => {
+         return cb(null, position)
+       }
+ 
+-      const h = new Header(headBuf)
++      // `sparse` is set while reading the extension blocks of a GNU
++      // sparse header
++      const h = sparse ? sparse.h : new Header(headBuf)
+       if (!h.cksumValid) {
+         return cb(null, position)
+       }
+-
++      const start = sparse ? sparse.start : position
++      let extended
++      try {
++        extended = sparse ? hasNextSparseExtension(headBuf, 0)
++          : hasSparseExtension(h, headBuf, 0)
++      } catch (er) {
++        return cb(er)
++      }
++      if (extended) {
++        if (position + 1024 > size) {
++          return cb(null, start)
++        }
++        sparse = { h, start }
++        position += 512
++        bufPos = 0
++        return fs.read(fd, headBuf, 0, 512, position, onread)
++      }
++      sparse = undefined
+       const entryBlockSize = 512 * Math.ceil(h.size / 512)
+       if (position + entryBlockSize + 512 > size) {
+-        return cb(null, position)
++        return cb(null, start)
+       }
+ 
+       position += entryBlockSize + 512
+diff --git a/lib/sparse.js b/lib/sparse.js
+new file mode 100644
+index 0000000..d5781d3
+--- /dev/null
++++ b/lib/sparse.js
+@@ -0,0 +1,53 @@
++'use strict'
++
++// A GNU sparse header (type `S`) with byte 482 set has extension blocks
++// between the header and the body. They are not part of the size.
++// Other tar programs do not agree on when to read them, so a header that
++// they read in different ways is an error.
++
++// True if each of the `count` extents at `off` has an offset and a
++// length. An extent is two fields of 12 bytes.
++const extentsUsed = (buf, off, count) => {
++  for (let i = 0; i < count; i++) {
++    if (!buf[off + i * 24] || !buf[off + i * 24 + 12]) {
++      return false
++    }
++  }
++  return true
++}
++
++// True if an extension block follows the header at `off`.
++const hasSparseExtension = (header, buf, off) => {
++  if (!buf[off + 482]) {
++    return false
++  }
++  const gnu = buf.toString('latin1', off + 257, off + 265) === 'ustar  \0'
++  if (header.type !== 'SparseFile') {
++    // bsdtar reads extension blocks after these headers.
++    if (gnu && buf[off + 386]) {
++      throw new Error(`GNU sparse extension in a ${header.type} header`)
++    }
++    return false
++  }
++  if (!gnu || !extentsUsed(buf, off + 386, 4)) {
++    throw new Error('GNU sparse extension without the GNU magic and 4 extents')
++  }
++  // The parser refuses such a header, but does not skip what follows it.
++  if (!header.path || header.linkpath) {
++    throw new Error('GNU sparse extension in an invalid header')
++  }
++  return true
++}
++
++// True if one more extension block follows the extension block at `off`.
++const hasNextSparseExtension = (buf, off) => {
++  if (!buf[off + 504]) {
++    return false
++  }
++  if (!extentsUsed(buf, off, 21)) {
++    throw new Error('GNU sparse extension block with an unused extent')
++  }
++  return true
++}
++
++module.exports = { hasSparseExtension, hasNextSparseExtension }
 diff --git a/lib/unpack.js b/lib/unpack.js
 index 03172e2..ecd1711 100644
 --- a/lib/unpack.js
