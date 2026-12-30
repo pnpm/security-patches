@@ -1,5 +1,4 @@
 diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
-index c876d72..20f71a2 100644
 --- a/dist/htmlminifier.cjs
 +++ b/dist/htmlminifier.cjs
 @@ -7,18 +7,6 @@ var entities = require('entities');
@@ -258,13 +257,13 @@ index c876d72..20f71a2 100644
 +              if (toSource(conditional) !== conditional && !endsLast(toSource(conditional), reConditional)) {
 +                keepRest(html);
 +                continue;
-+              }
+               }
+-              html = html.substring(conditionalEnd + 2);
 +              if (/^<!\[CDATA\[/.test(html) || html.charAt(conditionalEnd - 1) !== ']') {
 +                keepAsWritten(conditional);
 +              } else if (handler.comment) {
 +                await handler.comment(html.substring(2, conditionalEnd), true /* non-standard */);
-               }
--              html = html.substring(conditionalEnd + 2);
++              }
 +              html = html.substring(conditionalEnd + 1);
                prevTag = '';
                continue;
@@ -601,7 +600,50 @@ index c876d72..20f71a2 100644
      });
    }
  
-@@ -771,17 +1084,17 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+@@ -750,10 +1063,39 @@ function isSrcset(attrName, tag) {
+   return attrName === 'srcset' && srcsetTags.has(tag);
+ }
+ 
+-async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+-  if (isEventAttribute(attrName, options)) {
+-    attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
++// Ampersands that may start a character reference, also if a custom fragment follows its name
++const referenceAmpersands = /&(?=[#0-9a-zA-Z\s]|<!--)/g;
++
++// References that browsers read in attribute values without the semicolon
++const unterminatedReferences = /&(#[0-9]+|#[xX][0-9a-fA-F]+|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?![=0-9a-zA-Z]));?/g;
++
++function decodeEventHandler(value) {
++  return entities.decodeHTMLStrict(value.replace(unterminatedReferences, '&$1;'));
++}
++
++function escapeEventHandler(value) {
++  return value && value.replace(referenceAmpersands, '&amp;');
++}
++
++async function minifyEventHandler(attrValue, options) {
++  if (options.decodeEntities || !options.minifiesJS) {
++    // With `decodeEntities`, the caller decodes and escapes the value
+     return options.minifyJS(attrValue, true);
++  }
++  // Keep handlers with references other than `&amp;`
++  const rest = attrValue.replace(/&amp;/g, ' ');
++  if (decodeEventHandler(rest) !== rest) {
++    return attrValue;
++  }
++  const code = attrValue.replace(/&amp;/g, '&');
++  const minified = await options.minifyJS(code, true);
++  return minified === code ? attrValue : escapeEventHandler(minified);
++}
++
++async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute) {
++  if (eventAttribute) {
++    attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
++    return minifyEventHandler(attrValue, options);
+   } else if (attrName === 'class') {
+     attrValue = trimWhitespace(attrValue);
+     if (options.sortClassName) {
+@@ -771,17 +1113,17 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
      attrValue = trimWhitespace(attrValue);
      if (attrValue) {
        if (/;$/.test(attrValue) && !/&#?[0-9a-zA-Z]+;$/.test(attrValue)) {
@@ -622,7 +664,7 @@ index c876d72..20f71a2 100644
        if (match) {
          url = url.slice(0, -match[0].length);
          const num = +match[1].slice(0, -1);
-@@ -793,18 +1106,20 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+@@ -793,18 +1135,20 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
        return options.minifyURLs(url) + descriptor;
      }).join(', ');
    } else if (isMetaViewport(tag, attrs) && attrName === 'content') {
@@ -646,7 +688,7 @@ index c876d72..20f71a2 100644
    } else if (isMediaQuery(tag, attrs, attrName)) {
      attrValue = trimWhitespace(attrValue);
      return options.minifyCSS(attrValue, 'media');
-@@ -858,25 +1173,39 @@ function unwrapCSS(text, type) {
+@@ -858,25 +1202,39 @@ function unwrapCSS(text, type) {
        matches = text.match(/^\*\{([\s\S]*)\}$/);
        break;
      case 'media':
@@ -691,36 +733,50 @@ index c876d72..20f71a2 100644
      }
    }
    return text;
-@@ -1036,6 +1365,8 @@ async function normalizeAttr(attr, attrs, tag, options) {
+@@ -1032,10 +1390,17 @@ function canTrimWhitespace(tag) {
+ async function normalizeAttr(attr, attrs, tag, options) {
+   const attrName = options.name(attr.name);
+   let attrValue = attr.value;
++  const eventAttribute = attrValue && isEventAttribute(attrName, options);
+ 
++  // Keep handlers in which a custom fragment may complete a character reference
++  if (eventAttribute && (options.decodeEntities || options.minifiesJS) && /&(?:amp;)?#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
++    return { attr: attr, name: attrName, value: attrValue };
++  }
    if (options.decodeEntities && attrValue) {
-     attrValue = entities.decodeHTMLStrict(attrValue);
+-    attrValue = entities.decodeHTMLStrict(attrValue);
++    attrValue = eventAttribute ? decodeEventHandler(attrValue) : entities.decodeHTMLStrict(attrValue);
    }
 +  // Decoded template delimiters would turn into template code
 +  const keepsValue = Boolean(attrValue) && formsDelimiters(attr.value, attrValue, options);
  
    if ((options.removeRedundantAttributes &&
      isAttributeRedundant(tag, attrName, attrValue, attrs)) ||
-@@ -1046,7 +1377,9 @@ async function normalizeAttr(attr, attrs, tag, options) {
+@@ -1046,8 +1411,10 @@ async function normalizeAttr(attr, attrs, tag, options) {
      return;
    }
  
 -  if (attrValue) {
+-    attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
 +  if (keepsValue) {
 +    attrValue = attr.value;
 +  } else if (attrValue) {
-     attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
++    attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute);
    }
  
-@@ -1055,7 +1388,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   if (options.removeEmptyAttributes &&
+@@ -1055,8 +1422,8 @@ async function normalizeAttr(attr, attrs, tag, options) {
      return;
    }
  
 -  if (options.decodeEntities && attrValue) {
+-    attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
 +  if (options.decodeEntities && attrValue && !keepsValue) {
-     attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
++    attrValue = eventAttribute ? escapeEventHandler(attrValue) : attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
    }
  
-@@ -1066,7 +1399,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   return {
+@@ -1066,7 +1433,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
    };
  }
  
@@ -729,7 +785,7 @@ index c876d72..20f71a2 100644
    const attrName = normalized.name;
    let attrValue = normalized.value;
    const attr = normalized.attr;
-@@ -1084,6 +1417,10 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
+@@ -1084,6 +1451,10 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
        } else {
          attrQuote = options.quoteCharacter === '\'' ? '\'' : '"';
        }
@@ -740,7 +796,7 @@ index c876d72..20f71a2 100644
        if (attrQuote === '"') {
          attrValue = attrValue.replace(/"/g, '&#34;');
        } else {
-@@ -1122,6 +1459,329 @@ function identityAsync(value) {
+@@ -1122,6 +1493,335 @@ function identityAsync(value) {
    return Promise.resolve(value);
  }
  
@@ -1010,7 +1066,10 @@ index c876d72..20f71a2 100644
 +// Keep text apart that would form template code now that what was in between is gone
 +function separateDelimiters(buffer, options, partialMarkup, restoreIgnore) {
 +  const junctions = [];
-+  let output = '';
++  const segments = [];
++  // The end of the text so far, and its length
++  let tail = '';
++  let length = 0;
 +  let last = -1;
 +  let afterTag = false;
 +  let inTag = false;
@@ -1029,16 +1088,19 @@ index c876d72..20f71a2 100644
 +      inTag = !/>$/.test(raw);
 +    } else if (last !== -1 && !afterTag) {
 +      // Whitespace next to fragments may still be trimmed
-+      const forms = joinsDelimiter(output.slice(-4), segment.slice(0, 4)) || (options.trimCustomFragments &&
-+        joinsDelimiter(output.slice(-200).trim().slice(-4), segment.slice(0, 200).trim().slice(0, 4)));
-+      junctions.push({ last, i, index: output.length, inRawText: rawTextTag !== '', forms });
++      const forms = joinsDelimiter(tail.slice(-4), segment.slice(0, 4)) || (options.trimCustomFragments &&
++        joinsDelimiter(tail.trim().slice(-4), segment.slice(0, 200).trim().slice(0, 4)));
++      junctions.push({ last, i, index: length, inRawText: rawTextTag !== '', forms });
 +    }
 +    afterTag = isTag;
-+    output += segment;
++    segments.push(segment);
++    tail = (tail + segment.slice(-200)).slice(-200);
++    length += segment.length;
 +    last = i;
 +  });
 +
 +  // Anything custom fragments match by now has not been there before
++  const output = options.customFragments.length ? segments.join('') : '';
 +  options.customFragments.forEach(function (re) {
 +    let start = 0;
 +    output.replace(re, function (match) {
@@ -1070,7 +1132,7 @@ index c876d72..20f71a2 100644
  const processOptions = (inputOptions) => {
    const options = {
      name: function (name) {
-@@ -1164,7 +1824,7 @@ const processOptions = (inputOptions) => {
+@@ -1164,7 +1864,7 @@ const processOptions = (inputOptions) => {
        const cleanCssOptions = typeof option === 'object' ? option : {};
  
        options.minifyCSS = async function (text, type) {
@@ -1079,7 +1141,7 @@ index c876d72..20f71a2 100644
            return prefix + quote + options.minifyURLs(url) + quote + suffix;
          });
  
-@@ -1196,7 +1856,7 @@ const processOptions = (inputOptions) => {
+@@ -1196,7 +1896,7 @@ const processOptions = (inputOptions) => {
  
        options.minifyJS = async function (text, inline) {
          const start = text.match(/^\s*<!--.*/);
@@ -1088,7 +1150,7 @@ index c876d72..20f71a2 100644
  
          terserOptions.parse.bare_returns = inline;
  
-@@ -1223,7 +1883,27 @@ const processOptions = (inputOptions) => {
+@@ -1223,7 +1923,27 @@ const processOptions = (inputOptions) => {
  
        options.minifyURLs = function (text) {
          try {
@@ -1117,15 +1179,16 @@ index c876d72..20f71a2 100644
          } catch (err) {
            options.log(err);
            return text;
-@@ -1233,6 +1913,7 @@ const processOptions = (inputOptions) => {
+@@ -1233,6 +1953,8 @@ const processOptions = (inputOptions) => {
        options[key] = option;
      }
    });
++  options.minifiesJS = options.minifyJS !== identity;
 +  guardMinifiers(options);
    return options;
  };
  
-@@ -1267,6 +1948,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -1267,6 +1989,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
    async function scan(input) {
      let currentTag, currentType;
      const parser = new HTMLParser(input, {
@@ -1133,7 +1196,7 @@ index c876d72..20f71a2 100644
        start: function (tag, attrs) {
          if (attrChains) {
            if (!attrChains[tag]) {
-@@ -1331,12 +2013,37 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -1331,12 +2054,37 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
    }
  }
  
@@ -1171,7 +1234,7 @@ index c876d72..20f71a2 100644
    let charsPrevTag;
    let currentChars = '';
    let hasChars;
-@@ -1352,11 +2059,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1352,11 +2100,7 @@ async function minifyHTML(value, options, partialMarkup) {
    let uidAttr;
    let uidPattern;
  
@@ -1184,7 +1247,7 @@ index c876d72..20f71a2 100644
      if (!uidIgnore) {
        uidIgnore = uniqueId(value);
        const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
-@@ -1368,20 +2071,45 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1368,20 +2112,45 @@ async function minifyHTML(value, options, partialMarkup) {
        options.ignoreCustomComments.push(pattern);
      }
      const token = '<!--' + uidIgnore + ignoredMarkupChunks.length + '-->';
@@ -1234,7 +1297,7 @@ index c876d72..20f71a2 100644
  
          if (options.minifyCSS) {
            options.minifyCSS = (function (fn) {
-@@ -1415,6 +2143,10 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1415,6 +2184,10 @@ async function minifyHTML(value, options, partialMarkup) {
          if (options.minifyJS) {
            options.minifyJS = (function (fn) {
              return function (text, type) {
@@ -1245,7 +1308,7 @@ index c876d72..20f71a2 100644
                return fn(text.replace(uidPattern, function (match, prefix, index) {
                  const chunks = ignoredCustomMarkupChunks[+index];
                  return chunks[1] + uidAttr + index + uidAttr + chunks[2];
-@@ -1425,11 +2157,35 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1425,11 +2198,35 @@ async function minifyHTML(value, options, partialMarkup) {
        }
  
        const token = uidAttr + ignoredCustomMarkupChunks.length + uidAttr;
@@ -1282,7 +1345,7 @@ index c876d72..20f71a2 100644
    if ((options.sortAttributes && typeof options.sortAttributes !== 'function') ||
      (options.sortClassName && typeof options.sortClassName !== 'function')) {
      await createSortFns(value, options, uidIgnore, uidAttr);
-@@ -1449,6 +2205,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1449,6 +2246,7 @@ async function minifyHTML(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -1290,7 +1353,7 @@ index c876d72..20f71a2 100644
    }
  
    function removeEndTag() {
-@@ -1457,19 +2214,32 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1457,19 +2255,32 @@ async function minifyHTML(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -1330,7 +1393,7 @@ index c876d72..20f71a2 100644
    }
  
    // look for trailing whitespaces from previously processed text
-@@ -1492,9 +2262,22 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1492,9 +2303,22 @@ async function minifyHTML(value, options, partialMarkup) {
      customAttrAssign: options.customAttrAssign,
      customAttrSurround: options.customAttrSurround,
      html5: options.html5,
@@ -1355,7 +1418,7 @@ index c876d72..20f71a2 100644
          options = Object.create(options);
          options.caseSensitive = true;
          options.keepClosingSlash = true;
-@@ -1551,19 +2334,22 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1551,19 +2375,22 @@ async function minifyHTML(value, options, partialMarkup) {
  
        buffer.push(openTag);
  
@@ -1382,7 +1445,7 @@ index c876d72..20f71a2 100644
          buffer.push(' ');
          buffer.push.apply(buffer, parts);
        } else if (optional && optionalStartTags.has(tag)) {
-@@ -1579,7 +2365,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1579,7 +2406,7 @@ async function minifyHTML(value, options, partialMarkup) {
        }
      },
      end: function (tag, attrs, autoGenerated) {
@@ -1391,7 +1454,7 @@ index c876d72..20f71a2 100644
          options = Object.getPrototypeOf(options);
        }
        tag = options.name(tag);
-@@ -1643,8 +2429,12 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1643,8 +2470,12 @@ async function minifyHTML(value, options, partialMarkup) {
      chars: async function (text, prevTag, nextTag) {
        prevTag = prevTag === '' ? 'comment' : prevTag;
        nextTag = nextTag === '' ? 'comment' : nextTag;
@@ -1405,7 +1468,7 @@ index c876d72..20f71a2 100644
        }
        if (options.collapseWhitespace) {
          if (!stackNoTrimWhitespace.length) {
-@@ -1656,7 +2446,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1656,7 +2487,7 @@ async function minifyHTML(value, options, partialMarkup) {
                }
                if (buffer.length > 1 && (!prevComment || (!options.conservativeCollapse && / $/.test(currentChars)))) {
                  const charsIndex = buffer.length - 2;
@@ -1414,7 +1477,7 @@ index c876d72..20f71a2 100644
                    text = trailingSpaces + text;
                    return '';
                  });
-@@ -1690,7 +2480,12 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1690,7 +2521,12 @@ async function minifyHTML(value, options, partialMarkup) {
          }
        }
        if (options.processScripts && specialContentTags.has(currentTag)) {
@@ -1428,7 +1491,7 @@ index c876d72..20f71a2 100644
        }
        if (isExecutableScript(currentTag, currentAttrs)) {
          text = await options.minifyJS(text);
-@@ -1713,7 +2508,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1713,7 +2549,7 @@ async function minifyHTML(value, options, partialMarkup) {
          optionalEndTag = '';
        }
        charsPrevTag = /^\s*$/.test(text) ? prevTag : 'comment';
@@ -1437,7 +1500,7 @@ index c876d72..20f71a2 100644
          // Escape any `&` symbols that start either:
          // 1) a legacy named character reference (i.e. one that doesn't end with `;`)
          // 2) or any other character reference (i.e. one that does end with `;`)
-@@ -1736,7 +2531,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1736,7 +2572,7 @@ async function minifyHTML(value, options, partialMarkup) {
        const prefix = nonStandard ? '<!' : '<!--';
        const suffix = nonStandard ? '>' : '-->';
        if (isConditionalComment(text)) {
@@ -1446,7 +1509,7 @@ index c876d72..20f71a2 100644
        } else if (options.removeComments) {
          if (isIgnoredComment(text, options)) {
            text = '<!--' + text + '-->';
-@@ -1778,9 +2573,15 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1778,9 +2614,15 @@ async function minifyHTML(value, options, partialMarkup) {
      squashTrailingWhitespace('br');
    }
  
@@ -1464,7 +1527,7 @@ index c876d72..20f71a2 100644
          let chunk = ignoredCustomMarkupChunks[+index][0];
          if (options.collapseWhitespace) {
            if (prefix !== '\t') {
-@@ -1789,10 +2590,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1789,10 +2631,11 @@ async function minifyHTML(value, options, partialMarkup) {
            if (suffix !== '\t') {
              chunk += suffix;
            }
@@ -1477,7 +1540,7 @@ index c876d72..20f71a2 100644
          }
          return chunk;
        });
-@@ -1804,6 +2606,13 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1804,6 +2647,13 @@ async function minifyHTML(value, options, partialMarkup) {
        });
      }
      : identity);
@@ -1491,7 +1554,7 @@ index c876d72..20f71a2 100644
  }
  
  function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
-@@ -1828,6 +2637,10 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
+@@ -1828,6 +2678,10 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
        if (len > 0 && line.length > maxLineLength && !shouldKeepSameLine) {
          lines.push(line.slice(0, len));
          line = line.slice(len);
@@ -1503,7 +1566,6 @@ index c876d72..20f71a2 100644
          lines.push(line);
          line = '';
 diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
-index df6bee1..e6b4990 100644
 --- a/dist/htmlminifier.esm.bundle.js
 +++ b/dist/htmlminifier.esm.bundle.js
 @@ -55660,18 +55660,6 @@ async function minify$1(files, options, _fs_module) {
@@ -1762,13 +1824,13 @@ index df6bee1..e6b4990 100644
 +              if (toSource(conditional) !== conditional && !endsLast(toSource(conditional), reConditional)) {
 +                keepRest(html);
 +                continue;
-+              }
+               }
+-              html = html.substring(conditionalEnd + 2);
 +              if (/^<!\[CDATA\[/.test(html) || html.charAt(conditionalEnd - 1) !== ']') {
 +                keepAsWritten(conditional);
 +              } else if (handler.comment) {
 +                await handler.comment(html.substring(2, conditionalEnd), true /* non-standard */);
-               }
--              html = html.substring(conditionalEnd + 2);
++              }
 +              html = html.substring(conditionalEnd + 1);
                prevTag = '';
                continue;
@@ -2105,7 +2167,50 @@ index df6bee1..e6b4990 100644
      });
    }
  
-@@ -56424,17 +56737,17 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+@@ -56403,10 +56716,39 @@ function isSrcset(attrName, tag) {
+   return attrName === 'srcset' && srcsetTags.has(tag);
+ }
+ 
+-async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+-  if (isEventAttribute(attrName, options)) {
+-    attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
++// Ampersands that may start a character reference, also if a custom fragment follows its name
++const referenceAmpersands = /&(?=[#0-9a-zA-Z\s]|<!--)/g;
++
++// References that browsers read in attribute values without the semicolon
++const unterminatedReferences = /&(#[0-9]+|#[xX][0-9a-fA-F]+|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?![=0-9a-zA-Z]));?/g;
++
++function decodeEventHandler(value) {
++  return decodeHTMLStrict(value.replace(unterminatedReferences, '&$1;'));
++}
++
++function escapeEventHandler(value) {
++  return value && value.replace(referenceAmpersands, '&amp;');
++}
++
++async function minifyEventHandler(attrValue, options) {
++  if (options.decodeEntities || !options.minifiesJS) {
++    // With `decodeEntities`, the caller decodes and escapes the value
+     return options.minifyJS(attrValue, true);
++  }
++  // Keep handlers with references other than `&amp;`
++  const rest = attrValue.replace(/&amp;/g, ' ');
++  if (decodeEventHandler(rest) !== rest) {
++    return attrValue;
++  }
++  const code = attrValue.replace(/&amp;/g, '&');
++  const minified = await options.minifyJS(code, true);
++  return minified === code ? attrValue : escapeEventHandler(minified);
++}
++
++async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute) {
++  if (eventAttribute) {
++    attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
++    return minifyEventHandler(attrValue, options);
+   } else if (attrName === 'class') {
+     attrValue = trimWhitespace(attrValue);
+     if (options.sortClassName) {
+@@ -56424,17 +56766,17 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
      attrValue = trimWhitespace(attrValue);
      if (attrValue) {
        if (/;$/.test(attrValue) && !/&#?[0-9a-zA-Z]+;$/.test(attrValue)) {
@@ -2126,7 +2231,7 @@ index df6bee1..e6b4990 100644
        if (match) {
          url = url.slice(0, -match[0].length);
          const num = +match[1].slice(0, -1);
-@@ -56446,18 +56759,20 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+@@ -56446,18 +56788,20 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
        return options.minifyURLs(url) + descriptor;
      }).join(', ');
    } else if (isMetaViewport(tag, attrs) && attrName === 'content') {
@@ -2150,7 +2255,7 @@ index df6bee1..e6b4990 100644
    } else if (isMediaQuery(tag, attrs, attrName)) {
      attrValue = trimWhitespace(attrValue);
      return options.minifyCSS(attrValue, 'media');
-@@ -56511,25 +56826,39 @@ function unwrapCSS(text, type) {
+@@ -56511,25 +56855,39 @@ function unwrapCSS(text, type) {
        matches = text.match(/^\*\{([\s\S]*)\}$/);
        break;
      case 'media':
@@ -2195,36 +2300,50 @@ index df6bee1..e6b4990 100644
      }
    }
    return text;
-@@ -56689,6 +57018,8 @@ async function normalizeAttr(attr, attrs, tag, options) {
+@@ -56685,10 +57043,17 @@ function canTrimWhitespace(tag) {
+ async function normalizeAttr(attr, attrs, tag, options) {
+   const attrName = options.name(attr.name);
+   let attrValue = attr.value;
++  const eventAttribute = attrValue && isEventAttribute(attrName, options);
+ 
++  // Keep handlers in which a custom fragment may complete a character reference
++  if (eventAttribute && (options.decodeEntities || options.minifiesJS) && /&(?:amp;)?#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
++    return { attr: attr, name: attrName, value: attrValue };
++  }
    if (options.decodeEntities && attrValue) {
-     attrValue = decodeHTMLStrict(attrValue);
+-    attrValue = decodeHTMLStrict(attrValue);
++    attrValue = eventAttribute ? decodeEventHandler(attrValue) : decodeHTMLStrict(attrValue);
    }
 +  // Decoded template delimiters would turn into template code
 +  const keepsValue = Boolean(attrValue) && formsDelimiters(attr.value, attrValue, options);
  
    if ((options.removeRedundantAttributes &&
      isAttributeRedundant(tag, attrName, attrValue, attrs)) ||
-@@ -56699,7 +57030,9 @@ async function normalizeAttr(attr, attrs, tag, options) {
+@@ -56699,8 +57064,10 @@ async function normalizeAttr(attr, attrs, tag, options) {
      return;
    }
  
 -  if (attrValue) {
+-    attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
 +  if (keepsValue) {
 +    attrValue = attr.value;
 +  } else if (attrValue) {
-     attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
++    attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute);
    }
  
-@@ -56708,7 +57041,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   if (options.removeEmptyAttributes &&
+@@ -56708,8 +57075,8 @@ async function normalizeAttr(attr, attrs, tag, options) {
      return;
    }
  
 -  if (options.decodeEntities && attrValue) {
+-    attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
 +  if (options.decodeEntities && attrValue && !keepsValue) {
-     attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
++    attrValue = eventAttribute ? escapeEventHandler(attrValue) : attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
    }
  
-@@ -56719,7 +57052,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   return {
+@@ -56719,7 +57086,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
    };
  }
  
@@ -2233,7 +2352,7 @@ index df6bee1..e6b4990 100644
    const attrName = normalized.name;
    let attrValue = normalized.value;
    const attr = normalized.attr;
-@@ -56737,6 +57070,10 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
+@@ -56737,6 +57104,10 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
        } else {
          attrQuote = options.quoteCharacter === '\'' ? '\'' : '"';
        }
@@ -2244,7 +2363,7 @@ index df6bee1..e6b4990 100644
        if (attrQuote === '"') {
          attrValue = attrValue.replace(/"/g, '&#34;');
        } else {
-@@ -56775,6 +57112,329 @@ function identityAsync(value) {
+@@ -56775,6 +57146,335 @@ function identityAsync(value) {
    return Promise.resolve(value);
  }
  
@@ -2514,7 +2633,10 @@ index df6bee1..e6b4990 100644
 +// Keep text apart that would form template code now that what was in between is gone
 +function separateDelimiters(buffer, options, partialMarkup, restoreIgnore) {
 +  const junctions = [];
-+  let output = '';
++  const segments = [];
++  // The end of the text so far, and its length
++  let tail = '';
++  let length = 0;
 +  let last = -1;
 +  let afterTag = false;
 +  let inTag = false;
@@ -2533,16 +2655,19 @@ index df6bee1..e6b4990 100644
 +      inTag = !/>$/.test(raw);
 +    } else if (last !== -1 && !afterTag) {
 +      // Whitespace next to fragments may still be trimmed
-+      const forms = joinsDelimiter(output.slice(-4), segment.slice(0, 4)) || (options.trimCustomFragments &&
-+        joinsDelimiter(output.slice(-200).trim().slice(-4), segment.slice(0, 200).trim().slice(0, 4)));
-+      junctions.push({ last, i, index: output.length, inRawText: rawTextTag !== '', forms });
++      const forms = joinsDelimiter(tail.slice(-4), segment.slice(0, 4)) || (options.trimCustomFragments &&
++        joinsDelimiter(tail.trim().slice(-4), segment.slice(0, 200).trim().slice(0, 4)));
++      junctions.push({ last, i, index: length, inRawText: rawTextTag !== '', forms });
 +    }
 +    afterTag = isTag;
-+    output += segment;
++    segments.push(segment);
++    tail = (tail + segment.slice(-200)).slice(-200);
++    length += segment.length;
 +    last = i;
 +  });
 +
 +  // Anything custom fragments match by now has not been there before
++  const output = options.customFragments.length ? segments.join('') : '';
 +  options.customFragments.forEach(function (re) {
 +    let start = 0;
 +    output.replace(re, function (match) {
@@ -2574,7 +2699,7 @@ index df6bee1..e6b4990 100644
  const processOptions = (inputOptions) => {
    const options = {
      name: function (name) {
-@@ -56817,7 +57477,7 @@ const processOptions = (inputOptions) => {
+@@ -56817,7 +57517,7 @@ const processOptions = (inputOptions) => {
        const cleanCssOptions = typeof option === 'object' ? option : {};
  
        options.minifyCSS = async function (text, type) {
@@ -2583,7 +2708,7 @@ index df6bee1..e6b4990 100644
            return prefix + quote + options.minifyURLs(url) + quote + suffix;
          });
  
-@@ -56849,7 +57509,7 @@ const processOptions = (inputOptions) => {
+@@ -56849,7 +57549,7 @@ const processOptions = (inputOptions) => {
  
        options.minifyJS = async function (text, inline) {
          const start = text.match(/^\s*<!--.*/);
@@ -2592,7 +2717,7 @@ index df6bee1..e6b4990 100644
  
          terserOptions.parse.bare_returns = inline;
  
-@@ -56876,7 +57536,27 @@ const processOptions = (inputOptions) => {
+@@ -56876,7 +57576,27 @@ const processOptions = (inputOptions) => {
  
        options.minifyURLs = function (text) {
          try {
@@ -2621,15 +2746,16 @@ index df6bee1..e6b4990 100644
          } catch (err) {
            options.log(err);
            return text;
-@@ -56886,6 +57566,7 @@ const processOptions = (inputOptions) => {
+@@ -56886,6 +57606,8 @@ const processOptions = (inputOptions) => {
        options[key] = option;
      }
    });
++  options.minifiesJS = options.minifyJS !== identity;
 +  guardMinifiers(options);
    return options;
  };
  
-@@ -56920,6 +57601,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -56920,6 +57642,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
    async function scan(input) {
      let currentTag, currentType;
      const parser = new HTMLParser(input, {
@@ -2637,7 +2763,7 @@ index df6bee1..e6b4990 100644
        start: function (tag, attrs) {
          if (attrChains) {
            if (!attrChains[tag]) {
-@@ -56984,12 +57666,37 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -56984,12 +57707,37 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
    }
  }
  
@@ -2675,7 +2801,7 @@ index df6bee1..e6b4990 100644
    let charsPrevTag;
    let currentChars = '';
    let hasChars;
-@@ -57005,11 +57712,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57005,11 +57753,7 @@ async function minifyHTML(value, options, partialMarkup) {
    let uidAttr;
    let uidPattern;
  
@@ -2688,7 +2814,7 @@ index df6bee1..e6b4990 100644
      if (!uidIgnore) {
        uidIgnore = uniqueId(value);
        const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
-@@ -57021,20 +57724,45 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57021,20 +57765,45 @@ async function minifyHTML(value, options, partialMarkup) {
        options.ignoreCustomComments.push(pattern);
      }
      const token = '<!--' + uidIgnore + ignoredMarkupChunks.length + '-->';
@@ -2738,7 +2864,7 @@ index df6bee1..e6b4990 100644
  
          if (options.minifyCSS) {
            options.minifyCSS = (function (fn) {
-@@ -57068,6 +57796,10 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57068,6 +57837,10 @@ async function minifyHTML(value, options, partialMarkup) {
          if (options.minifyJS) {
            options.minifyJS = (function (fn) {
              return function (text, type) {
@@ -2749,7 +2875,7 @@ index df6bee1..e6b4990 100644
                return fn(text.replace(uidPattern, function (match, prefix, index) {
                  const chunks = ignoredCustomMarkupChunks[+index];
                  return chunks[1] + uidAttr + index + uidAttr + chunks[2];
-@@ -57078,11 +57810,35 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57078,11 +57851,35 @@ async function minifyHTML(value, options, partialMarkup) {
        }
  
        const token = uidAttr + ignoredCustomMarkupChunks.length + uidAttr;
@@ -2786,7 +2912,7 @@ index df6bee1..e6b4990 100644
    if ((options.sortAttributes && typeof options.sortAttributes !== 'function') ||
      (options.sortClassName && typeof options.sortClassName !== 'function')) {
      await createSortFns(value, options, uidIgnore, uidAttr);
-@@ -57102,6 +57858,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57102,6 +57899,7 @@ async function minifyHTML(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -2794,7 +2920,7 @@ index df6bee1..e6b4990 100644
    }
  
    function removeEndTag() {
-@@ -57110,19 +57867,32 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57110,19 +57908,32 @@ async function minifyHTML(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -2834,7 +2960,7 @@ index df6bee1..e6b4990 100644
    }
  
    // look for trailing whitespaces from previously processed text
-@@ -57145,9 +57915,22 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57145,9 +57956,22 @@ async function minifyHTML(value, options, partialMarkup) {
      customAttrAssign: options.customAttrAssign,
      customAttrSurround: options.customAttrSurround,
      html5: options.html5,
@@ -2859,7 +2985,7 @@ index df6bee1..e6b4990 100644
          options = Object.create(options);
          options.caseSensitive = true;
          options.keepClosingSlash = true;
-@@ -57204,19 +57987,22 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57204,19 +58028,22 @@ async function minifyHTML(value, options, partialMarkup) {
  
        buffer.push(openTag);
  
@@ -2886,7 +3012,7 @@ index df6bee1..e6b4990 100644
          buffer.push(' ');
          buffer.push.apply(buffer, parts);
        } else if (optional && optionalStartTags.has(tag)) {
-@@ -57232,7 +58018,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57232,7 +58059,7 @@ async function minifyHTML(value, options, partialMarkup) {
        }
      },
      end: function (tag, attrs, autoGenerated) {
@@ -2895,7 +3021,7 @@ index df6bee1..e6b4990 100644
          options = Object.getPrototypeOf(options);
        }
        tag = options.name(tag);
-@@ -57296,8 +58082,12 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57296,8 +58123,12 @@ async function minifyHTML(value, options, partialMarkup) {
      chars: async function (text, prevTag, nextTag) {
        prevTag = prevTag === '' ? 'comment' : prevTag;
        nextTag = nextTag === '' ? 'comment' : nextTag;
@@ -2909,7 +3035,7 @@ index df6bee1..e6b4990 100644
        }
        if (options.collapseWhitespace) {
          if (!stackNoTrimWhitespace.length) {
-@@ -57309,7 +58099,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57309,7 +58140,7 @@ async function minifyHTML(value, options, partialMarkup) {
                }
                if (buffer.length > 1 && (!prevComment || (!options.conservativeCollapse && / $/.test(currentChars)))) {
                  const charsIndex = buffer.length - 2;
@@ -2918,7 +3044,7 @@ index df6bee1..e6b4990 100644
                    text = trailingSpaces + text;
                    return '';
                  });
-@@ -57343,7 +58133,12 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57343,7 +58174,12 @@ async function minifyHTML(value, options, partialMarkup) {
          }
        }
        if (options.processScripts && specialContentTags.has(currentTag)) {
@@ -2932,7 +3058,7 @@ index df6bee1..e6b4990 100644
        }
        if (isExecutableScript(currentTag, currentAttrs)) {
          text = await options.minifyJS(text);
-@@ -57366,7 +58161,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57366,7 +58202,7 @@ async function minifyHTML(value, options, partialMarkup) {
          optionalEndTag = '';
        }
        charsPrevTag = /^\s*$/.test(text) ? prevTag : 'comment';
@@ -2941,7 +3067,7 @@ index df6bee1..e6b4990 100644
          // Escape any `&` symbols that start either:
          // 1) a legacy named character reference (i.e. one that doesn't end with `;`)
          // 2) or any other character reference (i.e. one that does end with `;`)
-@@ -57389,7 +58184,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57389,7 +58225,7 @@ async function minifyHTML(value, options, partialMarkup) {
        const prefix = nonStandard ? '<!' : '<!--';
        const suffix = nonStandard ? '>' : '-->';
        if (isConditionalComment(text)) {
@@ -2950,7 +3076,7 @@ index df6bee1..e6b4990 100644
        } else if (options.removeComments) {
          if (isIgnoredComment(text, options)) {
            text = '<!--' + text + '-->';
-@@ -57431,9 +58226,15 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57431,9 +58267,15 @@ async function minifyHTML(value, options, partialMarkup) {
      squashTrailingWhitespace('br');
    }
  
@@ -2968,7 +3094,7 @@ index df6bee1..e6b4990 100644
          let chunk = ignoredCustomMarkupChunks[+index][0];
          if (options.collapseWhitespace) {
            if (prefix !== '\t') {
-@@ -57442,10 +58243,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57442,10 +58284,11 @@ async function minifyHTML(value, options, partialMarkup) {
            if (suffix !== '\t') {
              chunk += suffix;
            }
@@ -2981,7 +3107,7 @@ index df6bee1..e6b4990 100644
          }
          return chunk;
        });
-@@ -57457,6 +58259,13 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57457,6 +58300,13 @@ async function minifyHTML(value, options, partialMarkup) {
        });
      }
      : identity);
@@ -2995,7 +3121,7 @@ index df6bee1..e6b4990 100644
  }
  
  function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
-@@ -57481,6 +58290,10 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
+@@ -57481,6 +58331,10 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
        if (len > 0 && line.length > maxLineLength && !shouldKeepSameLine) {
          lines.push(line.slice(0, len));
          line = line.slice(len);
@@ -3007,7 +3133,6 @@ index df6bee1..e6b4990 100644
          lines.push(line);
          line = '';
 diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
-index bfba9df..c6f6127 100644
 --- a/dist/htmlminifier.umd.bundle.js
 +++ b/dist/htmlminifier.umd.bundle.js
 @@ -55666,18 +55666,6 @@
@@ -3266,13 +3391,13 @@ index bfba9df..c6f6127 100644
 +	              if (toSource(conditional) !== conditional && !endsLast(toSource(conditional), reConditional)) {
 +	                keepRest(html);
 +	                continue;
-+	              }
+ 	              }
+-	              html = html.substring(conditionalEnd + 2);
 +	              if (/^<!\[CDATA\[/.test(html) || html.charAt(conditionalEnd - 1) !== ']') {
 +	                keepAsWritten(conditional);
 +	              } else if (handler.comment) {
 +	                await handler.comment(html.substring(2, conditionalEnd), true /* non-standard */);
- 	              }
--	              html = html.substring(conditionalEnd + 2);
++	              }
 +	              html = html.substring(conditionalEnd + 1);
  	              prevTag = '';
  	              continue;
@@ -3609,7 +3734,50 @@ index bfba9df..c6f6127 100644
  	    });
  	  }
  
-@@ -56430,17 +56743,17 @@
+@@ -56409,10 +56722,39 @@
+ 	  return attrName === 'srcset' && srcsetTags.has(tag);
+ 	}
+ 
+-	async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+-	  if (isEventAttribute(attrName, options)) {
+-	    attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
++	// Ampersands that may start a character reference, also if a custom fragment follows its name
++	const referenceAmpersands = /&(?=[#0-9a-zA-Z\s]|<!--)/g;
++
++	// References that browsers read in attribute values without the semicolon
++	const unterminatedReferences = /&(#[0-9]+|#[xX][0-9a-fA-F]+|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?![=0-9a-zA-Z]));?/g;
++
++	function decodeEventHandler(value) {
++	  return decodeHTMLStrict(value.replace(unterminatedReferences, '&$1;'));
++	}
++
++	function escapeEventHandler(value) {
++	  return value && value.replace(referenceAmpersands, '&amp;');
++	}
++
++	async function minifyEventHandler(attrValue, options) {
++	  if (options.decodeEntities || !options.minifiesJS) {
++	    // With `decodeEntities`, the caller decodes and escapes the value
+ 	    return options.minifyJS(attrValue, true);
++	  }
++	  // Keep handlers with references other than `&amp;`
++	  const rest = attrValue.replace(/&amp;/g, ' ');
++	  if (decodeEventHandler(rest) !== rest) {
++	    return attrValue;
++	  }
++	  const code = attrValue.replace(/&amp;/g, '&');
++	  const minified = await options.minifyJS(code, true);
++	  return minified === code ? attrValue : escapeEventHandler(minified);
++	}
++
++	async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute) {
++	  if (eventAttribute) {
++	    attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
++	    return minifyEventHandler(attrValue, options);
+ 	  } else if (attrName === 'class') {
+ 	    attrValue = trimWhitespace(attrValue);
+ 	    if (options.sortClassName) {
+@@ -56430,17 +56772,17 @@
  	    attrValue = trimWhitespace(attrValue);
  	    if (attrValue) {
  	      if (/;$/.test(attrValue) && !/&#?[0-9a-zA-Z]+;$/.test(attrValue)) {
@@ -3630,7 +3798,7 @@ index bfba9df..c6f6127 100644
  	      if (match) {
  	        url = url.slice(0, -match[0].length);
  	        const num = +match[1].slice(0, -1);
-@@ -56452,18 +56765,20 @@
+@@ -56452,18 +56794,20 @@
  	      return options.minifyURLs(url) + descriptor;
  	    }).join(', ');
  	  } else if (isMetaViewport(tag, attrs) && attrName === 'content') {
@@ -3654,7 +3822,7 @@ index bfba9df..c6f6127 100644
  	  } else if (isMediaQuery(tag, attrs, attrName)) {
  	    attrValue = trimWhitespace(attrValue);
  	    return options.minifyCSS(attrValue, 'media');
-@@ -56517,25 +56832,39 @@
+@@ -56517,25 +56861,39 @@
  	      matches = text.match(/^\*\{([\s\S]*)\}$/);
  	      break;
  	    case 'media':
@@ -3699,36 +3867,50 @@ index bfba9df..c6f6127 100644
  	    }
  	  }
  	  return text;
-@@ -56695,6 +57024,8 @@
+@@ -56691,10 +57049,17 @@
+ 	async function normalizeAttr(attr, attrs, tag, options) {
+ 	  const attrName = options.name(attr.name);
+ 	  let attrValue = attr.value;
++	  const eventAttribute = attrValue && isEventAttribute(attrName, options);
+ 
++	  // Keep handlers in which a custom fragment may complete a character reference
++	  if (eventAttribute && (options.decodeEntities || options.minifiesJS) && /&(?:amp;)?#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
++	    return { attr: attr, name: attrName, value: attrValue };
++	  }
  	  if (options.decodeEntities && attrValue) {
- 	    attrValue = decodeHTMLStrict(attrValue);
+-	    attrValue = decodeHTMLStrict(attrValue);
++	    attrValue = eventAttribute ? decodeEventHandler(attrValue) : decodeHTMLStrict(attrValue);
  	  }
 +	  // Decoded template delimiters would turn into template code
 +	  const keepsValue = Boolean(attrValue) && formsDelimiters(attr.value, attrValue, options);
  
  	  if ((options.removeRedundantAttributes &&
  	    isAttributeRedundant(tag, attrName, attrValue, attrs)) ||
-@@ -56705,7 +57036,9 @@
+@@ -56705,8 +57070,10 @@
  	    return;
  	  }
  
 -	  if (attrValue) {
+-	    attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
 +	  if (keepsValue) {
 +	    attrValue = attr.value;
 +	  } else if (attrValue) {
- 	    attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
++	    attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute);
  	  }
  
-@@ -56714,7 +57047,7 @@
+ 	  if (options.removeEmptyAttributes &&
+@@ -56714,8 +57081,8 @@
  	    return;
  	  }
  
 -	  if (options.decodeEntities && attrValue) {
+-	    attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
 +	  if (options.decodeEntities && attrValue && !keepsValue) {
- 	    attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
++	    attrValue = eventAttribute ? escapeEventHandler(attrValue) : attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
  	  }
  
-@@ -56725,7 +57058,7 @@
+ 	  return {
+@@ -56725,7 +57092,7 @@
  	  };
  	}
  
@@ -3737,7 +3919,7 @@ index bfba9df..c6f6127 100644
  	  const attrName = normalized.name;
  	  let attrValue = normalized.value;
  	  const attr = normalized.attr;
-@@ -56743,6 +57076,10 @@
+@@ -56743,6 +57110,10 @@
  	      } else {
  	        attrQuote = options.quoteCharacter === '\'' ? '\'' : '"';
  	      }
@@ -3748,7 +3930,7 @@ index bfba9df..c6f6127 100644
  	      if (attrQuote === '"') {
  	        attrValue = attrValue.replace(/"/g, '&#34;');
  	      } else {
-@@ -56781,6 +57118,329 @@
+@@ -56781,6 +57152,335 @@
  	  return Promise.resolve(value);
  	}
  
@@ -4018,7 +4200,10 @@ index bfba9df..c6f6127 100644
 +	// Keep text apart that would form template code now that what was in between is gone
 +	function separateDelimiters(buffer, options, partialMarkup, restoreIgnore) {
 +	  const junctions = [];
-+	  let output = '';
++	  const segments = [];
++	  // The end of the text so far, and its length
++	  let tail = '';
++	  let length = 0;
 +	  let last = -1;
 +	  let afterTag = false;
 +	  let inTag = false;
@@ -4037,16 +4222,19 @@ index bfba9df..c6f6127 100644
 +	      inTag = !/>$/.test(raw);
 +	    } else if (last !== -1 && !afterTag) {
 +	      // Whitespace next to fragments may still be trimmed
-+	      const forms = joinsDelimiter(output.slice(-4), segment.slice(0, 4)) || (options.trimCustomFragments &&
-+	        joinsDelimiter(output.slice(-200).trim().slice(-4), segment.slice(0, 200).trim().slice(0, 4)));
-+	      junctions.push({ last, i, index: output.length, inRawText: rawTextTag !== '', forms });
++	      const forms = joinsDelimiter(tail.slice(-4), segment.slice(0, 4)) || (options.trimCustomFragments &&
++	        joinsDelimiter(tail.trim().slice(-4), segment.slice(0, 200).trim().slice(0, 4)));
++	      junctions.push({ last, i, index: length, inRawText: rawTextTag !== '', forms });
 +	    }
 +	    afterTag = isTag;
-+	    output += segment;
++	    segments.push(segment);
++	    tail = (tail + segment.slice(-200)).slice(-200);
++	    length += segment.length;
 +	    last = i;
 +	  });
 +
 +	  // Anything custom fragments match by now has not been there before
++	  const output = options.customFragments.length ? segments.join('') : '';
 +	  options.customFragments.forEach(function (re) {
 +	    let start = 0;
 +	    output.replace(re, function (match) {
@@ -4078,7 +4266,7 @@ index bfba9df..c6f6127 100644
  	const processOptions = (inputOptions) => {
  	  const options = {
  	    name: function (name) {
-@@ -56823,7 +57483,7 @@
+@@ -56823,7 +57523,7 @@
  	      const cleanCssOptions = typeof option === 'object' ? option : {};
  
  	      options.minifyCSS = async function (text, type) {
@@ -4087,7 +4275,7 @@ index bfba9df..c6f6127 100644
  	          return prefix + quote + options.minifyURLs(url) + quote + suffix;
  	        });
  
-@@ -56855,7 +57515,7 @@
+@@ -56855,7 +57555,7 @@
  
  	      options.minifyJS = async function (text, inline) {
  	        const start = text.match(/^\s*<!--.*/);
@@ -4096,7 +4284,7 @@ index bfba9df..c6f6127 100644
  
  	        terserOptions.parse.bare_returns = inline;
  
-@@ -56882,7 +57542,27 @@
+@@ -56882,7 +57582,27 @@
  
  	      options.minifyURLs = function (text) {
  	        try {
@@ -4125,15 +4313,16 @@ index bfba9df..c6f6127 100644
  	        } catch (err) {
  	          options.log(err);
  	          return text;
-@@ -56892,6 +57572,7 @@
+@@ -56892,6 +57612,8 @@
  	      options[key] = option;
  	    }
  	  });
++	  options.minifiesJS = options.minifyJS !== identity;
 +	  guardMinifiers(options);
  	  return options;
  	};
  
-@@ -56926,6 +57607,7 @@
+@@ -56926,6 +57648,7 @@
  	  async function scan(input) {
  	    let currentTag, currentType;
  	    const parser = new HTMLParser(input, {
@@ -4141,7 +4330,7 @@ index bfba9df..c6f6127 100644
  	      start: function (tag, attrs) {
  	        if (attrChains) {
  	          if (!attrChains[tag]) {
-@@ -56990,12 +57672,37 @@
+@@ -56990,12 +57713,37 @@
  	  }
  	}
  
@@ -4179,7 +4368,7 @@ index bfba9df..c6f6127 100644
  	  let charsPrevTag;
  	  let currentChars = '';
  	  let hasChars;
-@@ -57011,11 +57718,7 @@
+@@ -57011,11 +57759,7 @@
  	  let uidAttr;
  	  let uidPattern;
  
@@ -4192,7 +4381,7 @@ index bfba9df..c6f6127 100644
  	    if (!uidIgnore) {
  	      uidIgnore = uniqueId(value);
  	      const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
-@@ -57027,20 +57730,45 @@
+@@ -57027,20 +57771,45 @@
  	      options.ignoreCustomComments.push(pattern);
  	    }
  	    const token = '<!--' + uidIgnore + ignoredMarkupChunks.length + '-->';
@@ -4242,7 +4431,7 @@ index bfba9df..c6f6127 100644
  
  	        if (options.minifyCSS) {
  	          options.minifyCSS = (function (fn) {
-@@ -57074,6 +57802,10 @@
+@@ -57074,6 +57843,10 @@
  	        if (options.minifyJS) {
  	          options.minifyJS = (function (fn) {
  	            return function (text, type) {
@@ -4253,7 +4442,7 @@ index bfba9df..c6f6127 100644
  	              return fn(text.replace(uidPattern, function (match, prefix, index) {
  	                const chunks = ignoredCustomMarkupChunks[+index];
  	                return chunks[1] + uidAttr + index + uidAttr + chunks[2];
-@@ -57084,11 +57816,35 @@
+@@ -57084,11 +57857,35 @@
  	      }
  
  	      const token = uidAttr + ignoredCustomMarkupChunks.length + uidAttr;
@@ -4290,7 +4479,7 @@ index bfba9df..c6f6127 100644
  	  if ((options.sortAttributes && typeof options.sortAttributes !== 'function') ||
  	    (options.sortClassName && typeof options.sortClassName !== 'function')) {
  	    await createSortFns(value, options, uidIgnore, uidAttr);
-@@ -57108,6 +57864,7 @@
+@@ -57108,6 +57905,7 @@
  	      index--;
  	    }
  	    buffer.length = Math.max(0, index);
@@ -4298,7 +4487,7 @@ index bfba9df..c6f6127 100644
  	  }
  
  	  function removeEndTag() {
-@@ -57116,19 +57873,32 @@
+@@ -57116,19 +57914,32 @@
  	      index--;
  	    }
  	    buffer.length = Math.max(0, index);
@@ -4338,7 +4527,7 @@ index bfba9df..c6f6127 100644
  	  }
  
  	  // look for trailing whitespaces from previously processed text
-@@ -57151,9 +57921,22 @@
+@@ -57151,9 +57962,22 @@
  	    customAttrAssign: options.customAttrAssign,
  	    customAttrSurround: options.customAttrSurround,
  	    html5: options.html5,
@@ -4363,7 +4552,7 @@ index bfba9df..c6f6127 100644
  	        options = Object.create(options);
  	        options.caseSensitive = true;
  	        options.keepClosingSlash = true;
-@@ -57210,19 +57993,22 @@
+@@ -57210,19 +58034,22 @@
  
  	      buffer.push(openTag);
  
@@ -4390,7 +4579,7 @@ index bfba9df..c6f6127 100644
  	        buffer.push(' ');
  	        buffer.push.apply(buffer, parts);
  	      } else if (optional && optionalStartTags.has(tag)) {
-@@ -57238,7 +58024,7 @@
+@@ -57238,7 +58065,7 @@
  	      }
  	    },
  	    end: function (tag, attrs, autoGenerated) {
@@ -4399,7 +4588,7 @@ index bfba9df..c6f6127 100644
  	        options = Object.getPrototypeOf(options);
  	      }
  	      tag = options.name(tag);
-@@ -57302,8 +58088,12 @@
+@@ -57302,8 +58129,12 @@
  	    chars: async function (text, prevTag, nextTag) {
  	      prevTag = prevTag === '' ? 'comment' : prevTag;
  	      nextTag = nextTag === '' ? 'comment' : nextTag;
@@ -4413,7 +4602,7 @@ index bfba9df..c6f6127 100644
  	      }
  	      if (options.collapseWhitespace) {
  	        if (!stackNoTrimWhitespace.length) {
-@@ -57315,7 +58105,7 @@
+@@ -57315,7 +58146,7 @@
  	              }
  	              if (buffer.length > 1 && (!prevComment || (!options.conservativeCollapse && / $/.test(currentChars)))) {
  	                const charsIndex = buffer.length - 2;
@@ -4422,7 +4611,7 @@ index bfba9df..c6f6127 100644
  	                  text = trailingSpaces + text;
  	                  return '';
  	                });
-@@ -57349,7 +58139,12 @@
+@@ -57349,7 +58180,12 @@
  	        }
  	      }
  	      if (options.processScripts && specialContentTags.has(currentTag)) {
@@ -4436,7 +4625,7 @@ index bfba9df..c6f6127 100644
  	      }
  	      if (isExecutableScript(currentTag, currentAttrs)) {
  	        text = await options.minifyJS(text);
-@@ -57372,7 +58167,7 @@
+@@ -57372,7 +58208,7 @@
  	        optionalEndTag = '';
  	      }
  	      charsPrevTag = /^\s*$/.test(text) ? prevTag : 'comment';
@@ -4445,7 +4634,7 @@ index bfba9df..c6f6127 100644
  	        // Escape any `&` symbols that start either:
  	        // 1) a legacy named character reference (i.e. one that doesn't end with `;`)
  	        // 2) or any other character reference (i.e. one that does end with `;`)
-@@ -57395,7 +58190,7 @@
+@@ -57395,7 +58231,7 @@
  	      const prefix = nonStandard ? '<!' : '<!--';
  	      const suffix = nonStandard ? '>' : '-->';
  	      if (isConditionalComment(text)) {
@@ -4454,7 +4643,7 @@ index bfba9df..c6f6127 100644
  	      } else if (options.removeComments) {
  	        if (isIgnoredComment(text, options)) {
  	          text = '<!--' + text + '-->';
-@@ -57437,9 +58232,15 @@
+@@ -57437,9 +58273,15 @@
  	    squashTrailingWhitespace('br');
  	  }
  
@@ -4472,7 +4661,7 @@ index bfba9df..c6f6127 100644
  	        let chunk = ignoredCustomMarkupChunks[+index][0];
  	        if (options.collapseWhitespace) {
  	          if (prefix !== '\t') {
-@@ -57448,10 +58249,11 @@
+@@ -57448,10 +58290,11 @@
  	          if (suffix !== '\t') {
  	            chunk += suffix;
  	          }
@@ -4485,7 +4674,7 @@ index bfba9df..c6f6127 100644
  	        }
  	        return chunk;
  	      });
-@@ -57463,6 +58265,13 @@
+@@ -57463,6 +58306,13 @@
  	      });
  	    }
  	    : identity);
@@ -4499,7 +4688,7 @@ index bfba9df..c6f6127 100644
  	}
  
  	function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
-@@ -57487,6 +58296,10 @@
+@@ -57487,6 +58337,10 @@
  	      if (len > 0 && line.length > maxLineLength && !shouldKeepSameLine) {
  	        lines.push(line.slice(0, len));
  	        line = line.slice(len);
@@ -4510,16 +4699,13 @@ index bfba9df..c6f6127 100644
  	      } else if (end >= 0) {
  	        lines.push(line);
  	        line = '';
-@@ -57516,5 +58329,4 @@
+@@ -57516,5 +58370,4 @@
  	exports.minify = minify;
  
  	Object.defineProperty(exports, '__esModule', { value: true });
 -
  }));
-diff --git a/dist/htmlminifier.umd.bundle.min.js b/dist/htmlminifier.umd.bundle.min.js
-deleted file mode 100644
 diff --git a/src/htmlminifier.js b/src/htmlminifier.js
-index 6c2d6dd..f628e5c 100644
 --- a/src/htmlminifier.js
 +++ b/src/htmlminifier.js
 @@ -7,14 +7,90 @@ import { HTMLParser, endTag } from './htmlparser.js';
@@ -4646,7 +4832,50 @@ index 6c2d6dd..f628e5c 100644
      });
    }
  
-@@ -283,17 +359,17 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+@@ -262,10 +338,39 @@ function isSrcset(attrName, tag) {
+   return attrName === 'srcset' && srcsetTags.has(tag);
+ }
+ 
+-async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+-  if (isEventAttribute(attrName, options)) {
+-    attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
++// Ampersands that may start a character reference, also if a custom fragment follows its name
++const referenceAmpersands = /&(?=[#0-9a-zA-Z\s]|<!--)/g;
++
++// References that browsers read in attribute values without the semicolon
++const unterminatedReferences = /&(#[0-9]+|#[xX][0-9a-fA-F]+|(?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?![=0-9a-zA-Z]));?/g;
++
++function decodeEventHandler(value) {
++  return decodeHTMLStrict(value.replace(unterminatedReferences, '&$1;'));
++}
++
++function escapeEventHandler(value) {
++  return value && value.replace(referenceAmpersands, '&amp;');
++}
++
++async function minifyEventHandler(attrValue, options) {
++  if (options.decodeEntities || !options.minifiesJS) {
++    // With `decodeEntities`, the caller decodes and escapes the value
+     return options.minifyJS(attrValue, true);
++  }
++  // Keep handlers with references other than `&amp;`
++  const rest = attrValue.replace(/&amp;/g, ' ');
++  if (decodeEventHandler(rest) !== rest) {
++    return attrValue;
++  }
++  const code = attrValue.replace(/&amp;/g, '&');
++  const minified = await options.minifyJS(code, true);
++  return minified === code ? attrValue : escapeEventHandler(minified);
++}
++
++async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute) {
++  if (eventAttribute) {
++    attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
++    return minifyEventHandler(attrValue, options);
+   } else if (attrName === 'class') {
+     attrValue = trimWhitespace(attrValue);
+     if (options.sortClassName) {
+@@ -283,17 +388,17 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
      attrValue = trimWhitespace(attrValue);
      if (attrValue) {
        if (/;$/.test(attrValue) && !/&#?[0-9a-zA-Z]+;$/.test(attrValue)) {
@@ -4667,7 +4896,7 @@ index 6c2d6dd..f628e5c 100644
        if (match) {
          url = url.slice(0, -match[0].length);
          const num = +match[1].slice(0, -1);
-@@ -305,18 +381,20 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+@@ -305,18 +410,20 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
        return options.minifyURLs(url) + descriptor;
      }).join(', ');
    } else if (isMetaViewport(tag, attrs) && attrName === 'content') {
@@ -4691,7 +4920,7 @@ index 6c2d6dd..f628e5c 100644
    } else if (isMediaQuery(tag, attrs, attrName)) {
      attrValue = trimWhitespace(attrValue);
      return options.minifyCSS(attrValue, 'media');
-@@ -370,25 +448,39 @@ function unwrapCSS(text, type) {
+@@ -370,25 +477,39 @@ function unwrapCSS(text, type) {
        matches = text.match(/^\*\{([\s\S]*)\}$/);
        break;
      case 'media':
@@ -4736,36 +4965,50 @@ index 6c2d6dd..f628e5c 100644
      }
    }
    return text;
-@@ -548,6 +640,8 @@ async function normalizeAttr(attr, attrs, tag, options) {
+@@ -544,10 +665,17 @@ function canTrimWhitespace(tag) {
+ async function normalizeAttr(attr, attrs, tag, options) {
+   const attrName = options.name(attr.name);
+   let attrValue = attr.value;
++  const eventAttribute = attrValue && isEventAttribute(attrName, options);
+ 
++  // Keep handlers in which a custom fragment may complete a character reference
++  if (eventAttribute && (options.decodeEntities || options.minifiesJS) && /&(?:amp;)?#?[0-9a-zA-Z]*(?:\t|<!--)/.test(attrValue)) {
++    return { attr: attr, name: attrName, value: attrValue };
++  }
    if (options.decodeEntities && attrValue) {
-     attrValue = decodeHTMLStrict(attrValue);
+-    attrValue = decodeHTMLStrict(attrValue);
++    attrValue = eventAttribute ? decodeEventHandler(attrValue) : decodeHTMLStrict(attrValue);
    }
 +  // Decoded template delimiters would turn into template code
 +  const keepsValue = Boolean(attrValue) && formsDelimiters(attr.value, attrValue, options);
  
    if ((options.removeRedundantAttributes &&
      isAttributeRedundant(tag, attrName, attrValue, attrs)) ||
-@@ -558,7 +652,9 @@ async function normalizeAttr(attr, attrs, tag, options) {
+@@ -558,8 +686,10 @@ async function normalizeAttr(attr, attrs, tag, options) {
      return;
    }
  
 -  if (attrValue) {
+-    attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
 +  if (keepsValue) {
 +    attrValue = attr.value;
 +  } else if (attrValue) {
-     attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
++    attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs, eventAttribute);
    }
  
-@@ -567,7 +663,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   if (options.removeEmptyAttributes &&
+@@ -567,8 +697,8 @@ async function normalizeAttr(attr, attrs, tag, options) {
      return;
    }
  
 -  if (options.decodeEntities && attrValue) {
+-    attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
 +  if (options.decodeEntities && attrValue && !keepsValue) {
-     attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
++    attrValue = eventAttribute ? escapeEventHandler(attrValue) : attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
    }
  
-@@ -578,7 +674,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
+   return {
+@@ -578,7 +708,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
    };
  }
  
@@ -4774,7 +5017,7 @@ index 6c2d6dd..f628e5c 100644
    const attrName = normalized.name;
    let attrValue = normalized.value;
    const attr = normalized.attr;
-@@ -596,6 +692,10 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
+@@ -596,6 +726,10 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
        } else {
          attrQuote = options.quoteCharacter === '\'' ? '\'' : '"';
        }
@@ -4785,7 +5028,7 @@ index 6c2d6dd..f628e5c 100644
        if (attrQuote === '"') {
          attrValue = attrValue.replace(/"/g, '&#34;');
        } else {
-@@ -634,6 +734,329 @@ function identityAsync(value) {
+@@ -634,6 +768,335 @@ function identityAsync(value) {
    return Promise.resolve(value);
  }
  
@@ -5055,7 +5298,10 @@ index 6c2d6dd..f628e5c 100644
 +// Keep text apart that would form template code now that what was in between is gone
 +function separateDelimiters(buffer, options, partialMarkup, restoreIgnore) {
 +  const junctions = [];
-+  let output = '';
++  const segments = [];
++  // The end of the text so far, and its length
++  let tail = '';
++  let length = 0;
 +  let last = -1;
 +  let afterTag = false;
 +  let inTag = false;
@@ -5074,16 +5320,19 @@ index 6c2d6dd..f628e5c 100644
 +      inTag = !/>$/.test(raw);
 +    } else if (last !== -1 && !afterTag) {
 +      // Whitespace next to fragments may still be trimmed
-+      const forms = joinsDelimiter(output.slice(-4), segment.slice(0, 4)) || (options.trimCustomFragments &&
-+        joinsDelimiter(output.slice(-200).trim().slice(-4), segment.slice(0, 200).trim().slice(0, 4)));
-+      junctions.push({ last, i, index: output.length, inRawText: rawTextTag !== '', forms });
++      const forms = joinsDelimiter(tail.slice(-4), segment.slice(0, 4)) || (options.trimCustomFragments &&
++        joinsDelimiter(tail.trim().slice(-4), segment.slice(0, 200).trim().slice(0, 4)));
++      junctions.push({ last, i, index: length, inRawText: rawTextTag !== '', forms });
 +    }
 +    afterTag = isTag;
-+    output += segment;
++    segments.push(segment);
++    tail = (tail + segment.slice(-200)).slice(-200);
++    length += segment.length;
 +    last = i;
 +  });
 +
 +  // Anything custom fragments match by now has not been there before
++  const output = options.customFragments.length ? segments.join('') : '';
 +  options.customFragments.forEach(function (re) {
 +    let start = 0;
 +    output.replace(re, function (match) {
@@ -5115,7 +5364,7 @@ index 6c2d6dd..f628e5c 100644
  const processOptions = (inputOptions) => {
    const options = {
      name: function (name) {
-@@ -676,7 +1099,7 @@ const processOptions = (inputOptions) => {
+@@ -676,7 +1139,7 @@ const processOptions = (inputOptions) => {
        const cleanCssOptions = typeof option === 'object' ? option : {};
  
        options.minifyCSS = async function (text, type) {
@@ -5124,7 +5373,7 @@ index 6c2d6dd..f628e5c 100644
            return prefix + quote + options.minifyURLs(url) + quote + suffix;
          });
  
-@@ -708,7 +1131,7 @@ const processOptions = (inputOptions) => {
+@@ -708,7 +1171,7 @@ const processOptions = (inputOptions) => {
  
        options.minifyJS = async function (text, inline) {
          const start = text.match(/^\s*<!--.*/);
@@ -5133,7 +5382,7 @@ index 6c2d6dd..f628e5c 100644
  
          terserOptions.parse.bare_returns = inline;
  
-@@ -735,7 +1158,27 @@ const processOptions = (inputOptions) => {
+@@ -735,7 +1198,27 @@ const processOptions = (inputOptions) => {
  
        options.minifyURLs = function (text) {
          try {
@@ -5162,15 +5411,16 @@ index 6c2d6dd..f628e5c 100644
          } catch (err) {
            options.log(err);
            return text;
-@@ -745,6 +1188,7 @@ const processOptions = (inputOptions) => {
+@@ -745,6 +1228,8 @@ const processOptions = (inputOptions) => {
        options[key] = option;
      }
    });
++  options.minifiesJS = options.minifyJS !== identity;
 +  guardMinifiers(options);
    return options;
  };
  
-@@ -779,6 +1223,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -779,6 +1264,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
    async function scan(input) {
      let currentTag, currentType;
      const parser = new HTMLParser(input, {
@@ -5178,7 +5428,7 @@ index 6c2d6dd..f628e5c 100644
        start: function (tag, attrs) {
          if (attrChains) {
            if (!attrChains[tag]) {
-@@ -843,12 +1288,37 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -843,12 +1329,37 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
    }
  }
  
@@ -5216,7 +5466,7 @@ index 6c2d6dd..f628e5c 100644
    let charsPrevTag;
    let currentChars = '';
    let hasChars;
-@@ -864,11 +1334,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -864,11 +1375,7 @@ async function minifyHTML(value, options, partialMarkup) {
    let uidAttr;
    let uidPattern;
  
@@ -5229,7 +5479,7 @@ index 6c2d6dd..f628e5c 100644
      if (!uidIgnore) {
        uidIgnore = uniqueId(value);
        const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
-@@ -880,20 +1346,45 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -880,20 +1387,45 @@ async function minifyHTML(value, options, partialMarkup) {
        options.ignoreCustomComments.push(pattern);
      }
      const token = '<!--' + uidIgnore + ignoredMarkupChunks.length + '-->';
@@ -5279,7 +5529,7 @@ index 6c2d6dd..f628e5c 100644
  
          if (options.minifyCSS) {
            options.minifyCSS = (function (fn) {
-@@ -927,6 +1418,10 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -927,6 +1459,10 @@ async function minifyHTML(value, options, partialMarkup) {
          if (options.minifyJS) {
            options.minifyJS = (function (fn) {
              return function (text, type) {
@@ -5290,7 +5540,7 @@ index 6c2d6dd..f628e5c 100644
                return fn(text.replace(uidPattern, function (match, prefix, index) {
                  const chunks = ignoredCustomMarkupChunks[+index];
                  return chunks[1] + uidAttr + index + uidAttr + chunks[2];
-@@ -937,11 +1432,35 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -937,11 +1473,35 @@ async function minifyHTML(value, options, partialMarkup) {
        }
  
        const token = uidAttr + ignoredCustomMarkupChunks.length + uidAttr;
@@ -5327,7 +5577,7 @@ index 6c2d6dd..f628e5c 100644
    if ((options.sortAttributes && typeof options.sortAttributes !== 'function') ||
      (options.sortClassName && typeof options.sortClassName !== 'function')) {
      await createSortFns(value, options, uidIgnore, uidAttr);
-@@ -961,6 +1480,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -961,6 +1521,7 @@ async function minifyHTML(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -5335,7 +5585,7 @@ index 6c2d6dd..f628e5c 100644
    }
  
    function removeEndTag() {
-@@ -969,19 +1489,32 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -969,19 +1530,32 @@ async function minifyHTML(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -5375,15 +5625,13 @@ index 6c2d6dd..f628e5c 100644
    }
  
    // look for trailing whitespaces from previously processed text
-@@ -1004,9 +1537,22 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1004,9 +1578,22 @@ async function minifyHTML(value, options, partialMarkup) {
      customAttrAssign: options.customAttrAssign,
      customAttrSurround: options.customAttrSurround,
      html5: options.html5,
 +    toSource,
 +    ignoredPattern,
- 
--    start: async function (tag, attrs, unary, unarySlash, autoGenerated) {
--      if (tag.toLowerCase() === 'svg') {
++
 +    raw: function (text, isRest) {
 +      if (isRest) {
 +        options.log('Kept the rest of the document as written, as browsers may read it differently');
@@ -5394,13 +5642,15 @@ index 6c2d6dd..f628e5c 100644
 +      hasChars = true;
 +      buffer.push(source === text ? text : ignoreMarkup(source));
 +    },
-+
+ 
+-    start: async function (tag, attrs, unary, unarySlash, autoGenerated) {
+-      if (tag.toLowerCase() === 'svg') {
 +    start: async function (tag, attrs, unary, unarySlash, autoGenerated, written) {
 +      if (tag.toLowerCase() === 'svg' && svgDepth++ === 0) {
          options = Object.create(options);
          options.caseSensitive = true;
          options.keepClosingSlash = true;
-@@ -1063,19 +1609,22 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1063,19 +1650,22 @@ async function minifyHTML(value, options, partialMarkup) {
  
        buffer.push(openTag);
  
@@ -5427,7 +5677,7 @@ index 6c2d6dd..f628e5c 100644
          buffer.push(' ');
          buffer.push.apply(buffer, parts);
        } else if (optional && optionalStartTags.has(tag)) {
-@@ -1091,7 +1640,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1091,7 +1681,7 @@ async function minifyHTML(value, options, partialMarkup) {
        }
      },
      end: function (tag, attrs, autoGenerated) {
@@ -5436,7 +5686,7 @@ index 6c2d6dd..f628e5c 100644
          options = Object.getPrototypeOf(options);
        }
        tag = options.name(tag);
-@@ -1155,8 +1704,12 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1155,8 +1745,12 @@ async function minifyHTML(value, options, partialMarkup) {
      chars: async function (text, prevTag, nextTag) {
        prevTag = prevTag === '' ? 'comment' : prevTag;
        nextTag = nextTag === '' ? 'comment' : nextTag;
@@ -5450,7 +5700,7 @@ index 6c2d6dd..f628e5c 100644
        }
        if (options.collapseWhitespace) {
          if (!stackNoTrimWhitespace.length) {
-@@ -1168,7 +1721,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1168,7 +1762,7 @@ async function minifyHTML(value, options, partialMarkup) {
                }
                if (buffer.length > 1 && (!prevComment || (!options.conservativeCollapse && / $/.test(currentChars)))) {
                  const charsIndex = buffer.length - 2;
@@ -5459,7 +5709,7 @@ index 6c2d6dd..f628e5c 100644
                    text = trailingSpaces + text;
                    return '';
                  });
-@@ -1202,7 +1755,12 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1202,7 +1796,12 @@ async function minifyHTML(value, options, partialMarkup) {
          }
        }
        if (options.processScripts && specialContentTags.has(currentTag)) {
@@ -5473,7 +5723,7 @@ index 6c2d6dd..f628e5c 100644
        }
        if (isExecutableScript(currentTag, currentAttrs)) {
          text = await options.minifyJS(text);
-@@ -1225,7 +1783,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1225,7 +1824,7 @@ async function minifyHTML(value, options, partialMarkup) {
          optionalEndTag = '';
        }
        charsPrevTag = /^\s*$/.test(text) ? prevTag : 'comment';
@@ -5482,7 +5732,7 @@ index 6c2d6dd..f628e5c 100644
          // Escape any `&` symbols that start either:
          // 1) a legacy named character reference (i.e. one that doesn't end with `;`)
          // 2) or any other character reference (i.e. one that does end with `;`)
-@@ -1248,7 +1806,7 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1248,7 +1847,7 @@ async function minifyHTML(value, options, partialMarkup) {
        const prefix = nonStandard ? '<!' : '<!--';
        const suffix = nonStandard ? '>' : '-->';
        if (isConditionalComment(text)) {
@@ -5491,7 +5741,7 @@ index 6c2d6dd..f628e5c 100644
        } else if (options.removeComments) {
          if (isIgnoredComment(text, options)) {
            text = '<!--' + text + '-->';
-@@ -1290,9 +1848,15 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1290,9 +1889,15 @@ async function minifyHTML(value, options, partialMarkup) {
      squashTrailingWhitespace('br');
    }
  
@@ -5509,7 +5759,7 @@ index 6c2d6dd..f628e5c 100644
          let chunk = ignoredCustomMarkupChunks[+index][0];
          if (options.collapseWhitespace) {
            if (prefix !== '\t') {
-@@ -1301,10 +1865,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1301,10 +1906,11 @@ async function minifyHTML(value, options, partialMarkup) {
            if (suffix !== '\t') {
              chunk += suffix;
            }
@@ -5522,7 +5772,7 @@ index 6c2d6dd..f628e5c 100644
          }
          return chunk;
        });
-@@ -1316,6 +1881,13 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1316,6 +1922,13 @@ async function minifyHTML(value, options, partialMarkup) {
        });
      }
      : identity);
@@ -5536,7 +5786,7 @@ index 6c2d6dd..f628e5c 100644
  }
  
  function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
-@@ -1340,6 +1912,10 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
+@@ -1340,6 +1953,10 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
        if (len > 0 && line.length > maxLineLength && !shouldKeepSameLine) {
          lines.push(line.slice(0, len));
          line = line.slice(len);
@@ -5983,3 +6233,5 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
      ignore: function (text) {
        results += text;
      }
+diff --git a/dist/htmlminifier.umd.bundle.min.js b/dist/htmlminifier.umd.bundle.min.js
+deleted file mode 100644
