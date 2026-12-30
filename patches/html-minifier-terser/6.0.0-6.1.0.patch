@@ -49,7 +49,18 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
        if (options.removeOptionalTags && text) {
          // <html> may be omitted if first thing inside is not comment
          // <body> may be omitted if first thing inside is not space, comment, <meta>, <link>, <script>, <style> or <template>
-@@ -1252,7 +1265,8 @@ async function minify(value, options, partialMarkup) {
+@@ -1237,6 +1250,10 @@ async function minify(value, options, partialMarkup) {
+         // https://mathiasbynens.be/notes/ambiguous-ampersands
+         text = text.replace(/&((?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?!;)|(?:#?[0-9a-zA-Z]+;))/g, '&amp$1').replace(/</g, '&lt;');
+       }
++      // Text may join what follows a removed node, and make up an end tag with it
++      if (this.openFallbacks.length && !specialContentTags(currentTag)) {
++        text = text.replace(/</g, '&lt;');
++      }
+       if (uidPattern && options.collapseWhitespace && stackNoTrimWhitespace.length) {
+         text = text.replace(uidPattern, function(match, prefix, index) {
+           return ignoredCustomMarkupChunks[+index][0];
+@@ -1252,7 +1269,8 @@ async function minify(value, options, partialMarkup) {
        var prefix = nonStandard ? '<!' : '<!--';
        var suffix = nonStandard ? '>' : '-->';
        if (isConditionalComment(text)) {
@@ -59,7 +70,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
        }
        else if (options.removeComments) {
          if (isIgnoredComment(text, options)) {
-@@ -1272,6 +1286,11 @@ async function minify(value, options, partialMarkup) {
+@@ -1272,6 +1290,11 @@ async function minify(value, options, partialMarkup) {
        }
        buffer.push(text);
      },
@@ -74,19 +85,20 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
 diff --git a/src/htmlparser.js b/src/htmlparser.js
 --- a/src/htmlparser.js
 +++ b/src/htmlparser.js
-@@ -63,6 +63,11 @@ var singleAttrIdentifier = /([^\s"'<>/=]+)/,
+@@ -63,6 +63,12 @@ var singleAttrIdentifier = /([^\s"'<>/=]+)/,
      endTag = new RegExp('^<\\/' + qnameCapture + '[^>]*>'),
      doctype = /^<!DOCTYPE\s?[^>]+>/i;
  
 +// Browsers (with scripting enabled) read the content of these elements as text that ends at the
 +// first matching end tag, even one in an attribute value, comment, script, or style sheet
++var fallbackTag = /^(?:noscript|noframes|noembed)$/i;
 +var fallbackEnd = /<(?=\/(?:noscript|noframes|noembed)[\s/>])/gi;
 +exports.fallbackEnd = fallbackEnd;
 +
  var IS_REGEX_CAPTURING_BROKEN = false;
  'x'.replace(/x(.)?/g, function(m, g) {
    IS_REGEX_CAPTURING_BROKEN = g === '';
-@@ -130,6 +135,8 @@ class HTMLParser {
+@@ -130,6 +136,8 @@ class HTMLParser {
      var stack = [], lastTag;
      var attribute = attrForHandler(handler);
      var last, prevTag, nextTag;
@@ -95,7 +107,7 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
      while (html) {
        last = html;
        // Make sure we're not in a script or style element
-@@ -141,6 +148,9 @@ class HTMLParser {
+@@ -141,6 +149,9 @@ class HTMLParser {
              var commentEnd = html.indexOf('-->');
  
              if (commentEnd >= 0) {
@@ -105,7 +117,7 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
                if (handler.comment) {
                  await handler.comment(html.substring(4, commentEnd));
                }
-@@ -155,6 +165,9 @@ class HTMLParser {
+@@ -155,6 +166,9 @@ class HTMLParser {
              var conditionalEnd = html.indexOf(']>');
  
              if (conditionalEnd >= 0) {
@@ -115,7 +127,7 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
                if (handler.comment) {
                  await handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
                }
-@@ -167,6 +180,9 @@ class HTMLParser {
+@@ -167,6 +181,9 @@ class HTMLParser {
            // Doctype:
            var doctypeMatch = html.match(doctype);
            if (doctypeMatch) {
@@ -125,11 +137,11 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
              if (handler.doctype) {
                handler.doctype(doctypeMatch[0]);
              }
-@@ -178,8 +194,15 @@ class HTMLParser {
+@@ -178,8 +195,15 @@ class HTMLParser {
            // End tag:
            var endTagMatch = html.match(endTag);
            if (endTagMatch) {
-+            if (keepRest(endTagMatch[0].slice(2))) {
++            if (keepRest(endTagMatch[0].slice(2), holdsFallback(endTagMatch[1]))) {
 +              continue;
 +            }
              html = html.substring(endTagMatch[0].length);
@@ -141,17 +153,17 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
              prevTag = '/' + endTagMatch[1].toLowerCase();
              continue;
            }
-@@ -188,6 +211,9 @@ class HTMLParser {
+@@ -188,6 +212,9 @@ class HTMLParser {
            var startTagMatch = parseStartTag(html);
            if (startTagMatch) {
              html = startTagMatch.rest;
-+            if (/^(?:noscript|noframes|noembed)$/i.test(startTagMatch.tagName)) {
++            if (fallbackTag.test(startTagMatch.tagName)) {
 +              openFallbacks.push(startTagMatch.tagName.toLowerCase());
 +            }
              await handleStartTag(startTagMatch);
              prevTag = startTagMatch.tagName.toLowerCase();
              continue;
-@@ -199,6 +225,10 @@ class HTMLParser {
+@@ -199,6 +226,10 @@ class HTMLParser {
            }
          }
  
@@ -162,7 +174,7 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
          var text;
          if (textEnd >= 0) {
            text = html.substring(0, textEnd);
-@@ -232,6 +262,10 @@ class HTMLParser {
+@@ -232,6 +263,10 @@ class HTMLParser {
        else {
          var stackedTag = lastTag.toLowerCase();
          var reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
@@ -173,14 +185,14 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
  
          html = await replaceAsync(html, reStackedTag, async(_, text) => {
            if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
-@@ -261,6 +295,31 @@ class HTMLParser {
+@@ -261,6 +296,39 @@ class HTMLParser {
        await parseEndTag();
      }
  
 +    // Where browsers end an open element within `markup`, they read what follows in another place
 +    // than this parser does, so that only the source is safe to write from there on
-+    function keepRest(markup) {
-+      var ended = openFallbacks.some(function(tag) {
++    function keepRest(markup, isClosed) {
++      var ended = isClosed || openFallbacks.some(function(tag) {
 +        return new RegExp('</' + tag + '[\\s/>]', 'i').test(markup);
 +      });
 +      if (!ended || !handler.rest) {
@@ -191,6 +203,14 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
 +      stack.length = 0;
 +      lastTag = '';
 +      return true;
++    }
++
++    // Whether closing this element would close one of those elements within it, too
++    function holdsFallback(tagName) {
++      var pos = findTag(tagName);
++      return pos >= 0 && stack.slice(pos + 1).some(function(entry) {
++        return fallbackTag.test(entry.tag);
++      });
 +    }
 +
 +    function closeFallback(tagName) {
@@ -205,3 +225,21 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
      function parseStartTag(input) {
        var start = input.match(startTagOpen);
        if (start) {
+@@ -283,7 +351,7 @@ class HTMLParser {
+     }
+ 
+     async function closeIfFound(tagName) {
+-      if (findTag(tagName) >= 0) {
++      if (findTag(tagName) >= 0 && !holdsFallback(tagName)) {
+         await parseEndTag('', tagName);
+         return true;
+       }
+@@ -315,7 +383,7 @@ class HTMLParser {
+       }
+ 
+       if (!handler.html5 && !inline(tagName)) {
+-        while (lastTag && inline(lastTag)) {
++        while (lastTag && inline(lastTag) && !fallbackTag.test(lastTag)) {
+           await parseEndTag('', lastTag);
+         }
+       }

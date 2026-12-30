@@ -1,15 +1,16 @@
 diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
 --- a/dist/htmlminifier.cjs
 +++ b/dist/htmlminifier.cjs
-@@ -71,6 +71,7 @@ const qnameCapture = (function() {
+@@ -71,6 +71,8 @@ const qnameCapture = (function() {
  const startTagOpen = new RegExp("^<" + qnameCapture);
  const startTagClose = /^\s*(\/?)>/;
  const endTag = new RegExp("^<\\/" + qnameCapture + "[^>]*>");
 +const fallbackEnd = /<(?=\/(?:noscript|noframes|noembed)[\s/>])/gi;
++const fallbackTag = /^(?:noscript|noframes|noembed)$/i;
  const doctype = /^<!DOCTYPE\s?[^>]+>/i;
  let IS_REGEX_CAPTURING_BROKEN = false;
  "x".replace(/x(.)?/g, function(m, g) {
-@@ -253,6 +254,7 @@ var HTMLParser = class {
+@@ -253,6 +255,7 @@ var HTMLParser = class {
  		let lastTag;
  		const attribute = attrForHandler(handler);
  		let last, prevTag, nextTag;
@@ -17,7 +18,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  		while (html) {
  			last = html;
  			if (!lastTag || !special.has(lastTag)) {
-@@ -261,6 +263,7 @@ var HTMLParser = class {
+@@ -261,6 +264,7 @@ var HTMLParser = class {
  					if (html.startsWith("<!--")) {
  						const commentEnd = html.indexOf("-->");
  						if (commentEnd >= 0) {
@@ -25,7 +26,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  							if (handler.comment) await handler.comment(html.substring(4, commentEnd));
  							html = html.substring(commentEnd + 3);
  							prevTag = "";
-@@ -270,6 +273,7 @@ var HTMLParser = class {
+@@ -270,6 +274,7 @@ var HTMLParser = class {
  					if (html.startsWith("<![")) {
  						const conditionalEnd = html.indexOf("]>");
  						if (conditionalEnd >= 0) {
@@ -33,7 +34,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  							if (handler.comment) await handler.comment(html.substring(2, conditionalEnd + 1), true);
  							html = html.substring(conditionalEnd + 2);
  							prevTag = "";
-@@ -278,6 +282,7 @@ var HTMLParser = class {
+@@ -278,6 +283,7 @@ var HTMLParser = class {
  					}
  					const doctypeMatch = html.match(doctype);
  					if (doctypeMatch) {
@@ -41,11 +42,11 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  						if (handler.doctype) handler.doctype(doctypeMatch[0]);
  						html = html.substring(doctypeMatch[0].length);
  						prevTag = "";
-@@ -285,20 +290,25 @@ var HTMLParser = class {
+@@ -285,20 +291,25 @@ var HTMLParser = class {
  					}
  					const endTagMatch = html.match(endTag);
  					if (endTagMatch) {
-+						if (keepRest(endTagMatch[0].slice(2))) continue;
++						if (keepRest(endTagMatch[0].slice(2), holdsFallback(endTagMatch[1]))) continue;
  						html = html.substring(endTagMatch[0].length);
 +						const isOpen = findTag(endTagMatch[1]) >= 0;
  						await replaceAsync(endTagMatch[0], endTag, parseEndTag);
@@ -56,7 +57,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  					const startTagMatch = parseStartTag(html);
  					if (startTagMatch) {
  						html = startTagMatch.rest;
-+						if (/^(?:noscript|noframes|noembed)$/i.test(startTagMatch.tagName)) openFallbacks.push(startTagMatch.tagName.toLowerCase());
++						if (fallbackTag.test(startTagMatch.tagName)) openFallbacks.push(startTagMatch.tagName.toLowerCase());
  						await handleStartTag(startTagMatch);
  						prevTag = startTagMatch.tagName.toLowerCase();
  						continue;
@@ -67,7 +68,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  				let text;
  				if (textEnd >= 0) {
  					text = html.substring(0, textEnd);
-@@ -319,6 +329,8 @@ var HTMLParser = class {
+@@ -319,6 +330,8 @@ var HTMLParser = class {
  			} else {
  				const stackedTag = lastTag.toLowerCase();
  				const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp("([\\s\\S]*?)</" + stackedTag + "[^>]*>", "i"));
@@ -76,12 +77,12 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  				html = await replaceAsync(html, reStackedTag, async (_, text) => {
  					if (stackedTag !== "script" && stackedTag !== "style" && stackedTag !== "noscript") text = text.replace(/<!--([\s\S]*?)-->/g, "$1").replace(/<!\[CDATA\[([\s\S]*?)]]>/g, "$1");
  					if (handler.chars) await handler.chars(text);
-@@ -329,6 +341,23 @@ var HTMLParser = class {
+@@ -329,6 +342,29 @@ var HTMLParser = class {
  			if (html === last) throw new Error("Parse Error: " + html);
  		}
  		if (!handler.partialMarkup) await parseEndTag();
-+		function keepRest(markup) {
-+			const ended = openFallbacks.some(function(tag) {
++		function keepRest(markup, isClosed) {
++			const ended = isClosed || openFallbacks.some(function(tag) {
 +				return new RegExp("</" + tag + "[\\s/>]", "i").test(markup);
 +			});
 +			if (!ended || !handler.rest) return false;
@@ -90,6 +91,12 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
 +			stack.length = 0;
 +			lastTag = "";
 +			return true;
++		}
++		function holdsFallback(tagName) {
++			const pos = findTag(tagName);
++			return pos >= 0 && stack.slice(pos + 1).some(function(entry) {
++				return fallbackTag.test(entry.tag);
++			});
 +		}
 +		function closeFallback(tagName) {
 +			const tag = tagName.toLowerCase();
@@ -100,7 +107,25 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  		function parseStartTag(input) {
  			const start = input.match(startTagOpen);
  			if (start) {
-@@ -1350,6 +1379,7 @@ async function processAttribute(attr, attrs, tag, options) {
+@@ -350,7 +386,7 @@ var HTMLParser = class {
+ 			}
+ 		}
+ 		async function closeIfFoundInCurrentTable(tagName) {
+-			if (findTag(tagName) > findTag("table")) {
++			if (findTag(tagName) > findTag("table") && !holdsFallback(tagName)) {
+ 				await parseEndTag("", tagName);
+ 				return true;
+ 			}
+@@ -373,7 +409,7 @@ var HTMLParser = class {
+ 					if (handler.start) await handler.start(lastTag, [], false, "");
+ 				}
+ 			}
+-			if (!handler.html5 && !inline.has(tagName)) while (lastTag && inline.has(lastTag)) await parseEndTag("", lastTag);
++			if (!handler.html5 && !inline.has(tagName)) while (lastTag && inline.has(lastTag) && !fallbackTag.test(lastTag)) await parseEndTag("", lastTag);
+ 			if (closeSelf.has(tagName) && lastTag === tagName) await parseEndTag("", tagName);
+ 			const unary = empty.has(tagName) || tagName === "html" && lastTag === "head" || !!unarySlash;
+ 			const attrs = match.attrs.map(function(args) {
+@@ -1350,6 +1386,7 @@ async function processAttribute(attr, attrs, tag, options) {
  	if (attrValue) attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
  	if (options.removeEmptyAttributes && canDeleteEmptyAttribute(tag, attrName, attrValue, options)) return;
  	if (options.decodeEntities && attrValue) attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, "&amp;$1");
@@ -108,7 +133,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  	return {
  		attr,
  		name: attrName,
-@@ -1513,6 +1543,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -1513,6 +1550,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
  			end: function() {
  				currentTag = "";
  			},
@@ -116,7 +141,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  			chars: async function(text) {
  				if (options.processScripts && specialContentTags.has(currentTag) && options.processScripts.indexOf(currentType) > -1) await scan(text);
  			}
-@@ -1795,9 +1826,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1795,9 +1833,11 @@ async function minifyHTML(value, options, partialMarkup) {
  				}
  				if (!stackNoCollapseWhitespace.length && nextTag !== "html" && !(prevTag && nextTag)) text = collapseWhitespace(text, options, false, false, true);
  			}
@@ -128,7 +153,15 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  			if (options.removeOptionalTags && text) {
  				if (optionalStartTag === "html" || optionalStartTag === "body" && !/^\s/.test(text)) removeStartTag();
  				optionalStartTag = "";
-@@ -1816,8 +1849,10 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1806,6 +1846,7 @@ async function minifyHTML(value, options, partialMarkup) {
+ 			}
+ 			charsPrevTag = /^\s*$/.test(text) ? prevTag : "comment";
+ 			if (options.decodeEntities && text && !specialContentTags.has(currentTag)) text = text.replace(/&((?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?!;)|(?:#?[0-9a-zA-Z]+;))/g, "&amp$1").replace(/</g, "&lt;");
++			if (this.openFallbacks.length && !specialContentTags.has(currentTag)) text = text.replace(/</g, "&lt;");
+ 			if (uidPattern && options.collapseWhitespace && stackNoTrimWhitespace.length) text = text.replace(uidPattern, function(match, prefix, index) {
+ 				return ignoredCustomMarkupChunks[+index][0];
+ 			});
+@@ -1816,8 +1857,10 @@ async function minifyHTML(value, options, partialMarkup) {
  		comment: async function(text, nonStandard) {
  			const prefix = nonStandard ? "<!" : "<!--";
  			const suffix = nonStandard ? ">" : "-->";
@@ -141,7 +174,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  				if (isIgnoredComment(text, options)) text = "<!--" + text + "-->";
  				else text = "";
  			} else text = prefix + text + suffix;
-@@ -1827,6 +1862,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1827,6 +1870,11 @@ async function minifyHTML(value, options, partialMarkup) {
  			}
  			buffer.push(text);
  		},
@@ -156,15 +189,16 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
 diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
 --- a/dist/htmlminifier.esm.bundle.js
 +++ b/dist/htmlminifier.esm.bundle.js
-@@ -45706,6 +45706,7 @@ const qnameCapture = (function() {
+@@ -45706,6 +45706,8 @@ const qnameCapture = (function() {
  const startTagOpen = new RegExp("^<" + qnameCapture);
  const startTagClose = /^\s*(\/?)>/;
  const endTag = new RegExp("^<\\/" + qnameCapture + "[^>]*>");
 +const fallbackEnd = /<(?=\/(?:noscript|noframes|noembed)[\s/>])/gi;
++const fallbackTag = /^(?:noscript|noframes|noembed)$/i;
  const doctype = /^<!DOCTYPE\s?[^>]+>/i;
  let IS_REGEX_CAPTURING_BROKEN = false;
  "x".replace(/x(.)?/g, function(m, g) {
-@@ -45888,6 +45889,7 @@ var HTMLParser = class {
+@@ -45888,6 +45890,7 @@ var HTMLParser = class {
  		let lastTag;
  		const attribute = attrForHandler(handler);
  		let last, prevTag, nextTag;
@@ -172,7 +206,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  		while (html) {
  			last = html;
  			if (!lastTag || !special.has(lastTag)) {
-@@ -45896,6 +45898,7 @@ var HTMLParser = class {
+@@ -45896,6 +45899,7 @@ var HTMLParser = class {
  					if (html.startsWith("<!--")) {
  						const commentEnd = html.indexOf("-->");
  						if (commentEnd >= 0) {
@@ -180,7 +214,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  							if (handler.comment) await handler.comment(html.substring(4, commentEnd));
  							html = html.substring(commentEnd + 3);
  							prevTag = "";
-@@ -45905,6 +45908,7 @@ var HTMLParser = class {
+@@ -45905,6 +45909,7 @@ var HTMLParser = class {
  					if (html.startsWith("<![")) {
  						const conditionalEnd = html.indexOf("]>");
  						if (conditionalEnd >= 0) {
@@ -188,7 +222,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  							if (handler.comment) await handler.comment(html.substring(2, conditionalEnd + 1), true);
  							html = html.substring(conditionalEnd + 2);
  							prevTag = "";
-@@ -45913,6 +45917,7 @@ var HTMLParser = class {
+@@ -45913,6 +45918,7 @@ var HTMLParser = class {
  					}
  					const doctypeMatch = html.match(doctype);
  					if (doctypeMatch) {
@@ -196,11 +230,11 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  						if (handler.doctype) handler.doctype(doctypeMatch[0]);
  						html = html.substring(doctypeMatch[0].length);
  						prevTag = "";
-@@ -45920,20 +45925,25 @@ var HTMLParser = class {
+@@ -45920,20 +45926,25 @@ var HTMLParser = class {
  					}
  					const endTagMatch = html.match(endTag);
  					if (endTagMatch) {
-+						if (keepRest(endTagMatch[0].slice(2))) continue;
++						if (keepRest(endTagMatch[0].slice(2), holdsFallback(endTagMatch[1]))) continue;
  						html = html.substring(endTagMatch[0].length);
 +						const isOpen = findTag(endTagMatch[1]) >= 0;
  						await replaceAsync(endTagMatch[0], endTag, parseEndTag);
@@ -211,7 +245,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  					const startTagMatch = parseStartTag(html);
  					if (startTagMatch) {
  						html = startTagMatch.rest;
-+						if (/^(?:noscript|noframes|noembed)$/i.test(startTagMatch.tagName)) openFallbacks.push(startTagMatch.tagName.toLowerCase());
++						if (fallbackTag.test(startTagMatch.tagName)) openFallbacks.push(startTagMatch.tagName.toLowerCase());
  						await handleStartTag(startTagMatch);
  						prevTag = startTagMatch.tagName.toLowerCase();
  						continue;
@@ -222,7 +256,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  				let text;
  				if (textEnd >= 0) {
  					text = html.substring(0, textEnd);
-@@ -45954,6 +45964,8 @@ var HTMLParser = class {
+@@ -45954,6 +45965,8 @@ var HTMLParser = class {
  			} else {
  				const stackedTag = lastTag.toLowerCase();
  				const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp("([\\s\\S]*?)</" + stackedTag + "[^>]*>", "i"));
@@ -231,12 +265,12 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  				html = await replaceAsync(html, reStackedTag, async (_, text) => {
  					if (stackedTag !== "script" && stackedTag !== "style" && stackedTag !== "noscript") text = text.replace(/<!--([\s\S]*?)-->/g, "$1").replace(/<!\[CDATA\[([\s\S]*?)]]>/g, "$1");
  					if (handler.chars) await handler.chars(text);
-@@ -45964,6 +45976,23 @@ var HTMLParser = class {
+@@ -45964,6 +45977,29 @@ var HTMLParser = class {
  			if (html === last) throw new Error("Parse Error: " + html);
  		}
  		if (!handler.partialMarkup) await parseEndTag();
-+		function keepRest(markup) {
-+			const ended = openFallbacks.some(function(tag) {
++		function keepRest(markup, isClosed) {
++			const ended = isClosed || openFallbacks.some(function(tag) {
 +				return new RegExp("</" + tag + "[\\s/>]", "i").test(markup);
 +			});
 +			if (!ended || !handler.rest) return false;
@@ -245,6 +279,12 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
 +			stack.length = 0;
 +			lastTag = "";
 +			return true;
++		}
++		function holdsFallback(tagName) {
++			const pos = findTag(tagName);
++			return pos >= 0 && stack.slice(pos + 1).some(function(entry) {
++				return fallbackTag.test(entry.tag);
++			});
 +		}
 +		function closeFallback(tagName) {
 +			const tag = tagName.toLowerCase();
@@ -255,7 +295,25 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  		function parseStartTag(input) {
  			const start = input.match(startTagOpen);
  			if (start) {
-@@ -46985,6 +47014,7 @@ async function processAttribute(attr, attrs, tag, options) {
+@@ -45985,7 +46021,7 @@ var HTMLParser = class {
+ 			}
+ 		}
+ 		async function closeIfFoundInCurrentTable(tagName) {
+-			if (findTag(tagName) > findTag("table")) {
++			if (findTag(tagName) > findTag("table") && !holdsFallback(tagName)) {
+ 				await parseEndTag("", tagName);
+ 				return true;
+ 			}
+@@ -46008,7 +46044,7 @@ var HTMLParser = class {
+ 					if (handler.start) await handler.start(lastTag, [], false, "");
+ 				}
+ 			}
+-			if (!handler.html5 && !inline.has(tagName)) while (lastTag && inline.has(lastTag)) await parseEndTag("", lastTag);
++			if (!handler.html5 && !inline.has(tagName)) while (lastTag && inline.has(lastTag) && !fallbackTag.test(lastTag)) await parseEndTag("", lastTag);
+ 			if (closeSelf.has(tagName) && lastTag === tagName) await parseEndTag("", tagName);
+ 			const unary = empty.has(tagName) || tagName === "html" && lastTag === "head" || !!unarySlash;
+ 			const attrs = match.attrs.map(function(args) {
+@@ -46985,6 +47021,7 @@ async function processAttribute(attr, attrs, tag, options) {
  	if (attrValue) attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
  	if (options.removeEmptyAttributes && canDeleteEmptyAttribute(tag, attrName, attrValue, options)) return;
  	if (options.decodeEntities && attrValue) attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, "&amp;$1");
@@ -263,7 +321,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  	return {
  		attr,
  		name: attrName,
-@@ -47148,6 +47178,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -47148,6 +47185,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
  			end: function() {
  				currentTag = "";
  			},
@@ -271,7 +329,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  			chars: async function(text) {
  				if (options.processScripts && specialContentTags.has(currentTag) && options.processScripts.indexOf(currentType) > -1) await scan(text);
  			}
-@@ -47430,9 +47461,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -47430,9 +47468,11 @@ async function minifyHTML(value, options, partialMarkup) {
  				}
  				if (!stackNoCollapseWhitespace.length && nextTag !== "html" && !(prevTag && nextTag)) text = collapseWhitespace(text, options, false, false, true);
  			}
@@ -283,7 +341,15 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  			if (options.removeOptionalTags && text) {
  				if (optionalStartTag === "html" || optionalStartTag === "body" && !/^\s/.test(text)) removeStartTag();
  				optionalStartTag = "";
-@@ -47451,8 +47484,10 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -47441,6 +47481,7 @@ async function minifyHTML(value, options, partialMarkup) {
+ 			}
+ 			charsPrevTag = /^\s*$/.test(text) ? prevTag : "comment";
+ 			if (options.decodeEntities && text && !specialContentTags.has(currentTag)) text = text.replace(/&((?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?!;)|(?:#?[0-9a-zA-Z]+;))/g, "&amp$1").replace(/</g, "&lt;");
++			if (this.openFallbacks.length && !specialContentTags.has(currentTag)) text = text.replace(/</g, "&lt;");
+ 			if (uidPattern && options.collapseWhitespace && stackNoTrimWhitespace.length) text = text.replace(uidPattern, function(match, prefix, index) {
+ 				return ignoredCustomMarkupChunks[+index][0];
+ 			});
+@@ -47451,8 +47492,10 @@ async function minifyHTML(value, options, partialMarkup) {
  		comment: async function(text, nonStandard) {
  			const prefix = nonStandard ? "<!" : "<!--";
  			const suffix = nonStandard ? ">" : "-->";
@@ -296,7 +362,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  				if (isIgnoredComment(text, options)) text = "<!--" + text + "-->";
  				else text = "";
  			} else text = prefix + text + suffix;
-@@ -47462,6 +47497,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -47462,6 +47505,11 @@ async function minifyHTML(value, options, partialMarkup) {
  			}
  			buffer.push(text);
  		},
@@ -311,15 +377,16 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
 diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
 --- a/dist/htmlminifier.mjs
 +++ b/dist/htmlminifier.mjs
-@@ -42,6 +42,7 @@ const qnameCapture = (function() {
+@@ -42,6 +42,8 @@ const qnameCapture = (function() {
  const startTagOpen = new RegExp("^<" + qnameCapture);
  const startTagClose = /^\s*(\/?)>/;
  const endTag = new RegExp("^<\\/" + qnameCapture + "[^>]*>");
 +const fallbackEnd = /<(?=\/(?:noscript|noframes|noembed)[\s/>])/gi;
++const fallbackTag = /^(?:noscript|noframes|noembed)$/i;
  const doctype = /^<!DOCTYPE\s?[^>]+>/i;
  let IS_REGEX_CAPTURING_BROKEN = false;
  "x".replace(/x(.)?/g, function(m, g) {
-@@ -224,6 +225,7 @@ var HTMLParser = class {
+@@ -224,6 +226,7 @@ var HTMLParser = class {
  		let lastTag;
  		const attribute = attrForHandler(handler);
  		let last, prevTag, nextTag;
@@ -327,7 +394,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  		while (html) {
  			last = html;
  			if (!lastTag || !special.has(lastTag)) {
-@@ -232,6 +234,7 @@ var HTMLParser = class {
+@@ -232,6 +235,7 @@ var HTMLParser = class {
  					if (html.startsWith("<!--")) {
  						const commentEnd = html.indexOf("-->");
  						if (commentEnd >= 0) {
@@ -335,7 +402,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  							if (handler.comment) await handler.comment(html.substring(4, commentEnd));
  							html = html.substring(commentEnd + 3);
  							prevTag = "";
-@@ -241,6 +244,7 @@ var HTMLParser = class {
+@@ -241,6 +245,7 @@ var HTMLParser = class {
  					if (html.startsWith("<![")) {
  						const conditionalEnd = html.indexOf("]>");
  						if (conditionalEnd >= 0) {
@@ -343,7 +410,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  							if (handler.comment) await handler.comment(html.substring(2, conditionalEnd + 1), true);
  							html = html.substring(conditionalEnd + 2);
  							prevTag = "";
-@@ -249,6 +253,7 @@ var HTMLParser = class {
+@@ -249,6 +254,7 @@ var HTMLParser = class {
  					}
  					const doctypeMatch = html.match(doctype);
  					if (doctypeMatch) {
@@ -351,11 +418,11 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  						if (handler.doctype) handler.doctype(doctypeMatch[0]);
  						html = html.substring(doctypeMatch[0].length);
  						prevTag = "";
-@@ -256,20 +261,25 @@ var HTMLParser = class {
+@@ -256,20 +262,25 @@ var HTMLParser = class {
  					}
  					const endTagMatch = html.match(endTag);
  					if (endTagMatch) {
-+						if (keepRest(endTagMatch[0].slice(2))) continue;
++						if (keepRest(endTagMatch[0].slice(2), holdsFallback(endTagMatch[1]))) continue;
  						html = html.substring(endTagMatch[0].length);
 +						const isOpen = findTag(endTagMatch[1]) >= 0;
  						await replaceAsync(endTagMatch[0], endTag, parseEndTag);
@@ -366,7 +433,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  					const startTagMatch = parseStartTag(html);
  					if (startTagMatch) {
  						html = startTagMatch.rest;
-+						if (/^(?:noscript|noframes|noembed)$/i.test(startTagMatch.tagName)) openFallbacks.push(startTagMatch.tagName.toLowerCase());
++						if (fallbackTag.test(startTagMatch.tagName)) openFallbacks.push(startTagMatch.tagName.toLowerCase());
  						await handleStartTag(startTagMatch);
  						prevTag = startTagMatch.tagName.toLowerCase();
  						continue;
@@ -377,7 +444,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  				let text;
  				if (textEnd >= 0) {
  					text = html.substring(0, textEnd);
-@@ -290,6 +300,8 @@ var HTMLParser = class {
+@@ -290,6 +301,8 @@ var HTMLParser = class {
  			} else {
  				const stackedTag = lastTag.toLowerCase();
  				const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp("([\\s\\S]*?)</" + stackedTag + "[^>]*>", "i"));
@@ -386,12 +453,12 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  				html = await replaceAsync(html, reStackedTag, async (_, text) => {
  					if (stackedTag !== "script" && stackedTag !== "style" && stackedTag !== "noscript") text = text.replace(/<!--([\s\S]*?)-->/g, "$1").replace(/<!\[CDATA\[([\s\S]*?)]]>/g, "$1");
  					if (handler.chars) await handler.chars(text);
-@@ -300,6 +312,23 @@ var HTMLParser = class {
+@@ -300,6 +313,29 @@ var HTMLParser = class {
  			if (html === last) throw new Error("Parse Error: " + html);
  		}
  		if (!handler.partialMarkup) await parseEndTag();
-+		function keepRest(markup) {
-+			const ended = openFallbacks.some(function(tag) {
++		function keepRest(markup, isClosed) {
++			const ended = isClosed || openFallbacks.some(function(tag) {
 +				return new RegExp("</" + tag + "[\\s/>]", "i").test(markup);
 +			});
 +			if (!ended || !handler.rest) return false;
@@ -400,6 +467,12 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
 +			stack.length = 0;
 +			lastTag = "";
 +			return true;
++		}
++		function holdsFallback(tagName) {
++			const pos = findTag(tagName);
++			return pos >= 0 && stack.slice(pos + 1).some(function(entry) {
++				return fallbackTag.test(entry.tag);
++			});
 +		}
 +		function closeFallback(tagName) {
 +			const tag = tagName.toLowerCase();
@@ -410,7 +483,25 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  		function parseStartTag(input) {
  			const start = input.match(startTagOpen);
  			if (start) {
-@@ -1321,6 +1350,7 @@ async function processAttribute(attr, attrs, tag, options) {
+@@ -321,7 +357,7 @@ var HTMLParser = class {
+ 			}
+ 		}
+ 		async function closeIfFoundInCurrentTable(tagName) {
+-			if (findTag(tagName) > findTag("table")) {
++			if (findTag(tagName) > findTag("table") && !holdsFallback(tagName)) {
+ 				await parseEndTag("", tagName);
+ 				return true;
+ 			}
+@@ -344,7 +380,7 @@ var HTMLParser = class {
+ 					if (handler.start) await handler.start(lastTag, [], false, "");
+ 				}
+ 			}
+-			if (!handler.html5 && !inline.has(tagName)) while (lastTag && inline.has(lastTag)) await parseEndTag("", lastTag);
++			if (!handler.html5 && !inline.has(tagName)) while (lastTag && inline.has(lastTag) && !fallbackTag.test(lastTag)) await parseEndTag("", lastTag);
+ 			if (closeSelf.has(tagName) && lastTag === tagName) await parseEndTag("", tagName);
+ 			const unary = empty.has(tagName) || tagName === "html" && lastTag === "head" || !!unarySlash;
+ 			const attrs = match.attrs.map(function(args) {
+@@ -1321,6 +1357,7 @@ async function processAttribute(attr, attrs, tag, options) {
  	if (attrValue) attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
  	if (options.removeEmptyAttributes && canDeleteEmptyAttribute(tag, attrName, attrValue, options)) return;
  	if (options.decodeEntities && attrValue) attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, "&amp;$1");
@@ -418,7 +509,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  	return {
  		attr,
  		name: attrName,
-@@ -1484,6 +1514,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -1484,6 +1521,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
  			end: function() {
  				currentTag = "";
  			},
@@ -426,7 +517,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  			chars: async function(text) {
  				if (options.processScripts && specialContentTags.has(currentTag) && options.processScripts.indexOf(currentType) > -1) await scan(text);
  			}
-@@ -1766,9 +1797,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1766,9 +1804,11 @@ async function minifyHTML(value, options, partialMarkup) {
  				}
  				if (!stackNoCollapseWhitespace.length && nextTag !== "html" && !(prevTag && nextTag)) text = collapseWhitespace(text, options, false, false, true);
  			}
@@ -438,7 +529,15 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  			if (options.removeOptionalTags && text) {
  				if (optionalStartTag === "html" || optionalStartTag === "body" && !/^\s/.test(text)) removeStartTag();
  				optionalStartTag = "";
-@@ -1787,8 +1820,10 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1777,6 +1817,7 @@ async function minifyHTML(value, options, partialMarkup) {
+ 			}
+ 			charsPrevTag = /^\s*$/.test(text) ? prevTag : "comment";
+ 			if (options.decodeEntities && text && !specialContentTags.has(currentTag)) text = text.replace(/&((?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?!;)|(?:#?[0-9a-zA-Z]+;))/g, "&amp$1").replace(/</g, "&lt;");
++			if (this.openFallbacks.length && !specialContentTags.has(currentTag)) text = text.replace(/</g, "&lt;");
+ 			if (uidPattern && options.collapseWhitespace && stackNoTrimWhitespace.length) text = text.replace(uidPattern, function(match, prefix, index) {
+ 				return ignoredCustomMarkupChunks[+index][0];
+ 			});
+@@ -1787,8 +1828,10 @@ async function minifyHTML(value, options, partialMarkup) {
  		comment: async function(text, nonStandard) {
  			const prefix = nonStandard ? "<!" : "<!--";
  			const suffix = nonStandard ? ">" : "-->";
@@ -451,7 +550,7 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
  				if (isIgnoredComment(text, options)) text = "<!--" + text + "-->";
  				else text = "";
  			} else text = prefix + text + suffix;
-@@ -1798,6 +1833,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1798,6 +1841,11 @@ async function minifyHTML(value, options, partialMarkup) {
  			}
  			buffer.push(text);
  		},
@@ -466,15 +565,16 @@ diff --git a/dist/htmlminifier.mjs b/dist/htmlminifier.mjs
 diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
 --- a/dist/htmlminifier.umd.bundle.js
 +++ b/dist/htmlminifier.umd.bundle.js
-@@ -45713,6 +45713,7 @@
+@@ -45713,6 +45713,8 @@
  	const startTagOpen = new RegExp("^<" + qnameCapture);
  	const startTagClose = /^\s*(\/?)>/;
  	const endTag = new RegExp("^<\\/" + qnameCapture + "[^>]*>");
 +	const fallbackEnd = /<(?=\/(?:noscript|noframes|noembed)[\s/>])/gi;
++	const fallbackTag = /^(?:noscript|noframes|noembed)$/i;
  	const doctype = /^<!DOCTYPE\s?[^>]+>/i;
  	let IS_REGEX_CAPTURING_BROKEN = false;
  	"x".replace(/x(.)?/g, function(m, g) {
-@@ -45895,6 +45896,7 @@
+@@ -45895,6 +45897,7 @@
  			let lastTag;
  			const attribute = attrForHandler(handler);
  			let last, prevTag, nextTag;
@@ -482,7 +582,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  			while (html) {
  				last = html;
  				if (!lastTag || !special.has(lastTag)) {
-@@ -45903,6 +45905,7 @@
+@@ -45903,6 +45906,7 @@
  						if (html.startsWith("<!--")) {
  							const commentEnd = html.indexOf("-->");
  							if (commentEnd >= 0) {
@@ -490,7 +590,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  								if (handler.comment) await handler.comment(html.substring(4, commentEnd));
  								html = html.substring(commentEnd + 3);
  								prevTag = "";
-@@ -45912,6 +45915,7 @@
+@@ -45912,6 +45916,7 @@
  						if (html.startsWith("<![")) {
  							const conditionalEnd = html.indexOf("]>");
  							if (conditionalEnd >= 0) {
@@ -498,7 +598,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  								if (handler.comment) await handler.comment(html.substring(2, conditionalEnd + 1), true);
  								html = html.substring(conditionalEnd + 2);
  								prevTag = "";
-@@ -45920,6 +45924,7 @@
+@@ -45920,6 +45925,7 @@
  						}
  						const doctypeMatch = html.match(doctype);
  						if (doctypeMatch) {
@@ -506,11 +606,11 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  							if (handler.doctype) handler.doctype(doctypeMatch[0]);
  							html = html.substring(doctypeMatch[0].length);
  							prevTag = "";
-@@ -45927,20 +45932,25 @@
+@@ -45927,20 +45933,25 @@
  						}
  						const endTagMatch = html.match(endTag);
  						if (endTagMatch) {
-+							if (keepRest(endTagMatch[0].slice(2))) continue;
++							if (keepRest(endTagMatch[0].slice(2), holdsFallback(endTagMatch[1]))) continue;
  							html = html.substring(endTagMatch[0].length);
 +							const isOpen = findTag(endTagMatch[1]) >= 0;
  							await replaceAsync(endTagMatch[0], endTag, parseEndTag);
@@ -521,7 +621,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  						const startTagMatch = parseStartTag(html);
  						if (startTagMatch) {
  							html = startTagMatch.rest;
-+							if (/^(?:noscript|noframes|noembed)$/i.test(startTagMatch.tagName)) openFallbacks.push(startTagMatch.tagName.toLowerCase());
++							if (fallbackTag.test(startTagMatch.tagName)) openFallbacks.push(startTagMatch.tagName.toLowerCase());
  							await handleStartTag(startTagMatch);
  							prevTag = startTagMatch.tagName.toLowerCase();
  							continue;
@@ -532,7 +632,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  					let text;
  					if (textEnd >= 0) {
  						text = html.substring(0, textEnd);
-@@ -45961,6 +45971,8 @@
+@@ -45961,6 +45972,8 @@
  				} else {
  					const stackedTag = lastTag.toLowerCase();
  					const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp("([\\s\\S]*?)</" + stackedTag + "[^>]*>", "i"));
@@ -541,12 +641,12 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  					html = await replaceAsync(html, reStackedTag, async (_, text) => {
  						if (stackedTag !== "script" && stackedTag !== "style" && stackedTag !== "noscript") text = text.replace(/<!--([\s\S]*?)-->/g, "$1").replace(/<!\[CDATA\[([\s\S]*?)]]>/g, "$1");
  						if (handler.chars) await handler.chars(text);
-@@ -45971,6 +45983,23 @@
+@@ -45971,6 +45984,29 @@
  				if (html === last) throw new Error("Parse Error: " + html);
  			}
  			if (!handler.partialMarkup) await parseEndTag();
-+			function keepRest(markup) {
-+				const ended = openFallbacks.some(function(tag) {
++			function keepRest(markup, isClosed) {
++				const ended = isClosed || openFallbacks.some(function(tag) {
 +					return new RegExp("</" + tag + "[\\s/>]", "i").test(markup);
 +				});
 +				if (!ended || !handler.rest) return false;
@@ -555,6 +655,12 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
 +				stack.length = 0;
 +				lastTag = "";
 +				return true;
++			}
++			function holdsFallback(tagName) {
++				const pos = findTag(tagName);
++				return pos >= 0 && stack.slice(pos + 1).some(function(entry) {
++					return fallbackTag.test(entry.tag);
++				});
 +			}
 +			function closeFallback(tagName) {
 +				const tag = tagName.toLowerCase();
@@ -565,7 +671,25 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  			function parseStartTag(input) {
  				const start = input.match(startTagOpen);
  				if (start) {
-@@ -46992,6 +47021,7 @@
+@@ -45992,7 +46028,7 @@
+ 				}
+ 			}
+ 			async function closeIfFoundInCurrentTable(tagName) {
+-				if (findTag(tagName) > findTag("table")) {
++				if (findTag(tagName) > findTag("table") && !holdsFallback(tagName)) {
+ 					await parseEndTag("", tagName);
+ 					return true;
+ 				}
+@@ -46015,7 +46051,7 @@
+ 						if (handler.start) await handler.start(lastTag, [], false, "");
+ 					}
+ 				}
+-				if (!handler.html5 && !inline.has(tagName)) while (lastTag && inline.has(lastTag)) await parseEndTag("", lastTag);
++				if (!handler.html5 && !inline.has(tagName)) while (lastTag && inline.has(lastTag) && !fallbackTag.test(lastTag)) await parseEndTag("", lastTag);
+ 				if (closeSelf.has(tagName) && lastTag === tagName) await parseEndTag("", tagName);
+ 				const unary = empty.has(tagName) || tagName === "html" && lastTag === "head" || !!unarySlash;
+ 				const attrs = match.attrs.map(function(args) {
+@@ -46992,6 +47028,7 @@
  		if (attrValue) attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
  		if (options.removeEmptyAttributes && canDeleteEmptyAttribute(tag, attrName, attrValue, options)) return;
  		if (options.decodeEntities && attrValue) attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, "&amp;$1");
@@ -573,7 +697,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  		return {
  			attr,
  			name: attrName,
-@@ -47155,6 +47185,7 @@
+@@ -47155,6 +47192,7 @@
  				end: function() {
  					currentTag = "";
  				},
@@ -581,7 +705,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  				chars: async function(text) {
  					if (options.processScripts && specialContentTags.has(currentTag) && options.processScripts.indexOf(currentType) > -1) await scan(text);
  				}
-@@ -47437,9 +47468,11 @@
+@@ -47437,9 +47475,11 @@
  					}
  					if (!stackNoCollapseWhitespace.length && nextTag !== "html" && !(prevTag && nextTag)) text = collapseWhitespace(text, options, false, false, true);
  				}
@@ -593,7 +717,15 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  				if (options.removeOptionalTags && text) {
  					if (optionalStartTag === "html" || optionalStartTag === "body" && !/^\s/.test(text)) removeStartTag();
  					optionalStartTag = "";
-@@ -47458,8 +47491,10 @@
+@@ -47448,6 +47488,7 @@
+ 				}
+ 				charsPrevTag = /^\s*$/.test(text) ? prevTag : "comment";
+ 				if (options.decodeEntities && text && !specialContentTags.has(currentTag)) text = text.replace(/&((?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?!;)|(?:#?[0-9a-zA-Z]+;))/g, "&amp$1").replace(/</g, "&lt;");
++				if (this.openFallbacks.length && !specialContentTags.has(currentTag)) text = text.replace(/</g, "&lt;");
+ 				if (uidPattern && options.collapseWhitespace && stackNoTrimWhitespace.length) text = text.replace(uidPattern, function(match, prefix, index) {
+ 					return ignoredCustomMarkupChunks[+index][0];
+ 				});
+@@ -47458,8 +47499,10 @@
  			comment: async function(text, nonStandard) {
  				const prefix = nonStandard ? "<!" : "<!--";
  				const suffix = nonStandard ? ">" : "-->";
@@ -606,7 +738,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  					if (isIgnoredComment(text, options)) text = "<!--" + text + "-->";
  					else text = "";
  				} else text = prefix + text + suffix;
-@@ -47469,6 +47504,11 @@
+@@ -47469,6 +47512,11 @@
  				}
  				buffer.push(text);
  			},
@@ -672,7 +804,18 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
        if (options.removeOptionalTags && text) {
          // <html> may be omitted if first thing inside is not comment
          // <body> may be omitted if first thing inside is not space, comment, <meta>, <link>, <script>, <style> or <template>
-@@ -1524,7 +1536,8 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1509,6 +1521,10 @@ async function minifyHTML(value, options, partialMarkup) {
+           )
+           .replace(/</g, '&lt;');
+       }
++      // Text may join what follows a removed node, and make up an end tag with it
++      if (this.openFallbacks.length && !specialContentTags.has(currentTag)) {
++        text = text.replace(/</g, '&lt;');
++      }
+       if (uidPattern && options.collapseWhitespace && stackNoTrimWhitespace.length) {
+         text = text.replace(uidPattern, function (match, prefix, index) {
+           return ignoredCustomMarkupChunks[+index][0];
+@@ -1524,7 +1540,8 @@ async function minifyHTML(value, options, partialMarkup) {
        const prefix = nonStandard ? '<!' : '<!--';
        const suffix = nonStandard ? '>' : '-->';
        if (isConditionalComment(text)) {
@@ -682,7 +825,7 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
        } else if (options.removeComments) {
          if (isIgnoredComment(text, options)) {
            text = '<!--' + text + '-->';
-@@ -1541,6 +1554,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1541,6 +1558,11 @@ async function minifyHTML(value, options, partialMarkup) {
        }
        buffer.push(text);
      },
@@ -697,18 +840,19 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
 diff --git a/src/htmlparser.js b/src/htmlparser.js
 --- a/src/htmlparser.js
 +++ b/src/htmlparser.js
-@@ -65,6 +65,10 @@ const startTagClose = /^\s*(\/?)>/;
+@@ -65,6 +65,11 @@ const startTagClose = /^\s*(\/?)>/;
  export const endTag = new RegExp('^<\\/' + qnameCapture + '[^>]*>');
  const doctype = /^<!DOCTYPE\s?[^>]+>/i;
  
 +// Browsers (with scripting enabled) read the content of these elements as text that ends at the
 +// first matching end tag, even one in an attribute value, comment, script, or style sheet
++const fallbackTag = /^(?:noscript|noframes|noembed)$/i;
 +export const fallbackEnd = /<(?=\/(?:noscript|noframes|noembed)[\s/>])/gi;
 +
  let IS_REGEX_CAPTURING_BROKEN = false;
  'x'.replace(/x(.)?/g, function (m, g) {
    IS_REGEX_CAPTURING_BROKEN = g === '';
-@@ -150,6 +154,8 @@ export class HTMLParser {
+@@ -150,6 +155,8 @@ export class HTMLParser {
      let lastTag;
      const attribute = attrForHandler(handler);
      let last, prevTag, nextTag;
@@ -717,7 +861,7 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
      while (html) {
        last = html;
        // Make sure we're not in a script or style element
-@@ -161,6 +167,9 @@ export class HTMLParser {
+@@ -161,6 +168,9 @@ export class HTMLParser {
              const commentEnd = html.indexOf('-->');
  
              if (commentEnd >= 0) {
@@ -727,7 +871,7 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
                if (handler.comment) {
                  await handler.comment(html.substring(4, commentEnd));
                }
-@@ -175,6 +184,9 @@ export class HTMLParser {
+@@ -175,6 +185,9 @@ export class HTMLParser {
              const conditionalEnd = html.indexOf(']>');
  
              if (conditionalEnd >= 0) {
@@ -737,7 +881,7 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
                if (handler.comment) {
                  await handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
                }
-@@ -187,6 +199,9 @@ export class HTMLParser {
+@@ -187,6 +200,9 @@ export class HTMLParser {
            // Doctype:
            const doctypeMatch = html.match(doctype);
            if (doctypeMatch) {
@@ -747,11 +891,11 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
              if (handler.doctype) {
                handler.doctype(doctypeMatch[0]);
              }
-@@ -198,8 +213,15 @@ export class HTMLParser {
+@@ -198,8 +214,15 @@ export class HTMLParser {
            // End tag:
            const endTagMatch = html.match(endTag);
            if (endTagMatch) {
-+            if (keepRest(endTagMatch[0].slice(2))) {
++            if (keepRest(endTagMatch[0].slice(2), holdsFallback(endTagMatch[1]))) {
 +              continue;
 +            }
              html = html.substring(endTagMatch[0].length);
@@ -763,17 +907,17 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
              prevTag = '/' + endTagMatch[1].toLowerCase();
              continue;
            }
-@@ -208,6 +230,9 @@ export class HTMLParser {
+@@ -208,6 +231,9 @@ export class HTMLParser {
            const startTagMatch = parseStartTag(html);
            if (startTagMatch) {
              html = startTagMatch.rest;
-+            if (/^(?:noscript|noframes|noembed)$/i.test(startTagMatch.tagName)) {
++            if (fallbackTag.test(startTagMatch.tagName)) {
 +              openFallbacks.push(startTagMatch.tagName.toLowerCase());
 +            }
              await handleStartTag(startTagMatch);
              prevTag = startTagMatch.tagName.toLowerCase();
              continue;
-@@ -219,6 +244,10 @@ export class HTMLParser {
+@@ -219,6 +245,10 @@ export class HTMLParser {
            }
          }
  
@@ -784,7 +928,7 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
          let text;
          if (textEnd >= 0) {
            text = html.substring(0, textEnd);
-@@ -249,6 +278,10 @@ export class HTMLParser {
+@@ -249,6 +279,10 @@ export class HTMLParser {
          const stackedTag = lastTag.toLowerCase();
          const reStackedTag =
            reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
@@ -795,14 +939,14 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
  
          html = await replaceAsync(html, reStackedTag, async (_, text) => {
            if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
-@@ -275,6 +308,31 @@ export class HTMLParser {
+@@ -275,6 +309,39 @@ export class HTMLParser {
        await parseEndTag();
      }
  
 +    // Where browsers end an open element within `markup`, they read what follows in another place
 +    // than this parser does, so that only the source is safe to write from there on
-+    function keepRest(markup) {
-+      const ended = openFallbacks.some(function (tag) {
++    function keepRest(markup, isClosed) {
++      const ended = isClosed || openFallbacks.some(function (tag) {
 +        return new RegExp('</' + tag + '[\\s/>]', 'i').test(markup);
 +      });
 +      if (!ended || !handler.rest) {
@@ -813,6 +957,14 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
 +      stack.length = 0;
 +      lastTag = '';
 +      return true;
++    }
++
++    // Whether closing this element would close one of those elements within it, too
++    function holdsFallback(tagName) {
++      const pos = findTag(tagName);
++      return pos >= 0 && stack.slice(pos + 1).some(function (entry) {
++        return fallbackTag.test(entry.tag);
++      });
 +    }
 +
 +    function closeFallback(tagName) {
@@ -827,3 +979,21 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
      function parseStartTag(input) {
        const start = input.match(startTagOpen);
        if (start) {
+@@ -298,7 +365,7 @@ export class HTMLParser {
+ 
+     async function closeIfFoundInCurrentTable(tagName) {
+       // Sections of an outer table stay open while a nested table is parsed
+-      if (findTag(tagName) > findTag('table')) {
++      if (findTag(tagName) > findTag('table') && !holdsFallback(tagName)) {
+         await parseEndTag('', tagName);
+         return true;
+       }
+@@ -328,7 +395,7 @@ export class HTMLParser {
+       }
+ 
+       if (!handler.html5 && !inline.has(tagName)) {
+-        while (lastTag && inline.has(lastTag)) {
++        while (lastTag && inline.has(lastTag) && !fallbackTag.test(lastTag)) {
+           await parseEndTag('', lastTag);
+         }
+       }
