@@ -1,5 +1,4 @@
 diff --git a/src/htmlminifier.js b/src/htmlminifier.js
-index 91b7d18..1ca9cba 100644
 --- a/src/htmlminifier.js
 +++ b/src/htmlminifier.js
 @@ -8,14 +8,144 @@ var TokenChain = require('./tokenchain');
@@ -357,7 +356,7 @@ index 91b7d18..1ca9cba 100644
    }
  
    return {
-@@ -637,6 +818,343 @@ function identity(value) {
+@@ -637,6 +818,342 @@ function identity(value) {
    return value;
  }
  
@@ -405,18 +404,17 @@ index 91b7d18..1ca9cba 100644
 +  output = options.restoreFragments(output);
 +  return templateDelimiters.some(function(pair) {
 +    return countOccurrences(output, pair[0]) > countOccurrences(source, pair[0]) ||
-+      (pair[1].length > 1 && output.indexOf(pair[0]) !== -1 &&
-+        countOccurrences(output, pair[1]) > countOccurrences(source, pair[1]));
++      (pair[1].length > 1 && output.indexOf(pair[0]) !== -1 && output.split(pair[1]).length > source.split(pair[1]).length);
 +  }) || matchCustomFragments(output, options).length > matchCustomFragments(source, options).length;
 +}
 +
 +// Whether a delimiter starts in `before` and ends in `after`
 +function joinsDelimiter(before, after) {
 +  return before !== '' && templateDelimiters.some(function(pair) {
-+    return pair.some(function(part) {
-+      if (part.length < 2) return false;
++    // Closing delimiters of one character are too common to look for
++    return pair.some(function (part) {
 +      const index = (before + after).lastIndexOf(part, before.length - 1);
-+      return index !== -1 && index + part.length > before.length;
++      return part.length > 1 && index !== -1 && index + part.length > before.length;
 +    });
 +  });
 +}
@@ -499,7 +497,7 @@ index 91b7d18..1ca9cba 100644
 +        if (close !== -1 && close < index + pair[0].length) {
 +          close = string.indexOf(pair[1], index + pair[0].length);
 +        }
-+        // Check both ends of a long expression without unbounded slices
++        // Long code is compared by its start and end
 +        const code = close === -1 ? string.substr(index, 32) : string.slice(index, Math.min(close + pair[1].length, index + 200));
 +        const end = close + pair[1].length;
 +        if (isRevealed(code, close === -1 && index + 32 >= string.length) ||
@@ -552,7 +550,7 @@ index 91b7d18..1ca9cba 100644
 +}
 +
 +function findStringsCSS(code) {
-+  return (code.match(/\/\*[\s\S]*?(?:\*\/|$)|"[^"\\]*(?:\\[\s\S][^"\\]*)*(?:"|$)|'[^'\\]*(?:\\[\s\S][^'\\]*)*(?:'|$)|url\(\s*[^"'\s)][^)]*(?:\)|$)/gi) || []).filter(function(string) {
++  return (code.match(/\/\*[\s\S]*?(?:\*\/|$)|"[^"\\]*(?:\\[\s\S]?[^"\\]*)*(?:"|$)|'[^'\\]*(?:\\[\s\S]?[^'\\]*)*(?:'|$)|url\(\s*[^"'\s)][^)]*(?:\)|$)/gi) || []).filter(function(string) {
 +    return string.slice(0, 2) !== '/*';
 +  }).map(function(string) {
 +    return decodeEscapesCSS(string.replace(/^(?:url\(|["'])|["')]$/gi, ''), false);
@@ -590,13 +588,13 @@ index 91b7d18..1ca9cba 100644
 +    if (typeof output !== 'string' || output === text) {
 +      return output;
 +    }
-+    if (formsDelimiters(text, output, options)) return text;
 +    const restored = options.restoreFragments(output);
 +    if (!matchCustomFragments(restored, options).length && !templateDelimiters.some(function(pair) {
 +      return restored.indexOf(pair[0]) !== -1;
 +    })) {
 +      return output;
 +    }
++    // Only strings are looked at, as ordinary code holds delimiters, too (`[[1, 2]]`, `if(a){{let b}}`)
 +    return revealsTemplateCode(findStringsJS(output), text, output, options, decodeEscapesJS) ? text : output;
 +  };
 +
@@ -701,7 +699,7 @@ index 91b7d18..1ca9cba 100644
  function processOptions(values) {
    var options = {
      name: function(name) {
-@@ -679,7 +1197,7 @@ function processOptions(values) {
+@@ -679,7 +1196,7 @@ function processOptions(values) {
          value = {};
        }
        options.minifyCSS = function(text, type) {
@@ -710,7 +708,7 @@ index 91b7d18..1ca9cba 100644
            return prefix + quote + options.minifyURLs(url) + quote + suffix;
          });
          var cleanCssOutput = new CleanCSS(value).minify(wrapCSS(text, type));
-@@ -700,7 +1218,7 @@ function processOptions(values) {
+@@ -700,7 +1217,7 @@ function processOptions(values) {
        (value.parse || (value.parse = {})).bare_returns = false;
        options.minifyJS = function(text, inline) {
          var start = text.match(/^\s*<!--.*/);
@@ -719,7 +717,7 @@ index 91b7d18..1ca9cba 100644
          value.parse.bare_returns = inline;
          var result = Terser.minify(code, value);
          if (result.error) {
-@@ -722,7 +1240,27 @@ function processOptions(values) {
+@@ -722,7 +1239,27 @@ function processOptions(values) {
        }
        options.minifyURLs = function(text) {
          try {
@@ -748,7 +746,7 @@ index 91b7d18..1ca9cba 100644
          }
          catch (err) {
            options.log(err);
-@@ -734,6 +1272,8 @@ function processOptions(values) {
+@@ -734,6 +1271,8 @@ function processOptions(values) {
        options[key] = value;
      }
    });
@@ -757,7 +755,7 @@ index 91b7d18..1ca9cba 100644
    return options;
  }
  
-@@ -768,6 +1308,7 @@ function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -768,6 +1307,7 @@ function createSortFns(value, options, uidIgnore, uidAttr) {
    function scan(input) {
      var currentTag, currentType;
      new HTMLParser(input, {
@@ -765,7 +763,7 @@ index 91b7d18..1ca9cba 100644
        start: function(tag, attrs) {
          if (attrChains) {
            if (!attrChains[tag]) {
-@@ -831,12 +1372,37 @@ function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -831,12 +1371,37 @@ function createSortFns(value, options, uidIgnore, uidAttr) {
    }
  }
  
@@ -803,7 +801,7 @@ index 91b7d18..1ca9cba 100644
        charsPrevTag,
        currentChars = '',
        hasChars,
-@@ -856,7 +1422,11 @@ function minify(value, options, partialMarkup) {
+@@ -856,7 +1421,11 @@ function minify(value, options, partialMarkup) {
    // so that we don't have to worry what's there.
    // for all we care there might be
    // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
@@ -816,7 +814,7 @@ index 91b7d18..1ca9cba 100644
      if (!uidIgnore) {
        uidIgnore = uniqueId(value);
        var pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
-@@ -877,16 +1447,21 @@ function minify(value, options, partialMarkup) {
+@@ -877,16 +1446,21 @@ function minify(value, options, partialMarkup) {
      return re.source;
    });
    if (customFragments.length) {
@@ -842,7 +840,7 @@ index 91b7d18..1ca9cba 100644
                  var chunks = ignoredCustomMarkupChunks[+index];
                  return chunks[1] + uidAttr + index + uidAttr + chunks[2];
                });
-@@ -894,7 +1469,7 @@ function minify(value, options, partialMarkup) {
+@@ -894,7 +1468,7 @@ function minify(value, options, partialMarkup) {
                new CleanCSS().minify(wrapCSS(text, type)).warnings.forEach(function(warning) {
                  var match = uidPattern.exec(warning);
                  if (match) {
@@ -851,7 +849,7 @@ index 91b7d18..1ca9cba 100644
                    text = text.replace(id, ignoreCSS(id));
                    ids.push(id);
                  }
-@@ -910,7 +1485,7 @@ function minify(value, options, partialMarkup) {
+@@ -910,7 +1484,7 @@ function minify(value, options, partialMarkup) {
          if (options.minifyJS) {
            options.minifyJS = (function(fn) {
              return function(text, type) {
@@ -860,7 +858,7 @@ index 91b7d18..1ca9cba 100644
                  var chunks = ignoredCustomMarkupChunks[+index];
                  return chunks[1] + uidAttr + index + uidAttr + chunks[2];
                }), type);
-@@ -919,7 +1494,8 @@ function minify(value, options, partialMarkup) {
+@@ -919,7 +1493,8 @@ function minify(value, options, partialMarkup) {
          }
        }
        var token = uidAttr + ignoredCustomMarkupChunks.length + uidAttr;
@@ -870,7 +868,7 @@ index 91b7d18..1ca9cba 100644
        return '\t' + token + '\t';
      });
    }
-@@ -943,6 +1519,7 @@ function minify(value, options, partialMarkup) {
+@@ -943,6 +1518,7 @@ function minify(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -878,7 +876,7 @@ index 91b7d18..1ca9cba 100644
    }
  
    function removeEndTag() {
-@@ -951,20 +1528,32 @@ function minify(value, options, partialMarkup) {
+@@ -951,20 +1527,32 @@ function minify(value, options, partialMarkup) {
        index--;
      }
      buffer.length = Math.max(0, index);
@@ -919,7 +917,7 @@ index 91b7d18..1ca9cba 100644
    }
  
    // look for trailing whitespaces from previously processed text
-@@ -989,7 +1578,7 @@ function minify(value, options, partialMarkup) {
+@@ -989,7 +1577,7 @@ function minify(value, options, partialMarkup) {
      html5: options.html5,
  
      start: function(tag, attrs, unary, unarySlash, autoGenerated) {
@@ -928,7 +926,7 @@ index 91b7d18..1ca9cba 100644
          options = Object.create(options);
          options.caseSensitive = true;
          options.keepClosingSlash = true;
-@@ -1075,7 +1664,7 @@ function minify(value, options, partialMarkup) {
+@@ -1075,7 +1663,7 @@ function minify(value, options, partialMarkup) {
        }
      },
      end: function(tag, attrs, autoGenerated) {
@@ -937,7 +935,7 @@ index 91b7d18..1ca9cba 100644
          options = Object.getPrototypeOf(options);
        }
        tag = options.name(tag);
-@@ -1143,8 +1732,12 @@ function minify(value, options, partialMarkup) {
+@@ -1143,8 +1731,12 @@ function minify(value, options, partialMarkup) {
      chars: function(text, prevTag, nextTag) {
        prevTag = prevTag === '' ? 'comment' : prevTag;
        nextTag = nextTag === '' ? 'comment' : nextTag;
@@ -951,7 +949,7 @@ index 91b7d18..1ca9cba 100644
        }
        if (options.collapseWhitespace) {
          if (!stackNoTrimWhitespace.length) {
-@@ -1156,9 +1749,9 @@ function minify(value, options, partialMarkup) {
+@@ -1156,9 +1748,9 @@ function minify(value, options, partialMarkup) {
                }
                if (buffer.length > 1 && (!prevComment || !options.conservativeCollapse && / $/.test(currentChars))) {
                  var charsIndex = buffer.length - 2;
@@ -963,7 +961,7 @@ index 91b7d18..1ca9cba 100644
                  });
                }
              }
-@@ -1192,7 +1785,7 @@ function minify(value, options, partialMarkup) {
+@@ -1192,7 +1784,7 @@ function minify(value, options, partialMarkup) {
          }
        }
        if (options.processScripts && specialContentTags(currentTag)) {
@@ -972,7 +970,7 @@ index 91b7d18..1ca9cba 100644
        }
        if (isExecutableScript(currentTag, currentAttrs)) {
          text = options.minifyJS(text);
-@@ -1215,7 +1808,7 @@ function minify(value, options, partialMarkup) {
+@@ -1215,7 +1807,7 @@ function minify(value, options, partialMarkup) {
          optionalEndTag = '';
        }
        charsPrevTag = /^\s*$/.test(text) ? prevTag : 'comment';
@@ -981,7 +979,7 @@ index 91b7d18..1ca9cba 100644
          // Escape any `&` symbols that start either:
          // 1) a legacy named character reference (i.e. one that doesn't end with `;`)
          // 2) or any other character reference (i.e. one that does end with `;`)
-@@ -1224,7 +1817,7 @@ function minify(value, options, partialMarkup) {
+@@ -1224,7 +1816,7 @@ function minify(value, options, partialMarkup) {
          text = text.replace(/&((?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?!;)|(?:#?[0-9a-zA-Z]+;))/g, '&amp$1').replace(/</g, '&lt;');
        }
        if (uidPattern && options.collapseWhitespace && stackNoTrimWhitespace.length) {
@@ -990,7 +988,7 @@ index 91b7d18..1ca9cba 100644
            return ignoredCustomMarkupChunks[+index][0];
          });
        }
-@@ -1258,6 +1851,13 @@ function minify(value, options, partialMarkup) {
+@@ -1258,6 +1850,13 @@ function minify(value, options, partialMarkup) {
        }
        buffer.push(text);
      },
@@ -1004,7 +1002,7 @@ index 91b7d18..1ca9cba 100644
      doctype: function(doctype) {
        buffer.push(options.useShortDoctype ? '<!doctype' +
          (options.removeTagWhitespace ? '' : ' ') + 'html>' :
-@@ -1280,8 +1880,14 @@ function minify(value, options, partialMarkup) {
+@@ -1280,8 +1879,14 @@ function minify(value, options, partialMarkup) {
      squashTrailingWhitespace('br');
    }
  
@@ -1021,7 +1019,7 @@ index 91b7d18..1ca9cba 100644
        var chunk = ignoredCustomMarkupChunks[+index][0];
        if (options.collapseWhitespace) {
          if (prefix !== '\t') {
-@@ -1290,10 +1896,11 @@ function minify(value, options, partialMarkup) {
+@@ -1290,10 +1895,11 @@ function minify(value, options, partialMarkup) {
          if (suffix !== '\t') {
            chunk += suffix;
          }
@@ -1034,7 +1032,7 @@ index 91b7d18..1ca9cba 100644
        }
        return chunk;
      });
-@@ -1302,6 +1909,13 @@ function minify(value, options, partialMarkup) {
+@@ -1302,6 +1908,13 @@ function minify(value, options, partialMarkup) {
        return ignoredMarkupChunks[+index];
      });
    } : identity);
@@ -1048,15 +1046,31 @@ index 91b7d18..1ca9cba 100644
  }
  
  function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
-@@ -1322,6 +1936,11 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
-       if (len > 0 && line.length > maxLineLength) {
+@@ -1309,6 +1922,8 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
+   var maxLineLength = options.maxLineLength;
+   if (maxLineLength) {
+     var line = '', lines = [];
++    // Whether a line break has to stay that keeps delimiters apart
++    let breaks = false;
+     while (results.length) {
+       var len = line.length;
+       var end = results[0].indexOf('\n');
+@@ -1319,9 +1934,17 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
+         line += restoreIgnore(restoreCustom(results[0].slice(0, end)));
+         results[0] = results[0].slice(end + 1);
+       }
+-      if (len > 0 && line.length > maxLineLength) {
++      const wraps = len > 0 && line.length > maxLineLength;
++      if (breaks && (end >= 0 || line.length > len)) {
++        if (!wraps && line.length > len) {
++          line = line.slice(0, len) + '\n' + line.slice(len);
++        }
++        breaks = false;
++      }
++      if (wraps) {
          lines.push(line.slice(0, len));
          line = line.slice(len);
-+        // Keep a line break that keeps delimiters apart
-+        if (end >= 0 && /[<{[$#@*!-]$/.test(line)) {
-+          lines.push(line);
-+          line = '';
-+        }
++        breaks = end >= 0 && /[<{[$#@*!}\])%?-]$/.test(line);
        }
        else if (end >= 0) {
          lines.push(line);
