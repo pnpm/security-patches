@@ -292,7 +292,7 @@ index 7c67917..f4a059d 100644
      throw new Error('Invalid key generation algorithm: ' + algorithm);
    }
 diff --git a/lib/x509.js b/lib/x509.js
-index 5dce82d..78b4c35 100644
+index 5dce82d..1dd4a62 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -183,6 +183,7 @@ var x509CertificateValidator = {
@@ -446,11 +446,11 @@ index 5dce82d..78b4c35 100644
 -  } else {
 -    e.value = ext.value[1].value;
 +    extnValue = ext.value[2];
-   }
++  }
 +  if(!extnValue || extnValue.tagClass !== asn1.Class.UNIVERSAL ||
 +    extnValue.type !== asn1.Type.OCTETSTRING || extnValue.constructed) {
 +    throw new Error('Extension value is not an OCTET STRING.');
-+  }
+   }
 +  e.value = extnValue.value;
    // if the oid is known, get its name
    if(e.id in oids) {
@@ -532,7 +532,52 @@ index 5dce82d..78b4c35 100644
        }
        fullNameGeneralNames.value.push(asn1.create(
          asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
-@@ -3090,7 +3150,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -2945,6 +3005,44 @@ pki.certificateError = {
+   unknown_ca: 'forge.pki.UnknownCertificateAuthority'
+ };
+ 
++/**
++ * Checks that a certificate from the CA store, which is not in the chain, may
++ * issue the last certificate in the chain. Missing extensions are accepted
++ * (RFC 5280 6.2 leaves the checks of a trust anchor to the implementation).
++ *
++ * @param issuer the certificate from the CA store.
++ * @param certs the certificate chain.
++ * @param depth the depth of the last certificate in the chain.
++ *
++ * @return null if the issuer is acceptable, an error if not.
++ */
++function _checkStoreIssuer(issuer, certs, depth) {
++  var message = null;
++  // by id, as deprecated OIDs are also named 'basicConstraints'
++  var bcExt = issuer.getExtension({id: '2.5.29.19'});
++  var keyUsageExt = issuer.getExtension({id: '2.5.29.15'});
++  if((bcExt !== null && !bcExt.cA) ||
++    (keyUsageExt !== null && !keyUsageExt.keyCertSign)) {
++    message = 'Certificate issuer in the CA store is not a CA.';
++  } else if(bcExt !== null && 'pathLenConstraint' in bcExt) {
++    // self-issued certificates don't count (RFC 5280 4.2.1.9)
++    var pathLen = 0;
++    for(var i = 1; i <= depth; ++i) {
++      if(!certs[i].isIssuer(certs[i])) {
++        ++pathLen;
++      }
++    }
++    if(pathLen > bcExt.pathLenConstraint) {
++      message =
++        'Certificate basicConstraints pathLenConstraint violated.';
++    }
++  }
++  return message === null ? null : {
++    message: message,
++    error: pki.certificateError.bad_certificate
++  };
++}
++
+ /**
+  * Verifies a certificate chain against the given Certificate Authority store
+  * with an optional custom verify callback.
+@@ -3090,7 +3188,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
      7. The other steps in the algorithm for basic path processing involve
         handling the policy extension which is not presently supported in this
         implementation. Instead, if a critical policy extension is found, the
@@ -542,7 +587,52 @@ index 5dce82d..78b4c35 100644
      8. If the certificate is not the first or if its the only certificate in
         the chain (having no parent from the CA store or is self-signed) and it
         has a critical key usage extension, verify that the keyCertSign bit is
-@@ -3220,22 +3281,34 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3130,10 +3229,13 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+   var first = true;
+   var error = null;
+   var depth = 0;
++  // not passed to the verify callback, which could change it
++  var issuerCerts = chain.slice(0);
+   do {
+     var cert = chain.shift();
+     var parent = null;
+     var selfSigned = false;
++    var issuerError = null;
+ 
+     if(validityCheckDate) {
+       // 1. check valid time
+@@ -3171,17 +3273,23 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+         // where an old intermediate certificate seems to have a matching parent
+         // but none of the parents actually verify ... but the intermediate
+         // is in the CA and it should pass this check; needs investigation
+-        var parents = parent;
+-        if(!forge.util.isArray(parents)) {
+-          parents = [parents];
+-        }
++        // copy the CA store's array so that shift() below does not remove
++        // certificates from the store
++        var parents = forge.util.isArray(parent) ? parent.slice() : [parent];
+ 
+         // try to verify with each possible parent (typically only one)
+         var verified = false;
+-        while(!verified && parents.length > 0) {
+-          parent = parents.shift();
++        while((!verified || issuerError) && parents.length > 0) {
++          var candidate = parents.shift();
+           try {
+-            verified = parent.verify(cert);
++            if(candidate.verify(cert)) {
++              verified = true;
++              parent = candidate;
++              // an issuer from the CA store is not checked as part of the
++              // chain below
++              issuerError = (chain.length === 0 && !selfSigned) ?
++                _checkStoreIssuer(candidate, issuerCerts, depth) : null;
++            }
+           } catch(ex) {
+             // failure to verify, don't care why, try next one
+           }
+@@ -3220,22 +3328,34 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
  
      // 6. TODO: check names against excluded names tree
  
@@ -579,6 +669,19 @@ index 5dce82d..78b4c35 100644
        }
      }
  
+@@ -3293,6 +3413,12 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+       }
+     }
+ 
++    // report a problem with the issuer from the CA store, unless cert is
++    // trusted itself
++    if(error === null && issuerError && !caStore.hasCertificate(cert)) {
++      error = issuerError;
++    }
++
+     // call application callback
+     var vfd = (error === null) ? true : error.error;
+     var ret = options.verify ? options.verify(vfd, depth, certs) : vfd;
 diff --git a/lib/pkcs12.js b/lib/pkcs12.js
 index cd06c49..c35b4f0 100644
 --- a/lib/pkcs12.js
