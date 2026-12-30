@@ -1,8 +1,8 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index caa2b86aa5a567df33cef4bda3c7a97794f439f8..1506cf8779a5396eeb9d2d5b8c1957e5e2afd3d5 100644
+index caa2b86aa5a567df33cef4bda3c7a97794f439f8..9092d392a4dbc7dabdd2c48d8e0298cb329ba988 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -316,6 +316,95 @@ const analyzeRepeatedExtglob = (body, options) => {
+@@ -316,6 +316,101 @@ const analyzeRepeatedExtglob = (body, options) => {
    return { risky: false };
  };
  
@@ -11,8 +11,8 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..1506cf8779a5396eeb9d2d5b8c1957e5
 +// exponentially. A body that is one `!(...)`, or that is a sequence of
 +// stars and single-segment characters, matches every repetition of itself:
 +// its first star absorbs the repeats, so the repetition is dropped. Any
-+// other body with a wildcard is risky. Reads the parser's tokens of a
-+// single-branch body.
++// other body with a wildcard is risky. Uses the parser's tokens to tell
++// wildcard stars from extglob openers.
 +const SEGMENT_TOKEN_TYPES = new Set(['text', 'star', 'qmark', 'dot', 'bracket', 'plus', 'comma']);
 +
 +// Quoted text is appended to the previous token, so slashes are checked in
@@ -32,7 +32,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..1506cf8779a5396eeb9d2d5b8c1957e5
 +  }
 +};
 +
-+const analyzeWildcardBody = (body, bodyTokens, windows) => {
++const analyzeWildcardBody = (body, bodyTokens, windows, conditions) => {
 +  const opensExtglob = index => {
 +    const next = bodyTokens[index + 1];
 +    return next !== undefined && next.type === 'paren' && next.extglob === true && next.value[0] === '(';
@@ -46,11 +46,17 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..1506cf8779a5396eeb9d2d5b8c1957e5
 +    return { risky: false };
 +  }
 +
-+  // Each repeat consumes a separator. Keep the quantifier only when
-+  // the rest of the body cannot consume that separator (including bash stars).
++  // Different alternatives can consume different parts of a repetition.
++  // The single-branch simplifications below do not apply to a union.
++  if (conditions > 1) return { risky: true };
++
++  // With one mandatory separator and stars on only one side, the
++  // adjacent repeats have a fixed boundary within each segment.
 +  const slash = bodyTokens.findIndex(tok => tok.type === 'slash');
 +  const star = constants.globChars(windows).STAR;
-+  if (slash !== -1 && (slash === 0 || slash === bodyTokens.length - 1) &&
++  const noStar = tok => tok.type !== 'star';
++  if (slash !== -1 &&
++    (bodyTokens.slice(0, slash).every(noStar) || bodyTokens.slice(slash + 1).every(noStar)) &&
 +    body.indexOf('/') === body.lastIndexOf('/') && !(windows && body.includes('\\\\')) &&
 +    bodyTokens.every((tok, i) => {
 +      if (i === slash) return true;
@@ -98,7 +104,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..1506cf8779a5396eeb9d2d5b8c1957e5
  /**
   * Parse the given input string.
   * @param {String} input
-@@ -481,8 +570,9 @@ const parse = (input, options) => {
+@@ -481,8 +576,9 @@ const parse = (input, options) => {
  
      if (tok.value || tok.output) append(tok);
      if (prev && prev.type === 'text' && tok.type === 'text') {
@@ -109,7 +115,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..1506cf8779a5396eeb9d2d5b8c1957e5
        return;
      }
  
-@@ -510,7 +600,16 @@ const parse = (input, options) => {
+@@ -510,7 +606,15 @@ const parse = (input, options) => {
    const extglobClose = token => {
      const literal = input.slice(token.startIndex, state.index + 1);
      const body = input.slice(token.startIndex + 2, state.index);
@@ -118,16 +124,15 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..1506cf8779a5396eeb9d2d5b8c1957e5
 +
 +    if (
 +      !analysis.risky &&
-+      token.conditions === 1 &&
 +      opts.maxExtglobRecursion !== false &&
 +      (token.type === 'plus' || token.type === 'star')
 +    ) {
-+      analysis = analyzeWildcardBody(body, tokens.slice(token.tokensIndex + 2), win32);
++      analysis = analyzeWildcardBody(body, tokens.slice(token.tokensIndex + 2), win32, token.conditions);
 +    }
  
      if ((token.type === 'plus' || token.type === 'star') && analysis.risky) {
        const safeOutput = analysis.safeOutput
-@@ -536,6 +635,10 @@ const parse = (input, options) => {
+@@ -536,6 +640,10 @@ const parse = (input, options) => {
        return;
      }
  
