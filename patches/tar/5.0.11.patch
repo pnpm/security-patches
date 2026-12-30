@@ -43,7 +43,7 @@ index a37aa52..69c0894 100644
        p.add(file)
    }
 diff --git a/lib/header.js b/lib/header.js
-index 5d88f6c..07aaa88 100644
+index 5d88f6c..f3b23a6 100644
 --- a/lib/header.js
 +++ b/lib/header.js
 @@ -53,19 +53,18 @@ class Header {
@@ -90,6 +90,15 @@ index 5d88f6c..07aaa88 100644
        this.uname = decString(buf, off + 265, 32)
        this.gname = decString(buf, off + 297, 32)
        this.devmaj = decNumber(buf, off + 329, 8)
+@@ -111,7 +117,7 @@ class Header {
+       // we slurp in everything except for the path attribute in
+       // a global extended header, because that's weird.
+       if (ex[k] !== null && ex[k] !== undefined &&
+-          !(global && k === 'path'))
++          !(global && k === 'path') && !(k === 'size' && ex[k] === 0))
+         this[k] = ex[k]
+     }
+   }
 @@ -244,6 +250,31 @@ const decNumber = (buf, off, size) =>
    buf[off] & 0x80 ? large.parse(buf.slice(off, off + size))
      : decSmallNumber(buf, off, size)
@@ -123,7 +132,7 @@ index 5d88f6c..07aaa88 100644
  
  const decSmallNumber = (buf, off, size) =>
 diff --git a/lib/parse.js b/lib/parse.js
-index d9a49ad..9a6822c 100644
+index d9a49ad..4230e01 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
 @@ -26,6 +26,8 @@ const Header = require('./header.js')
@@ -197,22 +206,107 @@ index d9a49ad..9a6822c 100644
      this[EX] = null
      this[GEX] = null
      this[ENDED] = false
-@@ -145,7 +188,13 @@ module.exports = warner(class Parser extends EE {
+@@ -124,10 +167,41 @@ module.exports = warner(class Parser extends EE {
+     if (this[SAW_VALID_ENTRY] === null)
+       this[SAW_VALID_ENTRY] = false
+     let header
++    let decodeError
+     try {
+       header = new Header(chunk, position, this[EX], this[GEX])
+     } catch (er) {
+-      return this.warn('TAR_ENTRY_INVALID', er)
++      // Decode only the fields needed to find the next header. Check
++      // the checksum against the original block, before clearing fields.
++      const block = chunk.subarray(position, position + 512)
++      let sum = 8 * 32
++      for (let i = 0; i < 512; i++) {
++        if (i < 148 || i >= 156) sum += block[i]
++      }
++      const copy = Buffer.from(block)
++      copy.fill(0, 100, 124)
++      copy.fill(0, 136, 148)
++      copy.fill(0, 329, 345)
++      copy.fill(0, 476, 500)
++      try {
++        header = new Header(copy, 0, this[EX], this[GEX])
++      } catch (_) {
++        // A bad checksum means only this block is discarded. Decode
++        // the checksum on its own before treating a bad size as fatal.
++        const check = Buffer.alloc(512)
++        check.set(block.subarray(148, 156), 148)
++        try {
++          header = new Header(check)
++        } catch (invalidChecksum) {
++          header = {}
++        }
++        if (header.cksum === sum) {
++          return this.abort(er)
++        }
++      }
++      header.cksumValid = sum === header.cksum
++      header.nullBlock = false
++      decodeError = er
+     }
+ 
+     if (header.nullBlock) {
+@@ -143,18 +217,45 @@ module.exports = warner(class Parser extends EE {
+       }
+     } else {
        this[SAW_NULL_BLOCK] = false
-       if (!header.cksumValid)
+-      if (!header.cksumValid)
++      if (!header.cksumValid) {
++        this[EX] = null
++        this[GNUNAMES].clear()
          this.warn('TAR_ENTRY_INVALID', 'checksum failure', {header})
 -      else if (!header.path)
-+      else if (header.size && String(header.path).endsWith('/') &&
+-        this.warn('TAR_ENTRY_INVALID', 'path is required', {header})
+-      else {
+-        const type = header.type
+-        if (/^(Symbolic)?Link$/.test(type) && !header.linkpath)
+-          this.warn('TAR_ENTRY_INVALID', 'linkpath required', {header})
+-        else if (!/^(Symbolic)?Link$/.test(type) && header.linkpath)
+-          this.warn('TAR_ENTRY_INVALID', 'linkpath forbidden', {header})
+-        else {
+-          const entry = this[WRITEENTRY] = new Entry(header, this[EX], this[GEX])
++      } else if (header.size && String(header.path).endsWith('/') &&
 +          !BODY_WITH_DIR_NAME.test(header.type)) {
 +        // bsdtar reads an entry with a name that ends with a slash as a
 +        // directory with no body. GNU tar and Python read the body. All
 +        // of them read the body of a GNU dump directory.
 +        this.abort(new Error('entry with a body and a directory name'))
-+      } else if (!header.path)
-         this.warn('TAR_ENTRY_INVALID', 'path is required', {header})
-       else {
-         const type = header.type
-@@ -172,18 +221,25 @@ module.exports = warner(class Parser extends EE {
++      } else {
++        const entry = new Entry(header, this[EX], this[GEX])
++        // Other tar programs do not use the name of a meta entry.
++        // The target of a link can be in a PAX header or a GNU long name.
++        // A hard link with only an extended target and a nonzero size
++        // has no reliable boundary. Readers disagree on whether a body follows.
++        if (entry.type === 'Link' && entry.remain && !header.linkpath && entry.linkpath) {
++          return this.abort(new Error('hard link with a body and an extended target'))
++        }
++        const invalid = decodeError ? decodeError.message || 'invalid header'
++          : !entry.path && !entry.meta ? 'path is required'
++          : /^(Symbolic)?Link$/.test(entry.type) && !entry.linkpath
++            ? 'linkpath required'
++            : null
++        if (invalid) {
++          // The pending PAX fields and GNU long names described this
++          // header, so the next header does not get them. The body is
++          // skipped, and does not make the archive valid.
++          this[EX] = null
++          this[GNUNAMES].clear()
++          if (entry.remain > 0) {
++            entry.ignore = true
++            this[WRITEENTRY] = entry
++            this[STATE] = 'ignore'
++            entry.resume()
++          }
++          this.warn('TAR_ENTRY_INVALID', invalid, {header})
++        } else {
++          this[WRITEENTRY] = entry
+ 
+           // we do this for meta & ignored entries as well, because they
+           // are still valid tar, or else we wouldn't know to ignore them
+@@ -172,18 +273,25 @@ module.exports = warner(class Parser extends EE {
            }
  
            if (entry.meta) {
@@ -243,7 +337,7 @@ index d9a49ad..9a6822c 100644
              entry.ignore = entry.ignore || !this.filter(entry.path, entry)
  
              if (entry.ignore) {
-@@ -293,6 +349,14 @@ module.exports = warner(class Parser extends EE {
+@@ -293,6 +401,14 @@ module.exports = warner(class Parser extends EE {
      switch (entry.type) {
        case 'ExtendedHeader':
        case 'OldExtendedHeader':
@@ -441,10 +535,10 @@ index 6d03201..9492cee 100644
  
  const extractFile = (opt, cb) => {
 diff --git a/lib/read-entry.js b/lib/read-entry.js
-index 6ea3135..7322ea6 100644
+index 6ea3135..e413412 100644
 --- a/lib/read-entry.js
 +++ b/lib/read-entry.js
-@@ -64,8 +64,8 @@ module.exports = class ReadEntry extends MiniPass {
+@@ -64,8 +64,25 @@ module.exports = class ReadEntry extends MiniPass {
      this.uname = header.uname
      this.gname = header.gname
  
@@ -452,6 +546,66 @@ index 6ea3135..7322ea6 100644
 -    if (gex) this[SLURP](gex, true)
 +    if (!this.meta && ex) this[SLURP](ex)
 +    if (!this.meta && gex) this[SLURP](gex, true)
++
++    // A PAX size of 0 means that there is no body. It is not for a meta entry,
++    // and a global one is used only if the entry has no PAX size.
++    const sized = ex && ex.size !== null && ex.size !== undefined ? ex : gex
++    if (sized && sized.size === 0 && !this.meta) {
++      this.size = this.remain = this.blockRemain = this.startBlockSize = 0
++    }
++
++    // The linkpath of a global header does not replace that of this entry.
++    if (!this.meta && ex && ex.linkpath !== null && ex.linkpath !== undefined) {
++      this.linkpath = normPath(ex.linkpath)
++    }
++    // Only a link has a linkpath. Other tar programs do not use the
++    // link name of an entry of a different type.
++    if (this.linkpath && this.type !== 'Link' && this.type !== 'SymbolicLink') {
++      this.linkpath = ''
++    }
    }
  
    write (data) {
+@@ -92,7 +109,7 @@ module.exports = class ReadEntry extends MiniPass {
+       // we slurp in everything except for the path attribute in
+       // a global extended header, because that's weird.
+       if (ex[k] !== null && ex[k] !== undefined &&
+-          !(global && k === 'path'))
++          !(global && k === 'path') && !(k === 'size' && ex[k] === 0))
+         this[k] = k === 'path' || k === 'linkpath' ? normPath(ex[k]) : ex[k]
+     }
+   }
+diff --git a/lib/pax.js b/lib/pax.js
+index 214a459..4fd35c6 100644
+--- a/lib/pax.js
++++ b/lib/pax.js
+@@ -109,7 +109,19 @@ class Pax {
+   }
+ }
+ 
+-Pax.parse = (string, ex, g) => new Pax(merge(parseKV(string), ex), g)
++Pax.parse = (string, ex, g) => {
++  const kv = merge(parseKV(string), ex)
++  const pax = new Pax(kv, g)
++  // An empty linkpath record replaces the other targets of the link.
++  if (!g && kv.linkpath === '') {
++    pax.linkpath = ''
++  }
++  // A size of 0 is used by ReadEntry.
++  if (kv.size === 0) {
++    pax.size = 0
++  }
++  return pax
++}
+ 
+ const merge = (a, b) =>
+   b ? Object.keys(a).reduce((s, k) => (s[k] = a[k], s), b) : a
+@@ -137,7 +149,7 @@ const parseKVLine = (set, line) => {
+   const v = kv.join('=')
+   set[k] = /^([A-Z]+\.)?([mac]|birth|creation)time$/.test(k)
+     ?  new Date(v * 1000)
+-    : /^[0-9]+$/.test(v) ? +v
++    : /^[0-9]+$/.test(v) && k !== 'path' && k !== 'linkpath' ? +v
+     : v
+   return set
+ }
