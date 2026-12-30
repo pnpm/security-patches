@@ -167,7 +167,7 @@ index d29c3b9..0f17752 100644
  
  const decSmallNumber = (buf, off, size) =>
 diff --git a/lib/parse.js b/lib/parse.js
-index 43d4383..f2e2646 100644
+index 43d4383..226cfc0 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
 @@ -26,6 +26,8 @@ const Header = require('./header.js')
@@ -179,12 +179,35 @@ index 43d4383..f2e2646 100644
  const Entry = require('./read-entry.js')
  const Pax = require('./pax.js')
  const zlib = require('minizlib')
-@@ -106,29 +108,52 @@ module.exports = warner(class Parser extends EE {
+@@ -103,32 +105,81 @@ module.exports = warner(class Parser extends EE {
+ 
+   [CONSUMEHEADER] (chunk, position) {
+     let header
++    let decodeError
      try {
        header = new Header(chunk, position, this[EX], this[GEX])
      } catch (er) {
-+      this[EX] = null
-       return this.warn('invalid entry', er)
+-      return this.warn('invalid entry', er)
++      // Decode only the fields needed to find the next header. Check
++      // the checksum against the original block, before clearing fields.
++      const block = chunk.subarray(position, position + 512)
++      let sum = 8 * 32
++      for (let i = 0; i < 512; i++) {
++        if (i < 148 || i >= 156) sum += block[i]
++      }
++      const copy = Buffer.from(block)
++      copy.fill(0, 100, 124)
++      copy.fill(0, 136, 148)
++      copy.fill(0, 329, 345)
++      copy.fill(0, 476, 500)
++      try {
++        header = new Header(copy, 0, this[EX], this[GEX])
++      } catch (_) {
++        return this.abort(er.message, er)
++      }
++      header.cksumValid = sum === header.cksum
++      header.nullBlock = false
++      decodeError = er
      }
  
      if (header.nullBlock)
@@ -214,7 +237,14 @@ index 43d4383..f2e2646 100644
 +      const entry = new Entry(header, this[EX], this[GEX])
 +      // Other tar programs do not use the name of a meta entry.
 +      // The target of a link can be in a PAX header or a GNU long name.
-+      const invalid = !entry.path && !entry.meta ? 'path is required'
++      // A hard link with only an extended target and a nonzero size
++      // has no reliable boundary. Readers disagree on whether a body follows.
++      if (entry.type === 'Link' && entry.remain && !header.linkpath && entry.linkpath) {
++        const er = new Error('hard link with a body and an extended target')
++        return this.abort(er.message, er)
++      }
++      const invalid = decodeError ? decodeError.message || 'invalid header'
++        : !entry.path && !entry.meta ? 'path is required'
 +        : /^(Symbolic)?Link$/.test(entry.type) && !entry.linkpath
 +          ? 'linkpath required'
 +          : null
@@ -246,7 +276,7 @@ index 43d4383..f2e2646 100644
            } else if (entry.size > 0) {
              this[META] = ''
              entry.on('data', c => this[META] += c)
-@@ -269,7 +294,9 @@ module.exports = warner(class Parser extends EE {
+@@ -269,7 +320,9 @@ module.exports = warner(class Parser extends EE {
      this[ABORTED] = true
      this.warn(msg, error)
      this.emit('abort', error)

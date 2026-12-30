@@ -167,7 +167,7 @@ index 5d88f6c..f3b23a6 100644
  
  const decSmallNumber = (buf, off, size) =>
 diff --git a/lib/parse.js b/lib/parse.js
-index d9a49ad..0802b3c 100644
+index d9a49ad..0bf30cd 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
 @@ -26,6 +26,8 @@ const Header = require('./header.js')
@@ -179,15 +179,39 @@ index d9a49ad..0802b3c 100644
  const Entry = require('./read-entry.js')
  const Pax = require('./pax.js')
  const zlib = require('minizlib')
-@@ -127,6 +129,7 @@ module.exports = warner(class Parser extends EE {
+@@ -124,10 +126,30 @@ module.exports = warner(class Parser extends EE {
+     if (this[SAW_VALID_ENTRY] === null)
+       this[SAW_VALID_ENTRY] = false
+     let header
++    let decodeError
      try {
        header = new Header(chunk, position, this[EX], this[GEX])
      } catch (er) {
-+      this[EX] = null
-       return this.warn('TAR_ENTRY_INVALID', er)
+-      return this.warn('TAR_ENTRY_INVALID', er)
++      // Decode only the fields needed to find the next header. Check
++      // the checksum against the original block, before clearing fields.
++      const block = chunk.subarray(position, position + 512)
++      let sum = 8 * 32
++      for (let i = 0; i < 512; i++) {
++        if (i < 148 || i >= 156) sum += block[i]
++      }
++      const copy = Buffer.from(block)
++      copy.fill(0, 100, 124)
++      copy.fill(0, 136, 148)
++      copy.fill(0, 329, 345)
++      copy.fill(0, 476, 500)
++      try {
++        header = new Header(copy, 0, this[EX], this[GEX])
++      } catch (_) {
++        return this.abort(er)
++      }
++      header.cksumValid = sum === header.cksum
++      header.nullBlock = false
++      decodeError = er
      }
  
-@@ -143,18 +146,37 @@ module.exports = warner(class Parser extends EE {
+     if (header.nullBlock) {
+@@ -143,18 +165,43 @@ module.exports = warner(class Parser extends EE {
        }
      } else {
        this[SAW_NULL_BLOCK] = false
@@ -215,7 +239,13 @@ index d9a49ad..0802b3c 100644
 +        const entry = new Entry(header, this[EX], this[GEX])
 +        // Other tar programs do not use the name of a meta entry.
 +        // The target of a link can be in a PAX header or a GNU long name.
-+        const invalid = !entry.path && !entry.meta ? 'path is required'
++        // A hard link with only an extended target and a nonzero size
++        // has no reliable boundary. Readers disagree on whether a body follows.
++        if (entry.type === 'Link' && entry.remain && !header.linkpath && entry.linkpath) {
++          return this.abort(new Error('hard link with a body and an extended target'))
++        }
++        const invalid = decodeError ? decodeError.message || 'invalid header'
++          : !entry.path && !entry.meta ? 'path is required'
 +          : /^(Symbolic)?Link$/.test(entry.type) && !entry.linkpath
 +            ? 'linkpath required'
 +            : null
@@ -236,7 +266,7 @@ index d9a49ad..0802b3c 100644
  
            // we do this for meta & ignored entries as well, because they
            // are still valid tar, or else we wouldn't know to ignore them
-@@ -173,10 +195,9 @@ module.exports = warner(class Parser extends EE {
+@@ -173,10 +220,9 @@ module.exports = warner(class Parser extends EE {
  
            if (entry.meta) {
              if (entry.size > this.maxMetaEntrySize) {

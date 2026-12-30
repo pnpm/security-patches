@@ -162,7 +162,7 @@ index 411d5e4..ce8cbc5 100644
  
  const decSmallNumber = (buf, off, size) =>
 diff --git a/lib/parse.js b/lib/parse.js
-index 94e5304..782ce73 100644
+index 94e5304..80b839c 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
 @@ -25,8 +25,11 @@ const Header = require('./header.js')
@@ -203,15 +203,39 @@ index 94e5304..782ce73 100644
  
      this.on('end', () => this[CLOSESTREAM]())
  
-@@ -144,6 +152,7 @@ module.exports = warner(class Parser extends EE {
+@@ -141,10 +149,30 @@ module.exports = warner(class Parser extends EE {
+       this[SAW_VALID_ENTRY] = false
+     }
+     let header
++    let decodeError
      try {
        header = new Header(chunk, position, this[EX], this[GEX])
      } catch (er) {
-+      this[EX] = null
-       return this.warn('TAR_ENTRY_INVALID', er)
+-      return this.warn('TAR_ENTRY_INVALID', er)
++      // Decode only the fields needed to find the next header. Check
++      // the checksum against the original block, before clearing fields.
++      const block = chunk.subarray(position, position + 512)
++      let sum = 8 * 32
++      for (let i = 0; i < 512; i++) {
++        if (i < 148 || i >= 156) sum += block[i]
++      }
++      const copy = Buffer.from(block)
++      copy.fill(0, 100, 124)
++      copy.fill(0, 136, 148)
++      copy.fill(0, 329, 345)
++      copy.fill(0, 476, 500)
++      try {
++        header = new Header(copy, 0, this[EX], this[GEX])
++      } catch (_) {
++        return this.abort(er)
++      }
++      header.cksumValid = sum === header.cksum
++      header.nullBlock = false
++      decodeError = er
      }
  
-@@ -161,18 +170,46 @@ module.exports = warner(class Parser extends EE {
+     if (header.nullBlock) {
+@@ -161,18 +189,52 @@ module.exports = warner(class Parser extends EE {
        }
      } else {
        this[SAW_NULL_BLOCK] = false
@@ -244,7 +268,13 @@ index 94e5304..782ce73 100644
 +        const entry = new Entry(header, this[EX], this[GEX])
 +        // Other tar programs do not use the name of a meta entry.
 +        // The target of a link can be in a PAX header or a GNU long name.
-+        const invalid = !entry.path && !entry.meta ? 'path is required'
++        // A hard link with only an extended target and a nonzero size
++        // has no reliable boundary. Readers disagree on whether a body follows.
++        if (entry.type === 'Link' && entry.remain && !header.linkpath && entry.linkpath) {
++          return this.abort(new Error('hard link with a body and an extended target'))
++        }
++        const invalid = decodeError ? decodeError.message || 'invalid header'
++          : !entry.path && !entry.meta ? 'path is required'
 +          : /^(Symbolic)?Link$/.test(entry.type) && !entry.linkpath
 +            ? 'linkpath required'
 +            : null
@@ -266,7 +296,7 @@ index 94e5304..782ce73 100644
  
            // we do this for meta & ignored entries as well, because they
            // are still valid tar, or else we wouldn't know to ignore them
-@@ -192,13 +229,16 @@ module.exports = warner(class Parser extends EE {
+@@ -192,13 +254,16 @@ module.exports = warner(class Parser extends EE {
  
            if (entry.meta) {
              if (entry.size > this.maxMetaEntrySize) {
@@ -288,7 +318,7 @@ index 94e5304..782ce73 100644
                this[STATE] = 'meta'
              }
            } else {
-@@ -227,10 +267,25 @@ module.exports = warner(class Parser extends EE {
+@@ -227,7 +292,22 @@ module.exports = warner(class Parser extends EE {
              }
            }
          }
@@ -297,24 +327,21 @@ index 94e5304..782ce73 100644
 +          this[AFTERSPARSE] = this[STATE]
 +          this[STATE] = 'sparse'
 +        }
-       }
-     }
-   }
- 
++      }
++    }
++  }
++
 +  [CONSUMESPARSE] (chunk, position) {
 +    try {
 +      if (!hasNextSparseExtension(chunk, position)) {
 +        this[STATE] = this[AFTERSPARSE]
-+      }
+       }
 +    } catch (er) {
 +      this.abort(er)
-+    }
-+  }
-+
-   [CLOSESTREAM] () {
-     nextTick(() => this.emit('close'))
+     }
    }
-@@ -321,11 +376,19 @@ module.exports = warner(class Parser extends EE {
+ 
+@@ -321,11 +401,19 @@ module.exports = warner(class Parser extends EE {
      switch (entry.type) {
        case 'ExtendedHeader':
        case 'OldExtendedHeader':
@@ -336,7 +363,7 @@ index 94e5304..782ce73 100644
          break
  
        case 'NextFileHasLongPath':
-@@ -464,12 +527,21 @@ module.exports = warner(class Parser extends EE {
+@@ -464,12 +552,21 @@ module.exports = warner(class Parser extends EE {
            entry.write(this[BUFFER])
          }
          entry.end()
@@ -358,7 +385,7 @@ index 94e5304..782ce73 100644
      if (this[CONSUMING]) {
        this[BUFFERCONCAT](chunk)
      } else if (!chunk && !this[BUFFER]) {
-@@ -514,6 +586,11 @@ module.exports = warner(class Parser extends EE {
+@@ -514,6 +611,11 @@ module.exports = warner(class Parser extends EE {
            position += 512
            break
  
