@@ -102,7 +102,7 @@ index 4d7843a..325c036 100644
        if(n == names.length - 1) {
          // more than one value, so convert into an array
 diff --git a/lib/tls.js b/lib/tls.js
-index f305999..780fb55 100644
+index f305999..a14d96c 100644
 --- a/lib/tls.js
 +++ b/lib/tls.js
 @@ -1067,9 +1067,10 @@ tls.handleClientHello = function(c, record, length) {
@@ -139,7 +139,36 @@ index f305999..780fb55 100644
    } else {
      // use highest compatible minor version
      var version;
-@@ -3674,13 +3682,18 @@ tls.createSessionCache = function(cache, capacity) {
+@@ -1669,10 +1677,26 @@ tls.handleServerHelloDone = function(c, record, length) {
+     tls.queue(c, record);
+   }
+ 
+-  // create client key exchange message
++  // create client key exchange message; encrypting the premaster secret
++  // throws if the server certificate's RSA key is rejected
++  var clientKeyExchange;
++  try {
++    clientKeyExchange = tls.createClientKeyExchange(c);
++  } catch(ex) {
++    return c.error(c, {
++      message: 'Could not encrypt the premaster secret with the server ' +
++        'certificate\'s public key.',
++      cause: ex,
++      send: true,
++      alert: {
++        level: tls.Alert.Level.fatal,
++        description: tls.Alert.Description.bad_certificate
++      }
++    });
++  }
+   record = tls.createRecord(c, {
+      type: tls.ContentType.handshake,
+-     data: tls.createClientKeyExchange(c)
++     data: clientKeyExchange
+   });
+   tls.queue(c, record);
+ 
+@@ -3674,13 +3698,18 @@ tls.createSessionCache = function(cache, capacity) {
  
      // set a session in the cache
      rval.setSession = function(sessionId, session) {
@@ -161,7 +190,7 @@ index f305999..780fb55 100644
        rval.order.push(key);
        rval.cache[key] = session;
      };
-@@ -3757,25 +3770,32 @@ tls.createConnection = function(options) {
+@@ -3757,25 +3786,32 @@ tls.createConnection = function(options) {
        ex.origin = ex.origin ||
          ((c.entity === tls.ConnectionEnd.client) ? 'client' : 'server');
  
@@ -202,7 +231,7 @@ index f305999..780fb55 100644
        }
      },
      deflate: options.deflate || null,
-@@ -3945,6 +3965,28 @@ tls.createConnection = function(options) {
+@@ -3945,6 +3981,28 @@ tls.createConnection = function(options) {
      return rval;
    };
  
@@ -231,7 +260,7 @@ index f305999..780fb55 100644
    /**
     * Performs a handshake using the TLS Handshake Protocol, as a client.
     *
-@@ -3985,15 +4027,24 @@ tls.createConnection = function(options) {
+@@ -3985,15 +4043,24 @@ tls.createConnection = function(options) {
            session = c.sessionCache.getSession(sessionId);
          }
  
@@ -260,7 +289,7 @@ index f305999..780fb55 100644
          if(session !== null) {
            sessionId = session.id;
          }
-@@ -4184,13 +4235,24 @@ tls.createConnection = function(options) {
+@@ -4184,13 +4251,24 @@ tls.createConnection = function(options) {
     * @param clearFail true to clear the fail flag (default: true).
     */
    c.close = function(clearFail) {
@@ -367,10 +396,31 @@ index 4d11e89..f5e624b 100644
    // increment last 32 bits of block only
    block[block.length - 1] = (block[block.length - 1] + 1) & 0xFFFFFFFF;
 diff --git a/lib/rsa.js b/lib/rsa.js
-index 6f07306..84d1412 100644
+index 6f07306..a9c4dd9 100644
 --- a/lib/rsa.js
 +++ b/lib/rsa.js
-@@ -666,6 +666,20 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+@@ -389,6 +389,20 @@ var emsaPkcs1v15encode = function(md) {
+  */
+ var _modPow = function(x, key, pub) {
+   if(pub) {
++    // the cost grows with the sizes of n and e, which often come from an
++    // untrusted certificate or key; use OpenSSL's limits for public-key
++    // operations: n at most 16384 bits, e less than n, and e at most 64
++    // bits when n is larger than 3072 bits
++    var nBits = key.n.bitLength();
++    if(nBits > 16384) {
++      throw new Error(
++        'Invalid RSA public key; the modulus is larger than 16384 bits.');
++    }
++    if(key.e.compareTo(key.n) >= 0 ||
++      (nBits > 3072 && key.e.bitLength() > 64)) {
++      throw new Error('Invalid RSA public key; the public exponent is ' +
++        'too large for the modulus.');
++    }
+     return x.modPow(key.e, key.n);
+   }
+ 
+@@ -666,6 +680,20 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
      bits = parseInt(bits, 10);
    }
    bits = bits || 2048;
@@ -391,7 +441,7 @@ index 6f07306..84d1412 100644
  
    // create prng with api that matches BigInteger secure random
    options = options || {};
-@@ -690,7 +704,7 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+@@ -690,7 +718,7 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
        state: 0,
        bits: bits,
        rng: rng,
@@ -400,7 +450,7 @@ index 6f07306..84d1412 100644
        e: new BigInteger(null),
        p: null,
        q: null,
-@@ -700,7 +714,8 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+@@ -700,7 +728,8 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
        num: null,
        keys: null
      };
