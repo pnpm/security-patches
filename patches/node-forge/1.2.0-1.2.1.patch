@@ -193,36 +193,8 @@ index 7c67917..f4a059d 100644
    } else {
      throw new Error('Invalid key generation algorithm: ' + algorithm);
    }
-diff --git a/lib/pkcs12.js b/lib/pkcs12.js
-index cd06c49..c35b4f0 100644
---- a/lib/pkcs12.js
-+++ b/lib/pkcs12.js
-@@ -261,7 +261,7 @@ var certBagValidator = {
-     value: [{
-       name: 'CertBag.certValue[0]',
-       tagClass: asn1.Class.UNIVERSAL,
--      type: asn1.Class.OCTETSTRING,
-+      type: asn1.Type.OCTETSTRING,
-       constructed: false,
-       capture: 'cert'
-     }]
-@@ -498,7 +498,13 @@ function _decodePkcs7Data(data) {
-   if(data.composed || data.constructed) {
-     var value = forge.util.createBuffer();
-     for(var i = 0; i < data.value.length; ++i) {
--      value.putBytes(data.value[i].value);
-+      // X.690 8.7.3.2: each chunk is itself an OCTET STRING
-+      var chunk = data.value[i];
-+      if(chunk.tagClass !== asn1.Class.UNIVERSAL ||
-+        chunk.type !== asn1.Type.OCTETSTRING || chunk.constructed) {
-+        throw new Error('PKCS#7 Data chunk is not an OCTET STRING.');
-+      }
-+      value.putBytes(chunk.value);
-     }
-     data.composed = data.constructed = false;
-     data.value = value.getBytes();
 diff --git a/lib/x509.js b/lib/x509.js
-index 2877810..4496337 100644
+index 2877810..f63d6ab 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -334,7 +334,7 @@ var rsassaPssParameterValidator = {
@@ -272,12 +244,87 @@ index 2877810..4496337 100644
 -  } else {
 -    e.value = ext.value[1].value;
 +    extnValue = ext.value[2];
-+  }
+   }
 +  if(!extnValue || extnValue.tagClass !== asn1.Class.UNIVERSAL ||
 +    extnValue.type !== asn1.Type.OCTETSTRING || extnValue.constructed) {
 +    throw new Error('Extension value is not an OCTET STRING.');
-   }
++  }
 +  e.value = extnValue.value;
    // if the oid is known, get its name
    if(e.id in oids) {
      e.name = oids[e.id];
+@@ -2995,7 +2999,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+     7. The other steps in the algorithm for basic path processing involve
+        handling the policy extension which is not presently supported in this
+        implementation. Instead, if a critical policy extension is found, the
+-       certificate is rejected as not supported.
++       certificate is rejected as not supported. A certificate with more than
++       one instance of an extension is rejected (RFC 5280 4.2).
+     8. If the certificate is not the first or if its the only certificate in
+        the chain (having no parent from the CA store or is self-signed) and it
+        has a critical key usage extension, verify that the keyCertSign bit is
+@@ -3125,22 +3130,34 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+ 
+     // 6. TODO: check names against excluded names tree
+ 
+-    // 7. check for unsupported critical extensions
++    // 7. check for duplicate and unsupported critical extensions
+     if(error === null) {
+       // supported extensions
+       var se = {
+         keyUsage: true,
+         basicConstraints: true
+       };
++      var seen = {};
+       for(var i = 0; error === null && i < cert.extensions.length; ++i) {
+         var ext = cert.extensions[i];
+-        if(ext.critical && !(ext.name in se)) {
++        // RFC 5280 4.2: at most one instance of each extension, otherwise
++        // the copy checked here may not be the one an application uses;
++        // only id-ce-basicConstraints (2.5.29.19) is enforced, not the
++        // deprecated OIDs that have the same name
++        if(ext.id in seen) {
++          error = {
++            message: 'Certificate has a duplicate extension.',
++            error: pki.certificateError.bad_certificate
++          };
++        } else if(ext.critical && (!(ext.name in se) ||
++          (ext.name === 'basicConstraints' && ext.id !== '2.5.29.19'))) {
+           error = {
+             message:
+               'Certificate has an unsupported critical extension.',
+             error: pki.certificateError.unsupported_certificate
+           };
+         }
++        seen[ext.id] = true;
+       }
+     }
+ 
+diff --git a/lib/pkcs12.js b/lib/pkcs12.js
+index cd06c49..c35b4f0 100644
+--- a/lib/pkcs12.js
++++ b/lib/pkcs12.js
+@@ -261,7 +261,7 @@ var certBagValidator = {
+     value: [{
+       name: 'CertBag.certValue[0]',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.OCTETSTRING,
++      type: asn1.Type.OCTETSTRING,
+       constructed: false,
+       capture: 'cert'
+     }]
+@@ -498,7 +498,13 @@ function _decodePkcs7Data(data) {
+   if(data.composed || data.constructed) {
+     var value = forge.util.createBuffer();
+     for(var i = 0; i < data.value.length; ++i) {
+-      value.putBytes(data.value[i].value);
++      // X.690 8.7.3.2: each chunk is itself an OCTET STRING
++      var chunk = data.value[i];
++      if(chunk.tagClass !== asn1.Class.UNIVERSAL ||
++        chunk.type !== asn1.Type.OCTETSTRING || chunk.constructed) {
++        throw new Error('PKCS#7 Data chunk is not an OCTET STRING.');
++      }
++      value.putBytes(chunk.value);
+     }
+     data.composed = data.constructed = false;
+     data.value = value.getBytes();

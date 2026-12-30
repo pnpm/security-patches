@@ -166,8 +166,52 @@ index 4d11e89..f5e624b 100644
  function inc32(block) {
    // increment last 32 bits of block only
    block[block.length - 1] = (block[block.length - 1] + 1) & 0xFFFFFFFF;
+diff --git a/lib/rsa.js b/lib/rsa.js
+index 6f07306..84d1412 100644
+--- a/lib/rsa.js
++++ b/lib/rsa.js
+@@ -666,6 +666,20 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+     bits = parseInt(bits, 10);
+   }
+   bits = bits || 2048;
++  // small or non-integer sizes can loop forever looking for primes
++  if(typeof bits !== 'number' || !isFinite(bits) || bits < 256 ||
++    Math.floor(bits) !== bits) {
++    throw new Error('Invalid RSA modulus size; it must be an integer of ' +
++      'at least 256 bits.');
++  }
++
++  // RFC 8017 3.1: e is an odd integer >= 3; an even e never yields a key
++  // (key generation loops forever), other values yield invalid keys
++  e = e || 65537;
++  if(typeof e !== 'number' || e < 3 || e > 0xffffffff || e % 2 !== 1) {
++    throw new Error('Invalid RSA public exponent; it must be an odd ' +
++      'integer from 3 to 2^32 - 1.');
++  }
+ 
+   // create prng with api that matches BigInteger secure random
+   options = options || {};
+@@ -690,7 +704,7 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+       state: 0,
+       bits: bits,
+       rng: rng,
+-      eInt: e || 65537,
++      eInt: e,
+       e: new BigInteger(null),
+       p: null,
+       q: null,
+@@ -700,7 +714,8 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+       num: null,
+       keys: null
+     };
+-    rval.e.fromInt(rval.eInt);
++    // fromInt() is only correct for values below one digit (DV, >= 2^26)
++    rval.e.fromString(e.toString(16), 16);
+   } else {
+     throw new Error('Invalid key generation algorithm: ' + algorithm);
+   }
 diff --git a/lib/x509.js b/lib/x509.js
-index 11f22e2..a852b83 100644
+index 11f22e2..c071dca 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -334,7 +334,7 @@ var rsassaPssParameterValidator = {
@@ -615,7 +659,17 @@ index 11f22e2..a852b83 100644
            return {
              message: 'Certificate subject name is excluded by a name ' +
                'constraint.',
-@@ -3690,13 +3868,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3646,7 +3824,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+     7. The other steps in the algorithm for basic path processing involve
+        handling the policy extension which is not presently supported in this
+        implementation. Instead, if a critical policy extension is found, the
+-       certificate is rejected as not supported.
++       certificate is rejected as not supported. A certificate with more than
++       one instance of an extension is rejected (RFC 5280 4.2).
+     8. If the certificate is not the first or if its the only certificate in
+        the chain (having no parent from the CA store or is self-signed) and it
+        has a critical key usage extension, verify that the keyCertSign bit is
+@@ -3690,13 +3869,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
    var ncCount = [];
    var ncWork = {checks: 0};
    var last = certs[certs.length - 1];
@@ -637,50 +691,48 @@ index 11f22e2..a852b83 100644
          var anchorVerified = false;
          try {
            anchorVerified = anchors[ai].verify(last);
-diff --git a/lib/rsa.js b/lib/rsa.js
-index 6f07306..84d1412 100644
---- a/lib/rsa.js
-+++ b/lib/rsa.js
-@@ -666,6 +666,20 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
-     bits = parseInt(bits, 10);
-   }
-   bits = bits || 2048;
-+  // small or non-integer sizes can loop forever looking for primes
-+  if(typeof bits !== 'number' || !isFinite(bits) || bits < 256 ||
-+    Math.floor(bits) !== bits) {
-+    throw new Error('Invalid RSA modulus size; it must be an integer of ' +
-+      'at least 256 bits.');
-+  }
-+
-+  // RFC 8017 3.1: e is an odd integer >= 3; an even e never yields a key
-+  // (key generation loops forever), other values yield invalid keys
-+  e = e || 65537;
-+  if(typeof e !== 'number' || e < 3 || e > 0xffffffff || e % 2 !== 1) {
-+    throw new Error('Invalid RSA public exponent; it must be an odd ' +
-+      'integer from 3 to 2^32 - 1.');
-+  }
+@@ -3815,7 +4000,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+         cert, ncList, ncCount[depth], first, ncWork);
+     }
  
-   // create prng with api that matches BigInteger secure random
-   options = options || {};
-@@ -690,7 +704,7 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
-       state: 0,
-       bits: bits,
-       rng: rng,
--      eInt: e || 65537,
-+      eInt: e,
-       e: new BigInteger(null),
-       p: null,
-       q: null,
-@@ -700,7 +714,8 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
-       num: null,
-       keys: null
-     };
--    rval.e.fromInt(rval.eInt);
-+    // fromInt() is only correct for values below one digit (DV, >= 2^26)
-+    rval.e.fromString(e.toString(16), 16);
-   } else {
-     throw new Error('Invalid key generation algorithm: ' + algorithm);
-   }
+-    // 7. check for unsupported critical extensions
++    // 7. check for duplicate and unsupported critical extensions
+     if(error === null) {
+       // supported extensions
+       var se = {
+@@ -3823,18 +4008,28 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+         basicConstraints: true,
+         nameConstraints: true
+       };
++      var seen = {};
+       for(var i = 0; error === null && i < cert.extensions.length; ++i) {
+         var ext = cert.extensions[i];
+-        // only id-ce-nameConstraints (2.5.29.30) is enforced, not the
+-        // deprecated 2.5.29.11 OID that has the same name
+-        if(ext.critical && (!(ext.name in se) ||
+-          (ext.name === 'nameConstraints' && ext.id !== '2.5.29.30'))) {
++        // RFC 5280 4.2: at most one instance of each extension, otherwise
++        // the copy checked here may not be the one an application uses;
++        // only id-ce-nameConstraints (2.5.29.30) and id-ce-basicConstraints
++        // (2.5.29.19) are enforced, not the deprecated OIDs with those names
++        if(ext.id in seen) {
++          error = {
++            message: 'Certificate has a duplicate extension.',
++            error: pki.certificateError.bad_certificate
++          };
++        } else if(ext.critical && (!(ext.name in se) ||
++          (ext.name === 'nameConstraints' && ext.id !== '2.5.29.30') ||
++          (ext.name === 'basicConstraints' && ext.id !== '2.5.29.19'))) {
+           error = {
+             message:
+               'Certificate has an unsupported critical extension.',
+             error: pki.certificateError.unsupported_certificate
+           };
+         }
++        seen[ext.id] = true;
+       }
+     }
+ 
 diff --git a/lib/pkcs12.js b/lib/pkcs12.js
 index 47f7749..ddab4c9 100644
 --- a/lib/pkcs12.js
