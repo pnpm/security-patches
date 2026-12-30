@@ -1,31 +1,5 @@
-diff --git a/lib/create.js b/lib/create.js
-index 5d46b3b..119661b 100644
---- a/lib/create.js
-+++ b/lib/create.js
-@@ -90,7 +90,7 @@ const addFilesAsync = (p, files) => {
-         file: path.resolve(p.cwd, file.substr(1)),
-         noResume: true,
-         onentry: entry => p.add(entry)
--      }).then(_ => addFilesAsync(p, files))
-+      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
-     else
-       p.add(file)
-   }
-diff --git a/lib/extract.js b/lib/extract.js
-index 53ecf67..7b0f46b 100644
---- a/lib/extract.js
-+++ b/lib/extract.js
-@@ -112,6 +112,8 @@ const extractFile = (opt, cb) => {
-         })
-         stream.on('error', reject)
-         stream.pipe(u)
-+        // The parser stops reading when it aborts, so close the file.
-+        u.on('abort', _ => stream.destroy())
-       }
-     })
-   })
 diff --git a/lib/header.js b/lib/header.js
-index db002e8..aef81ce 100644
+index db002e8..c4fdb83 100644
 --- a/lib/header.js
 +++ b/lib/header.js
 @@ -11,7 +11,7 @@ const large = require('./large-numbers.js')
@@ -68,7 +42,7 @@ index db002e8..aef81ce 100644
  
      // tar implementations sometimes incorrectly put the stat(dir).size
      // as the size in the tarball, even though Directory entries are
-@@ -69,6 +67,12 @@ class Header {
+@@ -69,8 +67,15 @@ class Header {
      if (this[TYPE] === '5')
        this.size = 0
  
@@ -79,9 +53,13 @@ index db002e8..aef81ce 100644
 +      this[TYPE] = '5'
 +
      this.linkpath = decString(buf, off + 157, 100)
-     if (buf.slice(off + 257, off + 265).toString() === 'ustar\u000000') {
+-    if (buf.slice(off + 257, off + 265).toString() === 'ustar\u000000') {
++    // Other tar programs do not check the version after the magic.
++    if (buf.slice(off + 257, off + 263).toString() === 'ustar\0') {
        this.uname = decString(buf, off + 265, 32)
-@@ -228,6 +232,31 @@ const decNumber = (buf, off, size) =>
+       this.gname = decString(buf, off + 297, 32)
+       this.devmaj = decNumber(buf, off + 329, 8)
+@@ -228,6 +233,31 @@ const decNumber = (buf, off, size) =>
    buf[off] & 0x80 ? large.parse(buf.slice(off, off + size))
      : decSmallNumber(buf, off, size)
  
@@ -113,6 +91,32 @@ index db002e8..aef81ce 100644
  const nanNull = value => isNaN(value) ? null : value
  
  const decSmallNumber = (buf, off, size) =>
+diff --git a/lib/create.js b/lib/create.js
+index 5d46b3b..119661b 100644
+--- a/lib/create.js
++++ b/lib/create.js
+@@ -90,7 +90,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.substr(1)),
+         noResume: true,
+         onentry: entry => p.add(entry)
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     else
+       p.add(file)
+   }
+diff --git a/lib/extract.js b/lib/extract.js
+index 53ecf67..7b0f46b 100644
+--- a/lib/extract.js
++++ b/lib/extract.js
+@@ -112,6 +112,8 @@ const extractFile = (opt, cb) => {
+         })
+         stream.on('error', reject)
+         stream.pipe(u)
++        // The parser stops reading when it aborts, so close the file.
++        u.on('abort', _ => stream.destroy())
+       }
+     })
+   })
 diff --git a/lib/list.js b/lib/list.js
 index 1f5e70b..2cdfc58 100644
 --- a/lib/list.js

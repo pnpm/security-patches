@@ -1,18 +1,5 @@
-diff --git a/lib/create.js b/lib/create.js
-index a37aa52..604e36e 100644
---- a/lib/create.js
-+++ b/lib/create.js
-@@ -85,7 +85,7 @@ const addFilesAsync = (p, files) => {
-         file: path.resolve(p.cwd, file.substr(1)),
-         noResume: true,
-         onentry: entry => p.add(entry)
--      }).then(_ => addFilesAsync(p, files))
-+      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
-     else
-       p.add(file)
-   }
 diff --git a/lib/header.js b/lib/header.js
-index d29c3b9..3237829 100644
+index d29c3b9..4cd93a4 100644
 --- a/lib/header.js
 +++ b/lib/header.js
 @@ -54,7 +54,7 @@ class Header {
@@ -33,7 +20,7 @@ index d29c3b9..3237829 100644
  
      // tar implementations sometimes incorrectly put the stat(dir).size
      // as the size in the tarball, even though Directory entries are
-@@ -76,6 +74,12 @@ class Header {
+@@ -76,8 +74,15 @@ class Header {
      if (this[TYPE] === '5')
        this.size = 0
  
@@ -44,9 +31,13 @@ index d29c3b9..3237829 100644
 +      this[TYPE] = '5'
 +
      this.linkpath = decString(buf, off + 157, 100)
-     if (buf.slice(off + 257, off + 265).toString() === 'ustar\u000000') {
+-    if (buf.slice(off + 257, off + 265).toString() === 'ustar\u000000') {
++    // Other tar programs do not check the version after the magic.
++    if (buf.slice(off + 257, off + 263).toString() === 'ustar\0') {
        this.uname = decString(buf, off + 265, 32)
-@@ -245,6 +249,31 @@ const decNumber = (buf, off, size) =>
+       this.gname = decString(buf, off + 297, 32)
+       this.devmaj = decNumber(buf, off + 329, 8)
+@@ -245,6 +250,31 @@ const decNumber = (buf, off, size) =>
    buf[off] & 0x80 ? large.parse(buf.slice(off, off + size))
      : decSmallNumber(buf, off, size)
  
@@ -78,6 +69,41 @@ index d29c3b9..3237829 100644
  const nanNull = value => isNaN(value) ? null : value
  
  const decSmallNumber = (buf, off, size) =>
+diff --git a/lib/create.js b/lib/create.js
+index a37aa52..1d8bc17 100644
+--- a/lib/create.js
++++ b/lib/create.js
+@@ -41,7 +41,12 @@ const createFileSync = (opt, files) => {
+     mode: opt.mode || 0o666
+   })
+   p.pipe(stream)
+-  addFilesSync(p, files)
++  try {
++    addFilesSync(p, files)
++  } catch (er) {
++    try { stream.end() } catch (_) {}
++    throw er
++  }
+ }
+ 
+ const createFile = (opt, files, cb) => {
+@@ -54,6 +59,7 @@ const createFile = (opt, files, cb) => {
+   const promise = new Promise((res, rej) => {
+     stream.on('error', rej)
+     stream.on('close', res)
++    p.once('error', () => stream.end())
+     p.on('error', rej)
+   })
+ 
+@@ -85,7 +91,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.substr(1)),
+         noResume: true,
+         onentry: entry => p.add(entry)
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     else
+       p.add(file)
+   }
 diff --git a/lib/parse.js b/lib/parse.js
 index 43d4383..4f99b34 100644
 --- a/lib/parse.js
@@ -119,10 +145,32 @@ index 43d4383..4f99b34 100644
  
    write (chunk) {
 diff --git a/lib/replace.js b/lib/replace.js
-index 68d83a4..2a5135b 100644
+index 68d83a4..dc15c2c 100644
 --- a/lib/replace.js
 +++ b/lib/replace.js
-@@ -213,7 +213,7 @@ const addFilesAsync = (p, files) => {
+@@ -96,7 +96,12 @@ const streamSync = (opt, p, position, fd, files) => {
+     start: position
+   })
+   p.pipe(stream)
+-  addFilesSync(p, files)
++  try {
++    addFilesSync(p, files)
++  } catch (er) {
++    try { stream.end() } catch (_) {}
++    throw er
++  }
+ }
+ 
+ const replace = (opt, files, cb) => {
+@@ -180,6 +185,7 @@ const replace = (opt, files, cb) => {
+           p.pipe(stream)
+           stream.on('error', reject)
+           stream.on('close', resolve)
++          p.once('error', () => stream.end())
+           addFilesAsync(p, files)
+         })
+       })
+@@ -213,7 +219,7 @@ const addFilesAsync = (p, files) => {
          file: path.resolve(p.cwd, file.substr(1)),
          noResume: true,
          onentry: entry => p.add(entry)

@@ -1,18 +1,5 @@
-diff --git a/lib/create.js b/lib/create.js
-index 9c860d4..6cf3d3a 100644
---- a/lib/create.js
-+++ b/lib/create.js
-@@ -90,7 +90,7 @@ const addFilesAsync = (p, files) => {
-         file: path.resolve(p.cwd, file.slice(1)),
-         noResume: true,
-         onentry: entry => p.add(entry),
--      }).then(_ => addFilesAsync(p, files))
-+      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
-     } else {
-       p.add(file)
-     }
 diff --git a/lib/header.js b/lib/header.js
-index 411d5e4..05554fd 100644
+index 411d5e4..ada86d7 100644
 --- a/lib/header.js
 +++ b/lib/header.js
 @@ -56,7 +56,7 @@ class Header {
@@ -34,7 +21,7 @@ index 411d5e4..05554fd 100644
  
      // tar implementations sometimes incorrectly put the stat(dir).size
      // as the size in the tarball, even though Directory entries are
-@@ -81,6 +78,13 @@ class Header {
+@@ -81,8 +78,16 @@ class Header {
        this.size = 0
      }
  
@@ -46,9 +33,13 @@ index 411d5e4..05554fd 100644
 +    }
 +
      this.linkpath = decString(buf, off + 157, 100)
-     if (buf.slice(off + 257, off + 265).toString() === 'ustar\u000000') {
+-    if (buf.slice(off + 257, off + 265).toString() === 'ustar\u000000') {
++    // Other tar programs do not check the version after the magic.
++    if (buf.slice(off + 257, off + 263).toString() === 'ustar\0') {
        this.uname = decString(buf, off + 265, 32)
-@@ -260,6 +264,31 @@ const decNumber = (buf, off, size) =>
+       this.gname = decString(buf, off + 297, 32)
+       this.devmaj = decNumber(buf, off + 329, 8)
+@@ -260,6 +265,31 @@ const decNumber = (buf, off, size) =>
    buf[off] & 0x80 ? large.parse(buf.slice(off, off + size))
    : decSmallNumber(buf, off, size)
  
@@ -283,7 +274,7 @@ index 4a7ca85..cbcf0cd 100644
    string
      .replace(/\n$/, '')
 diff --git a/lib/replace.js b/lib/replace.js
-index 8db6800..141c860 100644
+index 8db6800..27471df 100644
 --- a/lib/replace.js
 +++ b/lib/replace.js
 @@ -15,6 +15,7 @@ const path = require('path')
@@ -317,7 +308,21 @@ index 8db6800..141c860 100644
          break
        }
        // the 512 for the header we just parsed will be added as well
-@@ -128,6 +143,7 @@ const replace = (opt, files, cb) => {
+@@ -106,7 +121,12 @@ const streamSync = (opt, p, position, fd, files) => {
+     start: position,
+   })
+   p.pipe(stream)
+-  addFilesSync(p, files)
++  try {
++    addFilesSync(p, files)
++  } catch (er) {
++    try { stream.end() } catch (_) {}
++    throw er
++  }
+ }
+ 
+ const replace = (opt, files, cb) => {
+@@ -128,6 +148,7 @@ const replace = (opt, files, cb) => {
      }
  
      let bufPos = 0
@@ -325,7 +330,7 @@ index 8db6800..141c860 100644
      const headBuf = Buffer.alloc(512)
      const onread = (er, bytes) => {
        if (er) {
-@@ -150,14 +166,33 @@ const replace = (opt, files, cb) => {
+@@ -150,14 +171,33 @@ const replace = (opt, files, cb) => {
          return cb(null, position)
        }
  
@@ -362,7 +367,15 @@ index 8db6800..141c860 100644
        }
  
        position += entryBlockSize + 512
-@@ -237,7 +272,7 @@ const addFilesAsync = (p, files) => {
+@@ -203,6 +243,7 @@ const replace = (opt, files, cb) => {
+           p.pipe(stream)
+           stream.on('error', reject)
+           stream.on('close', resolve)
++          p.once('error', () => stream.end())
+           addFilesAsync(p, files)
+         })
+       })
+@@ -237,7 +278,7 @@ const addFilesAsync = (p, files) => {
          file: path.resolve(p.cwd, file.slice(1)),
          noResume: true,
          onentry: entry => p.add(entry),
@@ -477,3 +490,38 @@ index 03172e2..ecd1711 100644
      if (!this.preservePaths) {
        if (parts.includes('..') || isWindows && /^[a-z]:\.\.$/i.test(parts[0])) {
          this.warn('TAR_ENTRY_ERROR', `path contains '..'`, {
+diff --git a/lib/create.js b/lib/create.js
+index 9c860d4..c8f5d22 100644
+--- a/lib/create.js
++++ b/lib/create.js
+@@ -45,7 +45,12 @@ const createFileSync = (opt, files) => {
+     mode: opt.mode || 0o666,
+   })
+   p.pipe(stream)
+-  addFilesSync(p, files)
++  try {
++    addFilesSync(p, files)
++  } catch (er) {
++    try { stream.end() } catch (_) {}
++    throw er
++  }
+ }
+ 
+ const createFile = (opt, files, cb) => {
+@@ -58,6 +63,7 @@ const createFile = (opt, files, cb) => {
+   const promise = new Promise((res, rej) => {
+     stream.on('error', rej)
+     stream.on('close', res)
++    p.once('error', () => stream.end())
+     p.on('error', rej)
+   })
+ 
+@@ -90,7 +96,7 @@ const addFilesAsync = (p, files) => {
+         file: path.resolve(p.cwd, file.slice(1)),
+         noResume: true,
+         onentry: entry => p.add(entry),
+-      }).then(_ => addFilesAsync(p, files))
++      }).then(_ => addFilesAsync(p, files), er => p.emit('error', er))
+     } else {
+       p.add(file)
+     }
