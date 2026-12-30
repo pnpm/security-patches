@@ -1,8 +1,8 @@
 diff --git a/lib/pem.js b/lib/pem.js
-index 1992bc7..bca747f 100644
+index aed8bdf..cedf597 100644
 --- a/lib/pem.js
 +++ b/lib/pem.js
-@@ -85,6 +85,36 @@ pem.encode = function(msg, options) {
+@@ -85,6 +85,56 @@ pem.encode = function(msg, options) {
    return rval;
  };
  
@@ -36,17 +36,38 @@ index 1992bc7..bca747f 100644
 +  }
 +}
 +
++// Keep header values out of all boundary searches, including the check
++// for nested BEGIN lines. Preserve offsets to read the original values.
++function _maskHeaderEnds(str) {
++  var headers = false;
++  var folding = false;
++  return str.replace(/[^\n]*\n|[^\n]+$/g, function(line) {
++    if(line.indexOf('-----BEGIN ') === 0) {
++      headers = true;
++      folding = false;
++    } else if(headers) {
++      if(/^[!-9;-~]+:/.test(line) || (folding && /^[ \t]/.test(line))) {
++        folding = true;
++        return line.replace(/-----END /g, '!!!!!END ');
++      }
++      headers = false;
++    }
++    return line;
++  });
++}
++
  /**
   * Decodes (deserializes) all PEM messages found in the given string.
   *
-@@ -95,13 +125,20 @@ pem.encode = function(msg, options) {
+@@ -95,13 +145,21 @@ pem.encode = function(msg, options) {
  pem.decode = function(str) {
    var rval = [];
  
 -  // split string into PEM messages (be lenient w/EOF on BEGIN line)
 -  var rMessage = /\s*-----BEGIN ([A-Z0-9- ]+)-----\r?\n?([\x21-\x7e\s]+?(?:\r?\n\r?\n))?([:A-Za-z0-9+\/=\s]+?)-----END \1-----/g;
 +  // convert non-strings like a Buffer as the regex search does
-+  str = String(str);
++  var original = String(str);
++  str = _maskHeaderEnds(original);
 +
 +  // split string into PEM messages (be lenient w/EOF on BEGIN line); a message
 +  // ends at its first matching END line, so the headers can't contain one (an
@@ -62,6 +83,18 @@ index 1992bc7..bca747f 100644
      if(!match) {
        break;
      }
+@@ -122,7 +180,10 @@ pem.decode = function(str) {
+     }
+ 
+     // parse headers
+-    var lines = match[2].split(rCRLF);
++    var end = match[0].lastIndexOf('-----END ') - match[3].length;
++    var startOffset = match.index;
++    var lines = original.slice(startOffset + end - match[2].length,
++      startOffset + end).split(rCRLF);
+     var li = 0;
+     while(match && li < lines.length) {
+       // get line, trim any rhs whitespace
 diff --git a/dist/forge.all.min.js b/dist/forge.all.min.js
 deleted file mode 100644
 diff --git a/dist/forge.all.min.js.map b/dist/forge.all.min.js.map

@@ -1,8 +1,49 @@
 diff --git a/lib/pem.js b/lib/pem.js
-index f61ceda..ad6e690 100644
+index f61ceda..9aeade5 100644
 --- a/lib/pem.js
 +++ b/lib/pem.js
-@@ -253,7 +253,10 @@ function rtrim(str) {
+@@ -85,6 +85,26 @@ pem.encode = function(msg, options) {
+   return rval;
+ };
+ 
++// Keep header values out of all boundary searches, including the check
++// for nested BEGIN lines. Preserve offsets to read the original values.
++function _maskHeaderEnds(str) {
++  var headers = false;
++  var folding = false;
++  return str.replace(/[^\n]*\n|[^\n]+$/g, function(line) {
++    if(line.indexOf('-----BEGIN ') === 0) {
++      headers = true;
++      folding = false;
++    } else if(headers) {
++      if(/^[!-9;-~]+:/.test(line) || (folding && /^[ \t]/.test(line))) {
++        folding = true;
++        return line.replace(/-----END /g, '!!!!!END ');
++      }
++      headers = false;
++    }
++    return line;
++  });
++}
++
+ /**
+  * Decodes (deserializes) all PEM messages found in the given string.
+  *
+@@ -96,10 +116,11 @@ pem.decode = function(str) {
+   var rval = [];
+ 
+   // convert non-strings like a Buffer as the previous regex search did
+-  str = String(str);
++  var original = String(str);
++  str = _maskHeaderEnds(original);
+ 
+   // split string into PEM messages (be lenient w/EOF on BEGIN line)
+-  var messages = _pemMessageScanner(str);
++  var messages = _pemMessageScanner(str, original);
+   // the name must start at the beginning of a run of printable chars, which
+   // gives the same match as an unanchored search without quadratic retries
+   var rHeader = /(?:^|[^\x21-\x7e])([\x21-\x7e]+):\s*([\x21-\x7e\s^:]+)/;
+@@ -253,7 +274,10 @@ function rtrim(str) {
  /**
   * Creates a scanner for the PEM messages in a string. It finds the same
   * matches as this regular expression, except that only the shortest label
@@ -14,7 +55,16 @@ index f61ceda..ad6e690 100644
   *
   * /\s*-----BEGIN ([A-Z0-9- ]+)-----\r?\n?([\x21-\x7e\s]+?(?:\r?\n\r?\n))?
   *   ([:A-Za-z0-9+\/=\s]+?)-----END \1-----/g
-@@ -317,7 +320,7 @@ function _pemMessageScanner(str) {
+@@ -267,7 +291,7 @@ function rtrim(str) {
+  * @return an object whose next() returns the next match as
+  *   [match, label, headers, body] (headers may be undefined), or null.
+  */
+-function _pemMessageScanner(str) {
++function _pemMessageScanner(str, original) {
+   var rBody = /[:A-Za-z0-9+\/=\s]/;
+   var rNotBody = /[^:A-Za-z0-9+\/=\s]/g;
+   var rNotHeader = /[^\x21-\x7e\s]/g;
+@@ -317,7 +341,7 @@ function _pemMessageScanner(str) {
  
    // the headers group ends at a blank line inside the run of body chars
    // before an END line; index END lines by label, with the first such
@@ -23,7 +73,7 @@ index f61ceda..ad6e690 100644
    var ends = {};
    for(var end = str.indexOf('-----END '); end !== -1;
      end = str.indexOf('-----END ', end + 1)) {
-@@ -327,14 +330,21 @@ function _pemMessageScanner(str) {
+@@ -327,14 +351,21 @@ function _pemMessageScanner(str) {
        --start;
      }
      var blank = firstBlankLine(start, end);
@@ -47,7 +97,7 @@ index f61ceda..ad6e690 100644
    return {
      next: function() {
        var begin;
-@@ -346,6 +356,16 @@ function _pemMessageScanner(str) {
+@@ -346,6 +377,16 @@ function _pemMessageScanner(str) {
          }
          var q = begin + 16 + label.length;
  
@@ -64,7 +114,7 @@ index f61ceda..ad6e690 100644
          // the body is the run of body chars that ends at a matching END line
          var bodyEnd = indexOfRegex(rNotBody, q);
          var bodyEndOk = str.substr(bodyEnd, 9) === '-----END ' &&
-@@ -354,7 +374,8 @@ function _pemMessageScanner(str) {
+@@ -354,7 +395,8 @@ function _pemMessageScanner(str) {
          if(q > headerEnd) {
            headerEnd = indexOfRegex(rNotHeader, q);
          }
@@ -74,7 +124,7 @@ index f61ceda..ad6e690 100644
          var later = null;
          var list = ends['$' + label];
          if(list) {
-@@ -389,7 +410,7 @@ function _pemMessageScanner(str) {
+@@ -389,7 +431,7 @@ function _pemMessageScanner(str) {
            // body and the END line follow
            var blank = bodyEndOk ? firstBlankLine(t + 1, bodyEnd) : -1;
            var end = bodyEnd;
@@ -83,7 +133,16 @@ index f61ceda..ad6e690 100644
              blank = later.blank;
              end = later.end;
            }
-@@ -406,6 +427,13 @@ function _pemMessageScanner(str) {
+@@ -397,7 +439,7 @@ function _pemMessageScanner(str) {
+             var v = blankLineEnd(blank);
+             pos = end + 14 + label.length;
+             return [str.substring(begin, pos), label,
+-              str.substring(t, v), str.substring(v, end)];
++              original.substring(t, v), str.substring(v, end)];
+           }
+           // no headers
+           if(bodyEndOk && t < bodyEnd) {
+@@ -406,6 +448,13 @@ function _pemMessageScanner(str) {
                undefined, str.substring(t, bodyEnd)];
            }
          }
