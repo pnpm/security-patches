@@ -186,21 +186,22 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
            } else {
              nextTag = '';
            }
-@@ -222,21 +286,26 @@ class HTMLParser {
+@@ -222,21 +286,27 @@ class HTMLParser {
          prevTag = '';
        } else {
          const stackedTag = lastTag.toLowerCase();
 -        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
 +        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('</' + stackedTag + '(?=[ \\t\\n\\f\\r/>])', 'i'));
 +        const stackedTagEnd = html.search(reStackedTag);
++
++        const tagEnd = stackedTagEnd < 0 ? -1 : findTagEnd(html, stackedTagEnd);
  
 -        html = await replaceAsync(html, reStackedTag, async (_, text) => {
-+        if (stackedTagEnd >= 0) {
-+          const tagEnd = findTagEnd(html, stackedTagEnd);
-+          if (tagEnd < 0) {
-+            keepRest();
-+            continue;
-+          }
++        if (tagEnd < 0 && handler.continueOnParseError) {
++          keepRest();
++          continue;
++        }
++        if (tagEnd >= 0) {
 +          let text = html.substring(0, stackedTagEnd);
 +          html = html.substring(tagEnd + 1);
            if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
@@ -219,7 +220,7 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  
          await parseEndTag('</' + stackedTag + '>', stackedTag);
        }
-@@ -251,11 +320,37 @@ class HTMLParser {
+@@ -251,11 +321,37 @@ class HTMLParser {
        await parseEndTag();
      }
  
@@ -258,13 +259,31 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
            attrs: []
          };
          input = input.slice(start[0].length);
-@@ -1331,6 +1426,19 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -1267,6 +1363,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+   async function scan(input) {
+     let currentTag, currentType;
+     const parser = new HTMLParser(input, {
++      continueOnParseError: options.continueOnParseError,
+       start: function (tag, attrs) {
+         if (attrChains) {
+           if (!attrChains[tag]) {
+@@ -1331,6 +1428,29 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
    }
  }
  
 +const ignoreMarker = '<!-- htmlmin:ignore -->';
-+// Text whose first `<` that browsers read as the start of a tag leaves that tag, but no attribute value, open
-+const reTagOpen = /^(?:[^<]|<(?![a-z!/?]))*<(?=[a-z!/?])(?!!--)(?:[^=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*$/i;
++
++// Whether `markup` ends within a tag, but not within an attribute value or comment
++function leavesTagOpen(markup) {
++  const pattern = /<!--[\s\S]*?(?:--!?>|$)|<(?=[a-z!/?])(?:[^>=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*(>?)/gi;
++  let match;
++  while ((match = pattern.exec(markup))) {
++    if (match[0].slice(0, 4) !== '<!--' && !match[1]) {
++      return pattern.lastIndex === markup.length;
++    }
++  }
++  return false;
++}
 +
 +// Whether a `<` or an unfinished tag name stands right before `pos`
 +function splitsTag(text, pos) {
@@ -278,20 +297,20 @@ diff --git a/dist/htmlminifier.cjs b/dist/htmlminifier.cjs
  async function minifyHTML(value, options, partialMarkup) {
    if (options.collapseWhitespace) {
      value = collapseWhitespace(value, options, true, true);
-@@ -1356,7 +1464,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1356,7 +1476,11 @@ async function minifyHTML(value, options, partialMarkup) {
    // so that we don't have to worry what's there.
    // for all we care there might be
    // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
 -  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1) {
 +  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1, offset) {
 +    // Without the comments, what stands around them would become one tag
-+    if (splitsTag(value, offset) || splitsTag(value, offset + match.length - ignoreMarker.length) || reTagOpen.test(group1.slice(group1.lastIndexOf('>') + 1))) {
++    if (splitsTag(value, offset) || splitsTag(value, offset + match.length - ignoreMarker.length) || leavesTagOpen(group1) || leavesTagOpen(group1.slice(group1.lastIndexOf('>') + 1))) {
 +      return match;
 +    }
      if (!uidIgnore) {
        uidIgnore = uniqueId(value);
        const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
-@@ -1753,6 +1865,13 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1753,6 +1877,13 @@ async function minifyHTML(value, options, partialMarkup) {
        }
        buffer.push(text);
      },
@@ -493,21 +512,22 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
            } else {
              nextTag = '';
            }
-@@ -55875,21 +55939,26 @@ class HTMLParser {
+@@ -55875,21 +55939,27 @@ class HTMLParser {
          prevTag = '';
        } else {
          const stackedTag = lastTag.toLowerCase();
 -        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
 +        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('</' + stackedTag + '(?=[ \\t\\n\\f\\r/>])', 'i'));
 +        const stackedTagEnd = html.search(reStackedTag);
++
++        const tagEnd = stackedTagEnd < 0 ? -1 : findTagEnd(html, stackedTagEnd);
  
 -        html = await replaceAsync(html, reStackedTag, async (_, text) => {
-+        if (stackedTagEnd >= 0) {
-+          const tagEnd = findTagEnd(html, stackedTagEnd);
-+          if (tagEnd < 0) {
-+            keepRest();
-+            continue;
-+          }
++        if (tagEnd < 0 && handler.continueOnParseError) {
++          keepRest();
++          continue;
++        }
++        if (tagEnd >= 0) {
 +          let text = html.substring(0, stackedTagEnd);
 +          html = html.substring(tagEnd + 1);
            if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
@@ -526,7 +546,7 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  
          await parseEndTag('</' + stackedTag + '>', stackedTag);
        }
-@@ -55904,11 +55973,37 @@ class HTMLParser {
+@@ -55904,11 +55974,37 @@ class HTMLParser {
        await parseEndTag();
      }
  
@@ -565,13 +585,31 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
            attrs: []
          };
          input = input.slice(start[0].length);
-@@ -56984,6 +57079,19 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -56920,6 +57016,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+   async function scan(input) {
+     let currentTag, currentType;
+     const parser = new HTMLParser(input, {
++      continueOnParseError: options.continueOnParseError,
+       start: function (tag, attrs) {
+         if (attrChains) {
+           if (!attrChains[tag]) {
+@@ -56984,6 +57081,29 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
    }
  }
  
 +const ignoreMarker = '<!-- htmlmin:ignore -->';
-+// Text whose first `<` that browsers read as the start of a tag leaves that tag, but no attribute value, open
-+const reTagOpen = /^(?:[^<]|<(?![a-z!/?]))*<(?=[a-z!/?])(?!!--)(?:[^=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*$/i;
++
++// Whether `markup` ends within a tag, but not within an attribute value or comment
++function leavesTagOpen(markup) {
++  const pattern = /<!--[\s\S]*?(?:--!?>|$)|<(?=[a-z!/?])(?:[^>=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*(>?)/gi;
++  let match;
++  while ((match = pattern.exec(markup))) {
++    if (match[0].slice(0, 4) !== '<!--' && !match[1]) {
++      return pattern.lastIndex === markup.length;
++    }
++  }
++  return false;
++}
 +
 +// Whether a `<` or an unfinished tag name stands right before `pos`
 +function splitsTag(text, pos) {
@@ -585,20 +623,20 @@ diff --git a/dist/htmlminifier.esm.bundle.js b/dist/htmlminifier.esm.bundle.js
  async function minifyHTML(value, options, partialMarkup) {
    if (options.collapseWhitespace) {
      value = collapseWhitespace(value, options, true, true);
-@@ -57009,7 +57117,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57009,7 +57129,11 @@ async function minifyHTML(value, options, partialMarkup) {
    // so that we don't have to worry what's there.
    // for all we care there might be
    // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
 -  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1) {
 +  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1, offset) {
 +    // Without the comments, what stands around them would become one tag
-+    if (splitsTag(value, offset) || splitsTag(value, offset + match.length - ignoreMarker.length) || reTagOpen.test(group1.slice(group1.lastIndexOf('>') + 1))) {
++    if (splitsTag(value, offset) || splitsTag(value, offset + match.length - ignoreMarker.length) || leavesTagOpen(group1) || leavesTagOpen(group1.slice(group1.lastIndexOf('>') + 1))) {
 +      return match;
 +    }
      if (!uidIgnore) {
        uidIgnore = uniqueId(value);
        const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
-@@ -57406,6 +57518,13 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -57406,6 +57530,13 @@ async function minifyHTML(value, options, partialMarkup) {
        }
        buffer.push(text);
      },
@@ -800,21 +838,22 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  	          } else {
  	            nextTag = '';
  	          }
-@@ -55881,21 +55945,26 @@
+@@ -55881,21 +55945,27 @@
  	        prevTag = '';
  	      } else {
  	        const stackedTag = lastTag.toLowerCase();
 -	        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
 +	        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('</' + stackedTag + '(?=[ \\t\\n\\f\\r/>])', 'i'));
 +	        const stackedTagEnd = html.search(reStackedTag);
++
++	        const tagEnd = stackedTagEnd < 0 ? -1 : findTagEnd(html, stackedTagEnd);
  
 -	        html = await replaceAsync(html, reStackedTag, async (_, text) => {
-+	        if (stackedTagEnd >= 0) {
-+	          const tagEnd = findTagEnd(html, stackedTagEnd);
-+	          if (tagEnd < 0) {
-+	            keepRest();
-+	            continue;
-+	          }
++	        if (tagEnd < 0 && handler.continueOnParseError) {
++	          keepRest();
++	          continue;
++	        }
++	        if (tagEnd >= 0) {
 +	          let text = html.substring(0, stackedTagEnd);
 +	          html = html.substring(tagEnd + 1);
  	          if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
@@ -833,7 +872,7 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  
  	        await parseEndTag('</' + stackedTag + '>', stackedTag);
  	      }
-@@ -55910,11 +55979,37 @@
+@@ -55910,11 +55980,37 @@
  	      await parseEndTag();
  	    }
  
@@ -872,13 +911,31 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  	          attrs: []
  	        };
  	        input = input.slice(start[0].length);
-@@ -56990,6 +57085,19 @@
+@@ -56926,6 +57022,7 @@
+ 	  async function scan(input) {
+ 	    let currentTag, currentType;
+ 	    const parser = new HTMLParser(input, {
++	      continueOnParseError: options.continueOnParseError,
+ 	      start: function (tag, attrs) {
+ 	        if (attrChains) {
+ 	          if (!attrChains[tag]) {
+@@ -56990,6 +57087,29 @@
  	  }
  	}
  
 +	const ignoreMarker = '<!-- htmlmin:ignore -->';
-+	// Text whose first `<` that browsers read as the start of a tag leaves that tag, but no attribute value, open
-+	const reTagOpen = /^(?:[^<]|<(?![a-z!/?]))*<(?=[a-z!/?])(?!!--)(?:[^=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*$/i;
++
++	// Whether `markup` ends within a tag, but not within an attribute value or comment
++	function leavesTagOpen(markup) {
++	  const pattern = /<!--[\s\S]*?(?:--!?>|$)|<(?=[a-z!/?])(?:[^>=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*(>?)/gi;
++	  let match;
++	  while ((match = pattern.exec(markup))) {
++	    if (match[0].slice(0, 4) !== '<!--' && !match[1]) {
++	      return pattern.lastIndex === markup.length;
++	    }
++	  }
++	  return false;
++	}
 +
 +	// Whether a `<` or an unfinished tag name stands right before `pos`
 +	function splitsTag(text, pos) {
@@ -892,20 +949,20 @@ diff --git a/dist/htmlminifier.umd.bundle.js b/dist/htmlminifier.umd.bundle.js
  	async function minifyHTML(value, options, partialMarkup) {
  	  if (options.collapseWhitespace) {
  	    value = collapseWhitespace(value, options, true, true);
-@@ -57015,7 +57123,11 @@
+@@ -57015,7 +57135,11 @@
  	  // so that we don't have to worry what's there.
  	  // for all we care there might be
  	  // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
 -	  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1) {
 +	  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1, offset) {
 +	    // Without the comments, what stands around them would become one tag
-+	    if (splitsTag(value, offset) || splitsTag(value, offset + match.length - ignoreMarker.length) || reTagOpen.test(group1.slice(group1.lastIndexOf('>') + 1))) {
++	    if (splitsTag(value, offset) || splitsTag(value, offset + match.length - ignoreMarker.length) || leavesTagOpen(group1) || leavesTagOpen(group1.slice(group1.lastIndexOf('>') + 1))) {
 +	      return match;
 +	    }
  	    if (!uidIgnore) {
  	      uidIgnore = uniqueId(value);
  	      const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
-@@ -57412,6 +57524,13 @@
+@@ -57412,6 +57536,13 @@
  	      }
  	      buffer.push(text);
  	    },
@@ -924,13 +981,31 @@ deleted file mode 100644
 diff --git a/src/htmlminifier.js b/src/htmlminifier.js
 --- a/src/htmlminifier.js
 +++ b/src/htmlminifier.js
-@@ -843,6 +843,19 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+@@ -779,6 +779,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
+   async function scan(input) {
+     let currentTag, currentType;
+     const parser = new HTMLParser(input, {
++      continueOnParseError: options.continueOnParseError,
+       start: function (tag, attrs) {
+         if (attrChains) {
+           if (!attrChains[tag]) {
+@@ -843,6 +844,29 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
    }
  }
  
 +const ignoreMarker = '<!-- htmlmin:ignore -->';
-+// Text whose first `<` that browsers read as the start of a tag leaves that tag, but no attribute value, open
-+const reTagOpen = /^(?:[^<]|<(?![a-z!/?]))*<(?=[a-z!/?])(?!!--)(?:[^=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*$/i;
++
++// Whether `markup` ends within a tag, but not within an attribute value or comment
++function leavesTagOpen(markup) {
++  const pattern = /<!--[\s\S]*?(?:--!?>|$)|<(?=[a-z!/?])(?:[^>=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*(>?)/gi;
++  let match;
++  while ((match = pattern.exec(markup))) {
++    if (match[0].slice(0, 4) !== '<!--' && !match[1]) {
++      return pattern.lastIndex === markup.length;
++    }
++  }
++  return false;
++}
 +
 +// Whether a `<` or an unfinished tag name stands right before `pos`
 +function splitsTag(text, pos) {
@@ -944,20 +1019,20 @@ diff --git a/src/htmlminifier.js b/src/htmlminifier.js
  async function minifyHTML(value, options, partialMarkup) {
    if (options.collapseWhitespace) {
      value = collapseWhitespace(value, options, true, true);
-@@ -868,7 +881,11 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -868,7 +892,11 @@ async function minifyHTML(value, options, partialMarkup) {
    // so that we don't have to worry what's there.
    // for all we care there might be
    // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
 -  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1) {
 +  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1, offset) {
 +    // Without the comments, what stands around them would become one tag
-+    if (splitsTag(value, offset) || splitsTag(value, offset + match.length - ignoreMarker.length) || reTagOpen.test(group1.slice(group1.lastIndexOf('>') + 1))) {
++    if (splitsTag(value, offset) || splitsTag(value, offset + match.length - ignoreMarker.length) || leavesTagOpen(group1) || leavesTagOpen(group1.slice(group1.lastIndexOf('>') + 1))) {
 +      return match;
 +    }
      if (!uidIgnore) {
        uidIgnore = uniqueId(value);
        const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
-@@ -1265,6 +1282,13 @@ async function minifyHTML(value, options, partialMarkup) {
+@@ -1265,6 +1293,13 @@ async function minifyHTML(value, options, partialMarkup) {
        }
        buffer.push(text);
      },
@@ -1168,21 +1243,22 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
            } else {
              nextTag = '';
            }
-@@ -226,21 +288,26 @@ export class HTMLParser {
+@@ -226,21 +288,27 @@ export class HTMLParser {
          prevTag = '';
        } else {
          const stackedTag = lastTag.toLowerCase();
 -        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
 +        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('</' + stackedTag + '(?=[ \\t\\n\\f\\r/>])', 'i'));
 +        const stackedTagEnd = html.search(reStackedTag);
++
++        const tagEnd = stackedTagEnd < 0 ? -1 : findTagEnd(html, stackedTagEnd);
  
 -        html = await replaceAsync(html, reStackedTag, async (_, text) => {
-+        if (stackedTagEnd >= 0) {
-+          const tagEnd = findTagEnd(html, stackedTagEnd);
-+          if (tagEnd < 0) {
-+            keepRest();
-+            continue;
-+          }
++        if (tagEnd < 0 && handler.continueOnParseError) {
++          keepRest();
++          continue;
++        }
++        if (tagEnd >= 0) {
 +          let text = html.substring(0, stackedTagEnd);
 +          html = html.substring(tagEnd + 1);
            if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
@@ -1201,7 +1277,7 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
  
          await parseEndTag('</' + stackedTag + '>', stackedTag);
        }
-@@ -255,11 +322,37 @@ export class HTMLParser {
+@@ -255,11 +323,37 @@ export class HTMLParser {
        await parseEndTag();
      }
  
@@ -1240,3 +1316,13 @@ diff --git a/src/htmlparser.js b/src/htmlparser.js
            attrs: []
          };
          input = input.slice(start[0].length);
+@@ -454,6 +548,9 @@ export const HTMLtoXML = (html) => {
+     comment: function (text) {
+       results += '<!--' + text + '-->';
+     },
++    raw: function(text) {
++      results += text;
++    },
+     ignore: function (text) {
+       results += text;
+     }
