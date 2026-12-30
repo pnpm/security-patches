@@ -166,11 +166,111 @@ index 4d11e89..f5e624b 100644
  function inc32(block) {
    // increment last 32 bits of block only
    block[block.length - 1] = (block[block.length - 1] + 1) & 0xFFFFFFFF;
+diff --git a/lib/rsa.js b/lib/rsa.js
+index 6f07306..84d1412 100644
+--- a/lib/rsa.js
++++ b/lib/rsa.js
+@@ -666,6 +666,20 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+     bits = parseInt(bits, 10);
+   }
+   bits = bits || 2048;
++  // small or non-integer sizes can loop forever looking for primes
++  if(typeof bits !== 'number' || !isFinite(bits) || bits < 256 ||
++    Math.floor(bits) !== bits) {
++    throw new Error('Invalid RSA modulus size; it must be an integer of ' +
++      'at least 256 bits.');
++  }
++
++  // RFC 8017 3.1: e is an odd integer >= 3; an even e never yields a key
++  // (key generation loops forever), other values yield invalid keys
++  e = e || 65537;
++  if(typeof e !== 'number' || e < 3 || e > 0xffffffff || e % 2 !== 1) {
++    throw new Error('Invalid RSA public exponent; it must be an odd ' +
++      'integer from 3 to 2^32 - 1.');
++  }
+ 
+   // create prng with api that matches BigInteger secure random
+   options = options || {};
+@@ -690,7 +704,7 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+       state: 0,
+       bits: bits,
+       rng: rng,
+-      eInt: e || 65537,
++      eInt: e,
+       e: new BigInteger(null),
+       p: null,
+       q: null,
+@@ -700,7 +714,8 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
+       num: null,
+       keys: null
+     };
+-    rval.e.fromInt(rval.eInt);
++    // fromInt() is only correct for values below one digit (DV, >= 2^26)
++    rval.e.fromString(e.toString(16), 16);
+   } else {
+     throw new Error('Invalid key generation algorithm: ' + algorithm);
+   }
 diff --git a/lib/x509.js b/lib/x509.js
-index 11f22e2..d4b26da 100644
+index 11f22e2..c071dca 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
-@@ -1959,6 +1959,19 @@ pki.createCertificationRequest = function() {
+@@ -334,7 +334,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.hashAlgorithm.AlgorithmIdentifier',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.SEQUENCE,
++      type: asn1.Type.SEQUENCE,
+       constructed: true,
+       optional: true,
+       value: [{
+@@ -354,7 +354,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.maskGenAlgorithm.AlgorithmIdentifier',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.SEQUENCE,
++      type: asn1.Type.SEQUENCE,
+       constructed: true,
+       optional: true,
+       value: [{
+@@ -386,7 +386,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.saltLength.saltLength',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.INTEGER,
++      type: asn1.Type.INTEGER,
+       constructed: false,
+       capture: 'saltLength'
+     }]
+@@ -398,7 +398,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.trailer.trailer',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.INTEGER,
++      type: asn1.Type.INTEGER,
+       constructed: false,
+       capture: 'trailer'
+     }]
+@@ -1507,12 +1507,16 @@ pki.certificateExtensionFromAsn1 = function(ext) {
+   var e = {};
+   e.id = asn1.derToOid(ext.value[0].value);
+   e.critical = false;
++  var extnValue = ext.value[1];
+   if(ext.value[1].type === asn1.Type.BOOLEAN) {
+     e.critical = (ext.value[1].value.charCodeAt(0) !== 0x00);
+-    e.value = ext.value[2].value;
+-  } else {
+-    e.value = ext.value[1].value;
++    extnValue = ext.value[2];
+   }
++  if(!extnValue || extnValue.tagClass !== asn1.Class.UNIVERSAL ||
++    extnValue.type !== asn1.Type.OCTETSTRING || extnValue.constructed) {
++    throw new Error('Extension value is not an OCTET STRING.');
++  }
++  e.value = extnValue.value;
+   // if the oid is known, get its name
+   if(e.id in oids) {
+     e.name = oids[e.id];
+@@ -1959,6 +1963,19 @@ pki.createCertificationRequest = function() {
    return csr;
  };
  
@@ -190,7 +290,7 @@ index 11f22e2..d4b26da 100644
  /**
   * Converts an X.509 subject or issuer to an ASN.1 RDNSequence.
   *
-@@ -1988,6 +2001,11 @@ function _dnToAsn1(obj) {
+@@ -1988,6 +2005,11 @@ function _dnToAsn1(obj) {
        }
        // FIXME: handle more encodings
      }
@@ -202,7 +302,7 @@ index 11f22e2..d4b26da 100644
  
      // create a RelativeDistinguishedName set
      // each value in the set is an AttributeTypeAndValue first
-@@ -2290,6 +2308,8 @@ function _fillMissingExtensionFields(e, options) {
+@@ -2290,6 +2312,8 @@ function _fillMissingExtensionFields(e, options) {
            // deprecated ... convert value to OID
            value = asn1.oidToDer(value);
          }
@@ -211,7 +311,7 @@ index 11f22e2..d4b26da 100644
        }
        e.value.value.push(asn1.create(
          asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
-@@ -2372,6 +2392,8 @@ function _fillMissingExtensionFields(e, options) {
+@@ -2372,6 +2396,8 @@ function _fillMissingExtensionFields(e, options) {
            // deprecated ... convert value to OID
            value = asn1.oidToDer(value);
          }
@@ -220,7 +320,7 @@ index 11f22e2..d4b26da 100644
        }
        fullNameGeneralNames.value.push(asn1.create(
          asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
-@@ -3042,6 +3064,7 @@ function _prepareSubtrees(subtrees) {
+@@ -3042,6 +3068,7 @@ function _prepareSubtrees(subtrees) {
            break;
          case 4:
            st.attributes = _canonicalAttributes(subtree.attributes);
@@ -228,7 +328,7 @@ index 11f22e2..d4b26da 100644
            break;
          case 7:
            st.value = subtree.value;
-@@ -3079,20 +3102,74 @@ function _isSupportedSubtree(subtree) {
+@@ -3079,20 +3106,74 @@ function _isSupportedSubtree(subtree) {
    return false;
  }
  
@@ -306,7 +406,7 @@ index 11f22e2..d4b26da 100644
        value = value.replace(/[ \t\n\v\f\r]+/g, ' ');
        if(value.charAt(0) === ' ') {
          value = value.substr(1);
-@@ -3112,7 +3189,8 @@ function _canonicalAttributes(attrs) {
+@@ -3112,7 +3193,8 @@ function _canonicalAttributes(attrs) {
  /**
   * Returns true if a commonName value looks like a host name: letters,
   * digits, '_', and '-' and '.' only inside labels, with at least two
@@ -316,7 +416,7 @@ index 11f22e2..d4b26da 100644
   *
   * @param value the commonName value.
   *
-@@ -3122,6 +3200,9 @@ function _isHostName(value) {
+@@ -3122,10 +3204,16 @@ function _isHostName(value) {
    if(typeof value !== 'string') {
      return false;
    }
@@ -324,9 +424,17 @@ index 11f22e2..d4b26da 100644
 +    value = value.substr(0, value.length - 1);
 +  }
    var labels = false;
++  var firstDot = value.indexOf('.');
    for(var i = 0; i < value.length; ++i) {
      var c = value.charAt(i);
-@@ -3147,10 +3228,11 @@ function _isHostName(value) {
+-    if(/[a-zA-Z0-9_]/.test(c)) {
++    // '*' only in the left-most label (a wildcard, which host name matching
++    // may apply to a commonName)
++    if(/[a-zA-Z0-9_]/.test(c) || (c === '*' && firstDot > i)) {
+       continue;
+     }
+     if(i > 0 && i < value.length - 1) {
+@@ -3147,10 +3235,11 @@ function _isHostName(value) {
  /**
   * Gets the names of a certificate's subject that name constraints apply to:
   * the subject DN, any emailAddress attributes in the subject DN (as
@@ -342,7 +450,7 @@ index 11f22e2..d4b26da 100644
   *
   * @param cert the certificate.
   * @param leaf true if cert is the end-entity certificate.
-@@ -3176,14 +3258,16 @@ function _getConstrainedNames(cert, leaf) {
+@@ -3176,14 +3265,16 @@ function _getConstrainedNames(cert, leaf) {
    var hasDnsName = false;
    for(i = 0; i < cert.extensions.length; ++i) {
      var san = cert.extensions[i];
@@ -361,7 +469,7 @@ index 11f22e2..d4b26da 100644
          hasDnsName = true;
        }
        switch(altName.type) {
-@@ -3207,8 +3291,13 @@ function _getConstrainedNames(cert, leaf) {
+@@ -3207,8 +3298,13 @@ function _getConstrainedNames(cert, leaf) {
    }
    if(leaf && !hasDnsName) {
      for(i = 0; i < attrs.length; ++i) {
@@ -377,7 +485,7 @@ index 11f22e2..d4b26da 100644
        }
      }
    }
-@@ -3244,15 +3333,21 @@ function _addConstrainedName(names, type, value) {
+@@ -3244,15 +3340,21 @@ function _addConstrainedName(names, type, value) {
        }
        break;
      case 4:
@@ -402,7 +510,7 @@ index 11f22e2..d4b26da 100644
        if(m) {
          var host = m[1].substr(m[1].lastIndexOf('@') + 1);
          if(host.charAt(0) === '[') {
-@@ -3265,7 +3360,7 @@ function _addConstrainedName(names, type, value) {
+@@ -3265,7 +3367,7 @@ function _addConstrainedName(names, type, value) {
            }
            name.host = host.toLowerCase();
          }
@@ -411,7 +519,7 @@ index 11f22e2..d4b26da 100644
        }
        break;
      case 7:
-@@ -3280,6 +3375,35 @@ function _addConstrainedName(names, type, value) {
+@@ -3280,6 +3382,35 @@ function _addConstrainedName(names, type, value) {
    }
  }
  
@@ -447,7 +555,7 @@ index 11f22e2..d4b26da 100644
  /**
   * Returns true if a host name is within a host constraint, as used for
   * rfc822Name and uniformResourceIdentifier: a base that starts with a period
-@@ -3299,7 +3423,8 @@ function _hostMatchesConstraint(host, base) {
+@@ -3299,7 +3430,8 @@ function _hostMatchesConstraint(host, base) {
  
  /**
   * Returns true if a name is within the given name constraint subtree. The
@@ -457,7 +565,7 @@ index 11f22e2..d4b26da 100644
   *
   * @param name the name from _getConstrainedNames.
   * @param subtree the subtree from _prepareSubtrees.
-@@ -3307,8 +3432,8 @@ function _hostMatchesConstraint(host, base) {
+@@ -3307,8 +3439,8 @@ function _hostMatchesConstraint(host, base) {
   * @return true if the name is within the subtree, false if not.
   */
  function _nameMatchesConstraint(name, subtree) {
@@ -468,7 +576,49 @@ index 11f22e2..d4b26da 100644
    var i;
    switch(name.type) {
      case 1:
-@@ -3411,6 +3536,14 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+@@ -3364,6 +3496,41 @@ function _nameMatchesConstraint(name, subtree) {
+   return false;
+ }
+ 
++/**
++ * Returns true if a dNSName with a wildcard in its left-most label, such as
++ * "*.example.com" or "ba*.example.com", can match a name within an excluded
++ * subtree. Host name matching (RFC 6125 6.4.3) lets the left-most label
++ * match one label of a host name, so the wildcard is checked as the name
++ * made of the subtree base's first label and the wildcard's parent domain,
++ * e.g. "bank.example.com" for the base "bank.example.com". The rest of the
++ * wildcard label is ignored, which can only exclude more names. Wildcards
++ * whose parent domain is within the subtree already match it as written.
++ *
++ * @param name the name from _getConstrainedNames.
++ * @param subtree the excluded subtree from _prepareSubtrees.
++ *
++ * @return true if the wildcard can match a name within the subtree.
++ */
++function _wildcardMatchesConstraint(name, subtree) {
++  var host = name.host;
++  if(name.type !== 2 || typeof host !== 'string') {
++    return false;
++  }
++  var dot = host.indexOf('.');
++  var label = (dot === -1) ? host : host.substr(0, dot);
++  if(label.indexOf('*') === -1) {
++    return false;
++  }
++  var base = subtree.host;
++  var bdot = base.indexOf('.');
++  var blabel = (bdot === -1) ? base : base.substr(0, bdot);
++  if(blabel.length === 0) {
++    return false;
++  }
++  return _nameMatchesConstraint(
++    {type: 2, host: blabel + host.substr(label.length)}, subtree);
++}
++
+ /**
+  * Gets a printable form of a name for error reporting.
+  */
+@@ -3411,6 +3578,14 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
    var subtree;
    var typeName;
  
@@ -483,7 +633,7 @@ index 11f22e2..d4b26da 100644
    for(i = 0; i < count && work.checks <= _maxNameConstraintChecks; ++i) {
      nc = constraints[i];
      work.checks += (names.length + 1) *
-@@ -3437,7 +3570,8 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+@@ -3437,7 +3612,8 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
      for(n = 0; n < all.length; ++n) {
        subtree = all[n];
        if((subtree.type in subject.unsupported) ||
@@ -493,7 +643,33 @@ index 11f22e2..d4b26da 100644
          typeName = _generalNameTypes[subtree.type] || String(subtree.type);
          return {
            message: 'Certificate name constraint of type ' + typeName +
-@@ -3690,13 +3824,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3472,11 +3648,13 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+           nameType: _generalNameTypes[name.type]
+         };
+       }
+-      // excluded: must not match any subtree of its type
++      // excluded: must not match any subtree of its type, and a wildcard
++      // must not be able to match a name in one
+       for(n = 0; n < nc.excluded.length; ++n) {
+         subtree = nc.excluded[n];
+         if(subtree.type === name.type &&
+-          _nameMatchesConstraint(name, subtree)) {
++          (_nameMatchesConstraint(name, subtree) ||
++          _wildcardMatchesConstraint(name, subtree))) {
+           return {
+             message: 'Certificate subject name is excluded by a name ' +
+               'constraint.',
+@@ -3646,7 +3824,8 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+     7. The other steps in the algorithm for basic path processing involve
+        handling the policy extension which is not presently supported in this
+        implementation. Instead, if a critical policy extension is found, the
+-       certificate is rejected as not supported.
++       certificate is rejected as not supported. A certificate with more than
++       one instance of an extension is rejected (RFC 5280 4.2).
+     8. If the certificate is not the first or if its the only certificate in
+        the chain (having no parent from the CA store or is self-signed) and it
+        has a critical key usage extension, verify that the keyCertSign bit is
+@@ -3690,13 +3869,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
    var ncCount = [];
    var ncWork = {checks: 0};
    var last = certs[certs.length - 1];
@@ -515,47 +691,73 @@ index 11f22e2..d4b26da 100644
          var anchorVerified = false;
          try {
            anchorVerified = anchors[ai].verify(last);
-diff --git a/lib/rsa.js b/lib/rsa.js
-index 6f07306..84d1412 100644
---- a/lib/rsa.js
-+++ b/lib/rsa.js
-@@ -666,6 +666,20 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
-     bits = parseInt(bits, 10);
-   }
-   bits = bits || 2048;
-+  // small or non-integer sizes can loop forever looking for primes
-+  if(typeof bits !== 'number' || !isFinite(bits) || bits < 256 ||
-+    Math.floor(bits) !== bits) {
-+    throw new Error('Invalid RSA modulus size; it must be an integer of ' +
-+      'at least 256 bits.');
-+  }
-+
-+  // RFC 8017 3.1: e is an odd integer >= 3; an even e never yields a key
-+  // (key generation loops forever), other values yield invalid keys
-+  e = e || 65537;
-+  if(typeof e !== 'number' || e < 3 || e > 0xffffffff || e % 2 !== 1) {
-+    throw new Error('Invalid RSA public exponent; it must be an odd ' +
-+      'integer from 3 to 2^32 - 1.');
-+  }
+@@ -3815,7 +4000,7 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+         cert, ncList, ncCount[depth], first, ncWork);
+     }
  
-   // create prng with api that matches BigInteger secure random
-   options = options || {};
-@@ -690,7 +704,7 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
-       state: 0,
-       bits: bits,
-       rng: rng,
--      eInt: e || 65537,
-+      eInt: e,
-       e: new BigInteger(null),
-       p: null,
-       q: null,
-@@ -700,7 +714,8 @@ pki.rsa.createKeyPairGenerationState = function(bits, e, options) {
-       num: null,
-       keys: null
-     };
--    rval.e.fromInt(rval.eInt);
-+    // fromInt() is only correct for values below one digit (DV, >= 2^26)
-+    rval.e.fromString(e.toString(16), 16);
-   } else {
-     throw new Error('Invalid key generation algorithm: ' + algorithm);
-   }
+-    // 7. check for unsupported critical extensions
++    // 7. check for duplicate and unsupported critical extensions
+     if(error === null) {
+       // supported extensions
+       var se = {
+@@ -3823,18 +4008,28 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+         basicConstraints: true,
+         nameConstraints: true
+       };
++      var seen = {};
+       for(var i = 0; error === null && i < cert.extensions.length; ++i) {
+         var ext = cert.extensions[i];
+-        // only id-ce-nameConstraints (2.5.29.30) is enforced, not the
+-        // deprecated 2.5.29.11 OID that has the same name
+-        if(ext.critical && (!(ext.name in se) ||
+-          (ext.name === 'nameConstraints' && ext.id !== '2.5.29.30'))) {
++        // RFC 5280 4.2: at most one instance of each extension, otherwise
++        // the copy checked here may not be the one an application uses;
++        // only id-ce-nameConstraints (2.5.29.30) and id-ce-basicConstraints
++        // (2.5.29.19) are enforced, not the deprecated OIDs with those names
++        if(ext.id in seen) {
++          error = {
++            message: 'Certificate has a duplicate extension.',
++            error: pki.certificateError.bad_certificate
++          };
++        } else if(ext.critical && (!(ext.name in se) ||
++          (ext.name === 'nameConstraints' && ext.id !== '2.5.29.30') ||
++          (ext.name === 'basicConstraints' && ext.id !== '2.5.29.19'))) {
+           error = {
+             message:
+               'Certificate has an unsupported critical extension.',
+             error: pki.certificateError.unsupported_certificate
+           };
+         }
++        seen[ext.id] = true;
+       }
+     }
+ 
+diff --git a/lib/pkcs12.js b/lib/pkcs12.js
+index 47f7749..ddab4c9 100644
+--- a/lib/pkcs12.js
++++ b/lib/pkcs12.js
+@@ -262,7 +262,7 @@ var certBagValidator = {
+     value: [{
+       name: 'CertBag.certValue[0]',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.OCTETSTRING,
++      type: asn1.Type.OCTETSTRING,
+       constructed: false,
+       capture: 'cert'
+     }]
+@@ -505,7 +505,13 @@ function _decodePkcs7Data(data) {
+   if(data.composed || data.constructed) {
+     var value = forge.util.createBuffer();
+     for(var i = 0; i < data.value.length; ++i) {
+-      value.putBytes(data.value[i].value);
++      // X.690 8.7.3.2: each chunk is itself an OCTET STRING
++      var chunk = data.value[i];
++      if(chunk.tagClass !== asn1.Class.UNIVERSAL ||
++        chunk.type !== asn1.Type.OCTETSTRING || chunk.constructed) {
++        throw new Error('PKCS#7 Data chunk is not an OCTET STRING.');
++      }
++      value.putBytes(chunk.value);
+     }
+     data.composed = data.constructed = false;
+     data.value = value.getBytes();
