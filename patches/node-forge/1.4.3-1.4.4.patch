@@ -166,11 +166,95 @@ index 4d11e89..f5e624b 100644
  function inc32(block) {
    // increment last 32 bits of block only
    block[block.length - 1] = (block[block.length - 1] + 1) & 0xFFFFFFFF;
+diff --git a/lib/pkcs12.js b/lib/pkcs12.js
+index 47f7749..ddab4c9 100644
+--- a/lib/pkcs12.js
++++ b/lib/pkcs12.js
+@@ -262,7 +262,7 @@ var certBagValidator = {
+     value: [{
+       name: 'CertBag.certValue[0]',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.OCTETSTRING,
++      type: asn1.Type.OCTETSTRING,
+       constructed: false,
+       capture: 'cert'
+     }]
+@@ -505,7 +505,13 @@ function _decodePkcs7Data(data) {
+   if(data.composed || data.constructed) {
+     var value = forge.util.createBuffer();
+     for(var i = 0; i < data.value.length; ++i) {
+-      value.putBytes(data.value[i].value);
++      // X.690 8.7.3.2: each chunk is itself an OCTET STRING
++      var chunk = data.value[i];
++      if(chunk.tagClass !== asn1.Class.UNIVERSAL ||
++        chunk.type !== asn1.Type.OCTETSTRING || chunk.constructed) {
++        throw new Error('PKCS#7 Data chunk is not an OCTET STRING.');
++      }
++      value.putBytes(chunk.value);
+     }
+     data.composed = data.constructed = false;
+     data.value = value.getBytes();
 diff --git a/lib/x509.js b/lib/x509.js
-index 11f22e2..d4b26da 100644
+index 11f22e2..52c9f50 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
-@@ -1959,6 +1959,19 @@ pki.createCertificationRequest = function() {
+@@ -334,7 +334,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.hashAlgorithm.AlgorithmIdentifier',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.SEQUENCE,
++      type: asn1.Type.SEQUENCE,
+       constructed: true,
+       optional: true,
+       value: [{
+@@ -354,7 +354,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.maskGenAlgorithm.AlgorithmIdentifier',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.SEQUENCE,
++      type: asn1.Type.SEQUENCE,
+       constructed: true,
+       optional: true,
+       value: [{
+@@ -386,7 +386,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.saltLength.saltLength',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.INTEGER,
++      type: asn1.Type.INTEGER,
+       constructed: false,
+       capture: 'saltLength'
+     }]
+@@ -398,7 +398,7 @@ var rsassaPssParameterValidator = {
+     value: [{
+       name: 'rsapss.trailer.trailer',
+       tagClass: asn1.Class.UNIVERSAL,
+-      type: asn1.Class.INTEGER,
++      type: asn1.Type.INTEGER,
+       constructed: false,
+       capture: 'trailer'
+     }]
+@@ -1507,12 +1507,16 @@ pki.certificateExtensionFromAsn1 = function(ext) {
+   var e = {};
+   e.id = asn1.derToOid(ext.value[0].value);
+   e.critical = false;
++  var extnValue = ext.value[1];
+   if(ext.value[1].type === asn1.Type.BOOLEAN) {
+     e.critical = (ext.value[1].value.charCodeAt(0) !== 0x00);
+-    e.value = ext.value[2].value;
+-  } else {
+-    e.value = ext.value[1].value;
++    extnValue = ext.value[2];
++  }
++  if(!extnValue || extnValue.tagClass !== asn1.Class.UNIVERSAL ||
++    extnValue.type !== asn1.Type.OCTETSTRING || extnValue.constructed) {
++    throw new Error('Extension value is not an OCTET STRING.');
+   }
++  e.value = extnValue.value;
+   // if the oid is known, get its name
+   if(e.id in oids) {
+     e.name = oids[e.id];
+@@ -1959,6 +1963,19 @@ pki.createCertificationRequest = function() {
    return csr;
  };
  
@@ -190,7 +274,7 @@ index 11f22e2..d4b26da 100644
  /**
   * Converts an X.509 subject or issuer to an ASN.1 RDNSequence.
   *
-@@ -1988,6 +2001,11 @@ function _dnToAsn1(obj) {
+@@ -1988,6 +2005,11 @@ function _dnToAsn1(obj) {
        }
        // FIXME: handle more encodings
      }
@@ -202,7 +286,7 @@ index 11f22e2..d4b26da 100644
  
      // create a RelativeDistinguishedName set
      // each value in the set is an AttributeTypeAndValue first
-@@ -2290,6 +2308,8 @@ function _fillMissingExtensionFields(e, options) {
+@@ -2290,6 +2312,8 @@ function _fillMissingExtensionFields(e, options) {
            // deprecated ... convert value to OID
            value = asn1.oidToDer(value);
          }
@@ -211,7 +295,7 @@ index 11f22e2..d4b26da 100644
        }
        e.value.value.push(asn1.create(
          asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
-@@ -2372,6 +2392,8 @@ function _fillMissingExtensionFields(e, options) {
+@@ -2372,6 +2396,8 @@ function _fillMissingExtensionFields(e, options) {
            // deprecated ... convert value to OID
            value = asn1.oidToDer(value);
          }
@@ -220,7 +304,7 @@ index 11f22e2..d4b26da 100644
        }
        fullNameGeneralNames.value.push(asn1.create(
          asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
-@@ -3042,6 +3064,7 @@ function _prepareSubtrees(subtrees) {
+@@ -3042,6 +3068,7 @@ function _prepareSubtrees(subtrees) {
            break;
          case 4:
            st.attributes = _canonicalAttributes(subtree.attributes);
@@ -228,7 +312,7 @@ index 11f22e2..d4b26da 100644
            break;
          case 7:
            st.value = subtree.value;
-@@ -3079,20 +3102,74 @@ function _isSupportedSubtree(subtree) {
+@@ -3079,20 +3106,74 @@ function _isSupportedSubtree(subtree) {
    return false;
  }
  
@@ -306,7 +390,7 @@ index 11f22e2..d4b26da 100644
        value = value.replace(/[ \t\n\v\f\r]+/g, ' ');
        if(value.charAt(0) === ' ') {
          value = value.substr(1);
-@@ -3112,7 +3189,8 @@ function _canonicalAttributes(attrs) {
+@@ -3112,7 +3193,8 @@ function _canonicalAttributes(attrs) {
  /**
   * Returns true if a commonName value looks like a host name: letters,
   * digits, '_', and '-' and '.' only inside labels, with at least two
@@ -316,7 +400,7 @@ index 11f22e2..d4b26da 100644
   *
   * @param value the commonName value.
   *
-@@ -3122,6 +3200,9 @@ function _isHostName(value) {
+@@ -3122,6 +3204,9 @@ function _isHostName(value) {
    if(typeof value !== 'string') {
      return false;
    }
@@ -326,7 +410,7 @@ index 11f22e2..d4b26da 100644
    var labels = false;
    for(var i = 0; i < value.length; ++i) {
      var c = value.charAt(i);
-@@ -3147,10 +3228,11 @@ function _isHostName(value) {
+@@ -3147,10 +3232,11 @@ function _isHostName(value) {
  /**
   * Gets the names of a certificate's subject that name constraints apply to:
   * the subject DN, any emailAddress attributes in the subject DN (as
@@ -342,7 +426,7 @@ index 11f22e2..d4b26da 100644
   *
   * @param cert the certificate.
   * @param leaf true if cert is the end-entity certificate.
-@@ -3176,14 +3258,16 @@ function _getConstrainedNames(cert, leaf) {
+@@ -3176,14 +3262,16 @@ function _getConstrainedNames(cert, leaf) {
    var hasDnsName = false;
    for(i = 0; i < cert.extensions.length; ++i) {
      var san = cert.extensions[i];
@@ -361,7 +445,7 @@ index 11f22e2..d4b26da 100644
          hasDnsName = true;
        }
        switch(altName.type) {
-@@ -3207,8 +3291,13 @@ function _getConstrainedNames(cert, leaf) {
+@@ -3207,8 +3295,13 @@ function _getConstrainedNames(cert, leaf) {
    }
    if(leaf && !hasDnsName) {
      for(i = 0; i < attrs.length; ++i) {
@@ -377,7 +461,7 @@ index 11f22e2..d4b26da 100644
        }
      }
    }
-@@ -3244,15 +3333,21 @@ function _addConstrainedName(names, type, value) {
+@@ -3244,15 +3337,21 @@ function _addConstrainedName(names, type, value) {
        }
        break;
      case 4:
@@ -402,7 +486,7 @@ index 11f22e2..d4b26da 100644
        if(m) {
          var host = m[1].substr(m[1].lastIndexOf('@') + 1);
          if(host.charAt(0) === '[') {
-@@ -3265,7 +3360,7 @@ function _addConstrainedName(names, type, value) {
+@@ -3265,7 +3364,7 @@ function _addConstrainedName(names, type, value) {
            }
            name.host = host.toLowerCase();
          }
@@ -411,7 +495,7 @@ index 11f22e2..d4b26da 100644
        }
        break;
      case 7:
-@@ -3280,6 +3375,35 @@ function _addConstrainedName(names, type, value) {
+@@ -3280,6 +3379,35 @@ function _addConstrainedName(names, type, value) {
    }
  }
  
@@ -447,7 +531,7 @@ index 11f22e2..d4b26da 100644
  /**
   * Returns true if a host name is within a host constraint, as used for
   * rfc822Name and uniformResourceIdentifier: a base that starts with a period
-@@ -3299,7 +3423,8 @@ function _hostMatchesConstraint(host, base) {
+@@ -3299,7 +3427,8 @@ function _hostMatchesConstraint(host, base) {
  
  /**
   * Returns true if a name is within the given name constraint subtree. The
@@ -457,7 +541,7 @@ index 11f22e2..d4b26da 100644
   *
   * @param name the name from _getConstrainedNames.
   * @param subtree the subtree from _prepareSubtrees.
-@@ -3307,8 +3432,8 @@ function _hostMatchesConstraint(host, base) {
+@@ -3307,8 +3436,8 @@ function _hostMatchesConstraint(host, base) {
   * @return true if the name is within the subtree, false if not.
   */
  function _nameMatchesConstraint(name, subtree) {
@@ -468,7 +552,7 @@ index 11f22e2..d4b26da 100644
    var i;
    switch(name.type) {
      case 1:
-@@ -3411,6 +3536,14 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+@@ -3411,6 +3540,14 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
    var subtree;
    var typeName;
  
@@ -483,7 +567,7 @@ index 11f22e2..d4b26da 100644
    for(i = 0; i < count && work.checks <= _maxNameConstraintChecks; ++i) {
      nc = constraints[i];
      work.checks += (names.length + 1) *
-@@ -3437,7 +3570,8 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+@@ -3437,7 +3574,8 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
      for(n = 0; n < all.length; ++n) {
        subtree = all[n];
        if((subtree.type in subject.unsupported) ||
@@ -493,7 +577,7 @@ index 11f22e2..d4b26da 100644
          typeName = _generalNameTypes[subtree.type] || String(subtree.type);
          return {
            message: 'Certificate name constraint of type ' + typeName +
-@@ -3690,13 +3824,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3690,13 +3828,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
    var ncCount = [];
    var ncWork = {checks: 0};
    var last = certs[certs.length - 1];
