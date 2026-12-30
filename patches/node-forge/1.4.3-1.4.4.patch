@@ -72,7 +72,7 @@ index fdb2b7e..f248c45 100644
        // decoded at least 2 bytes
        output += String.fromCharCode(((enc2 & 15) << 4) | (enc3 >> 2));
 diff --git a/lib/x509.js b/lib/x509.js
-index 11f22e2..95913c6 100644
+index 11f22e2..d4b26da 100644
 --- a/lib/x509.js
 +++ b/lib/x509.js
 @@ -1959,6 +1959,19 @@ pki.createCertificationRequest = function() {
@@ -125,7 +125,93 @@ index 11f22e2..95913c6 100644
        }
        fullNameGeneralNames.value.push(asn1.create(
          asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
-@@ -3112,7 +3134,8 @@ function _canonicalAttributes(attrs) {
+@@ -3042,6 +3064,7 @@ function _prepareSubtrees(subtrees) {
+           break;
+         case 4:
+           st.attributes = _canonicalAttributes(subtree.attributes);
++          st.supported = (st.attributes !== null);
+           break;
+         case 7:
+           st.value = subtree.value;
+@@ -3079,20 +3102,74 @@ function _isSupportedSubtree(subtree) {
+   return false;
+ }
+ 
++/**
++ * Decodes a string attribute value by its ASN.1 type, as OpenSSL does
++ * before comparing names: UTF8String (stored as UTF-8 bytes when parsed),
++ * BMPString (already decoded when parsed) and UniversalString (UCS-4) to
++ * characters; other string types are one byte per character.
++ *
++ * @param value the value.
++ * @param type the ASN.1 type (valueTagClass) of the value.
++ *
++ * @return the decoded value or null if it is not valid for its type.
++ */
++function _decodeAttributeValue(value, type) {
++  if(type === asn1.Type.UTF8) {
++    try {
++      return forge.util.decodeUtf8(value);
++    } catch(ex) {
++      return null;
++    }
++  }
++  if(type === asn1.Type.BMPSTRING) {
++    return /[\ud800-\udfff]/.test(value) ? null : value;
++  }
++  if(type === 28) {
++    // UniversalString
++    if(value.length % 4 !== 0) {
++      return null;
++    }
++    var rval = '';
++    for(var i = 0; i < value.length; i += 4) {
++      if(value.charCodeAt(i) !== 0 || value.charCodeAt(i + 1) > 0x10) {
++        return null;
++      }
++      var c = (value.charCodeAt(i + 1) << 16) |
++        (value.charCodeAt(i + 2) << 8) | value.charCodeAt(i + 3);
++      if(c >= 0xd800 && c <= 0xdfff) {
++        return null;
++      }
++      if(c > 0xffff) {
++        c -= 0x10000;
++        rval += String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff));
++      } else {
++        rval += String.fromCharCode(c);
++      }
++    }
++    return rval;
++  }
++  return value;
++}
++
+ /**
+  * Canonicalizes the attribute values of a distinguished name for comparison
+- * (RFC 5280 7.1; like OpenSSL): leading and trailing whitespace is removed,
+- * other runs of whitespace become one space and ASCII letters are lowercased.
++ * (RFC 5280 7.1; like OpenSSL): string values are decoded by their type,
++ * leading and trailing whitespace is removed, other runs of whitespace
++ * become one space and ASCII letters are lowercased.
+  *
+  * @param attrs the attributes.
+  *
+- * @return an array of {type, value}.
++ * @return an array of {type, value} or null if a value can't be decoded.
+  */
+ function _canonicalAttributes(attrs) {
+   var rval = [];
+   for(var i = 0; i < attrs.length; ++i) {
+     var value = attrs[i].value;
+     if(typeof value === 'string') {
++      value = _decodeAttributeValue(value, attrs[i].valueTagClass);
++      if(value === null) {
++        return null;
++      }
+       value = value.replace(/[ \t\n\v\f\r]+/g, ' ');
+       if(value.charAt(0) === ' ') {
+         value = value.substr(1);
+@@ -3112,7 +3189,8 @@ function _canonicalAttributes(attrs) {
  /**
   * Returns true if a commonName value looks like a host name: letters,
   * digits, '_', and '-' and '.' only inside labels, with at least two
@@ -135,7 +221,7 @@ index 11f22e2..95913c6 100644
   *
   * @param value the commonName value.
   *
-@@ -3122,6 +3145,9 @@ function _isHostName(value) {
+@@ -3122,6 +3200,9 @@ function _isHostName(value) {
    if(typeof value !== 'string') {
      return false;
    }
@@ -145,7 +231,7 @@ index 11f22e2..95913c6 100644
    var labels = false;
    for(var i = 0; i < value.length; ++i) {
      var c = value.charAt(i);
-@@ -3147,10 +3173,11 @@ function _isHostName(value) {
+@@ -3147,10 +3228,11 @@ function _isHostName(value) {
  /**
   * Gets the names of a certificate's subject that name constraints apply to:
   * the subject DN, any emailAddress attributes in the subject DN (as
@@ -161,7 +247,7 @@ index 11f22e2..95913c6 100644
   *
   * @param cert the certificate.
   * @param leaf true if cert is the end-entity certificate.
-@@ -3176,14 +3203,16 @@ function _getConstrainedNames(cert, leaf) {
+@@ -3176,14 +3258,16 @@ function _getConstrainedNames(cert, leaf) {
    var hasDnsName = false;
    for(i = 0; i < cert.extensions.length; ++i) {
      var san = cert.extensions[i];
@@ -180,7 +266,57 @@ index 11f22e2..95913c6 100644
          hasDnsName = true;
        }
        switch(altName.type) {
-@@ -3280,6 +3309,35 @@ function _addConstrainedName(names, type, value) {
+@@ -3207,8 +3291,13 @@ function _getConstrainedNames(cert, leaf) {
+   }
+   if(leaf && !hasDnsName) {
+     for(i = 0; i < attrs.length; ++i) {
+-      if(attrs[i].type === oids.commonName && _isHostName(attrs[i].value)) {
+-        _addConstrainedName(rval, 2, attrs[i].value);
++      if(attrs[i].type !== oids.commonName ||
++        typeof attrs[i].value !== 'string') {
++        continue;
++      }
++      var cn = _decodeAttributeValue(attrs[i].value, attrs[i].valueTagClass);
++      if(_isHostName(cn)) {
++        _addConstrainedName(rval, 2, cn);
+       }
+     }
+   }
+@@ -3244,15 +3333,21 @@ function _addConstrainedName(names, type, value) {
+       }
+       break;
+     case 4:
+-      ok = forge.util.isArray(value);
+-      if(ok) {
++      if(forge.util.isArray(value)) {
+         name.attributes = _canonicalAttributes(value);
++        ok = (name.attributes !== null);
+       }
+       break;
+     case 6:
+-      // constraint applies to the host part, which must be present
++      // constraint applies to the host part, which must be present; URL
++      // parsers may read authorities with '\', spaces, control or non-ASCII
++      // characters, or hosts with '%', differently (WHATWG URL reads '\' as
++      // '/' and removes tabs and newlines), so they are not supported
+       var m = (typeof value === 'string') &&
+         /^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\/([^\/?#]*)/.exec(value);
++      if(m && /[^\x21-\x7e]|\\/.test(m[1])) {
++        m = null;
++      }
+       if(m) {
+         var host = m[1].substr(m[1].lastIndexOf('@') + 1);
+         if(host.charAt(0) === '[') {
+@@ -3265,7 +3360,7 @@ function _addConstrainedName(names, type, value) {
+           }
+           name.host = host.toLowerCase();
+         }
+-        ok = (host.length > 0);
++        ok = (host.length > 0 && host.indexOf('%') === -1);
+       }
+       break;
+     case 7:
+@@ -3280,6 +3375,35 @@ function _addConstrainedName(names, type, value) {
    }
  }
  
@@ -216,7 +352,7 @@ index 11f22e2..95913c6 100644
  /**
   * Returns true if a host name is within a host constraint, as used for
   * rfc822Name and uniformResourceIdentifier: a base that starts with a period
-@@ -3299,7 +3357,8 @@ function _hostMatchesConstraint(host, base) {
+@@ -3299,7 +3423,8 @@ function _hostMatchesConstraint(host, base) {
  
  /**
   * Returns true if a name is within the given name constraint subtree. The
@@ -226,7 +362,7 @@ index 11f22e2..95913c6 100644
   *
   * @param name the name from _getConstrainedNames.
   * @param subtree the subtree from _prepareSubtrees.
-@@ -3307,8 +3366,8 @@ function _hostMatchesConstraint(host, base) {
+@@ -3307,8 +3432,8 @@ function _hostMatchesConstraint(host, base) {
   * @return true if the name is within the subtree, false if not.
   */
  function _nameMatchesConstraint(name, subtree) {
@@ -237,7 +373,7 @@ index 11f22e2..95913c6 100644
    var i;
    switch(name.type) {
      case 1:
-@@ -3411,6 +3470,14 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+@@ -3411,6 +3536,14 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
    var subtree;
    var typeName;
  
@@ -252,7 +388,7 @@ index 11f22e2..95913c6 100644
    for(i = 0; i < count && work.checks <= _maxNameConstraintChecks; ++i) {
      nc = constraints[i];
      work.checks += (names.length + 1) *
-@@ -3437,7 +3504,8 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+@@ -3437,7 +3570,8 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
      for(n = 0; n < all.length; ++n) {
        subtree = all[n];
        if((subtree.type in subject.unsupported) ||
@@ -262,7 +398,7 @@ index 11f22e2..95913c6 100644
          typeName = _generalNameTypes[subtree.type] || String(subtree.type);
          return {
            message: 'Certificate name constraint of type ' + typeName +
-@@ -3690,13 +3758,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
+@@ -3690,13 +3824,19 @@ pki.verifyCertificateChain = function(caStore, chain, options) {
    var ncCount = [];
    var ncWork = {checks: 0};
    var last = certs[certs.length - 1];
