@@ -1,0 +1,148 @@
+diff --git a/dist/forge.all.min.js b/dist/forge.all.min.js
+deleted file mode 100644
+diff --git a/dist/forge.all.min.js.map b/dist/forge.all.min.js.map
+deleted file mode 100644
+diff --git a/dist/forge.min.js b/dist/forge.min.js
+deleted file mode 100644
+diff --git a/dist/forge.min.js.map b/dist/forge.min.js.map
+deleted file mode 100644
+diff --git a/lib/util.js b/lib/util.js
+index db2341a..724e4ba 100644
+--- a/lib/util.js
++++ b/lib/util.js
+@@ -1630,7 +1630,8 @@ util.decode64 = function(input) {
+     enc3 = _base64Idx[input.charCodeAt(i++) - 43];
+     enc4 = _base64Idx[input.charCodeAt(i++) - 43];
+ 
+-    output += String.fromCharCode((enc1 << 2) | (enc2 >> 4));
++    // a misplaced '=' has index 64, so keep the result within a byte
++    output += String.fromCharCode(((enc1 << 2) | (enc2 >> 4)) & 0xFF);
+     if(enc3 !== 64) {
+       // decoded at least 2 bytes
+       output += String.fromCharCode(((enc2 & 15) << 4) | (enc3 >> 2));
+diff --git a/lib/x509.js b/lib/x509.js
+index 11f22e2..cb792ff 100644
+--- a/lib/x509.js
++++ b/lib/x509.js
+@@ -1959,6 +1959,19 @@ pki.createCertificationRequest = function() {
+   return csr;
+ };
+ 
++/**
++ * Returns true if a name has a character above 0xFF. Only the low byte of such
++ * a character is written to DER, which can turn a name into another one, so
++ * the name must be encoded first.
++ *
++ * @param value the name.
++ *
++ * @return true if a character is above 0xFF, false if not.
++ */
++function _hasWideCharacter(value) {
++  return typeof value === 'string' && /[\u0100-\uffff]/.test(value);
++}
++
+ /**
+  * Converts an X.509 subject or issuer to an ASN.1 RDNSequence.
+  *
+@@ -1988,6 +2001,11 @@ function _dnToAsn1(obj) {
+       }
+       // FIXME: handle more encodings
+     }
++    // other types have one byte per character
++    if(valueTagClass !== asn1.Type.BMPSTRING && _hasWideCharacter(value)) {
++      valueTagClass = asn1.Type.UTF8;
++      value = forge.util.encodeUtf8(value);
++    }
+ 
+     // create a RelativeDistinguishedName set
+     // each value in the set is an AttributeTypeAndValue first
+@@ -2290,6 +2308,8 @@ function _fillMissingExtensionFields(e, options) {
+           // deprecated ... convert value to OID
+           value = asn1.oidToDer(value);
+         }
++      } else if(_hasWideCharacter(value)) {
++        value = forge.util.encodeUtf8(value);
+       }
+       e.value.value.push(asn1.create(
+         asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
+@@ -2372,6 +2392,8 @@ function _fillMissingExtensionFields(e, options) {
+           // deprecated ... convert value to OID
+           value = asn1.oidToDer(value);
+         }
++      } else if(_hasWideCharacter(value)) {
++        value = forge.util.encodeUtf8(value);
+       }
+       fullNameGeneralNames.value.push(asn1.create(
+         asn1.Class.CONTEXT_SPECIFIC, altName.type, false,
+@@ -3123,9 +3145,12 @@ function _isHostName(value) {
+     return false;
+   }
+   var labels = false;
++  var firstDot = value.indexOf('.');
+   for(var i = 0; i < value.length; ++i) {
+     var c = value.charAt(i);
+-    if(/[a-zA-Z0-9_]/.test(c)) {
++    // '*' only in the left-most label (a wildcard, which host name matching
++    // may apply to a commonName)
++    if(/[a-zA-Z0-9_]/.test(c) || (c === '*' && firstDot > i)) {
+       continue;
+     }
+     if(i > 0 && i < value.length - 1) {
+@@ -3364,6 +3389,41 @@ function _nameMatchesConstraint(name, subtree) {
+   return false;
+ }
+ 
++/**
++ * Returns true if a dNSName with a wildcard in its left-most label, such as
++ * "*.example.com" or "ba*.example.com", can match a name within an excluded
++ * subtree. Host name matching (RFC 6125 6.4.3) lets the left-most label
++ * match one label of a host name, so the wildcard is checked as the name
++ * made of the subtree base's first label and the wildcard's parent domain,
++ * e.g. "bank.example.com" for the base "bank.example.com". The rest of the
++ * wildcard label is ignored, which can only exclude more names. Wildcards
++ * whose parent domain is within the subtree already match it as written.
++ *
++ * @param name the name from _getConstrainedNames.
++ * @param subtree the excluded subtree from _prepareSubtrees.
++ *
++ * @return true if the wildcard can match a name within the subtree.
++ */
++function _wildcardMatchesConstraint(name, subtree) {
++  var host = name.host;
++  if(name.type !== 2 || typeof host !== 'string') {
++    return false;
++  }
++  var dot = host.indexOf('.');
++  var label = (dot === -1) ? host : host.substr(0, dot);
++  if(label.indexOf('*') === -1) {
++    return false;
++  }
++  var base = subtree.host;
++  var bdot = base.indexOf('.');
++  var blabel = (bdot === -1) ? base : base.substr(0, bdot);
++  if(blabel.length === 0) {
++    return false;
++  }
++  return _nameMatchesConstraint(
++    {type: 2, host: blabel + host.substr(label.length)}, subtree);
++}
++
+ /**
+  * Gets a printable form of a name for error reporting.
+  */
+@@ -3472,11 +3532,13 @@ function _checkNameConstraints(cert, constraints, count, leaf, work) {
+           nameType: _generalNameTypes[name.type]
+         };
+       }
+-      // excluded: must not match any subtree of its type
++      // excluded: must not match any subtree of its type, and a wildcard
++      // must not be able to match a name in one
+       for(n = 0; n < nc.excluded.length; ++n) {
+         subtree = nc.excluded[n];
+         if(subtree.type === name.type &&
+-          _nameMatchesConstraint(name, subtree)) {
++          (_nameMatchesConstraint(name, subtree) ||
++          _wildcardMatchesConstraint(name, subtree))) {
+           return {
+             message: 'Certificate subject name is excluded by a name ' +
+               'constraint.',
