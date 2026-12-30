@@ -1,8 +1,8 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..91f6e4df45017926ee57d2bb70ac5ce90ef9671e 100644
+index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..cc31d9f363f95d0cf08ceba2918ea8d833cfdda9 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -346,6 +346,201 @@ const analyzeRepeatedExtglob = (body, options) => {
+@@ -346,6 +346,211 @@ const analyzeRepeatedExtglob = (body, options) => {
    return { risky: false };
  };
  
@@ -93,12 +93,12 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..91f6e4df45017926ee57d2bb70ac5ce9
 +    // alternatives. The wildcard absorbs the run on its own side.
 +    const fixed = branches.filter(branch => /^[a-zA-Z0-9_.-]+$/.test(branch));
 +    const wild = branches.filter(branch => branch.includes('*'));
-+    if (!opts.bash && fixed.length && wild.length &&
++    if (fixed.length && wild.length &&
 +      (fixed.length === 1 || !flags.includes('i')) &&
 +      fixed.length + wild.length === branches.length &&
 +      fixed.every(branch => branch.length === fixed[0].length)) {
 +      const disjoint = index => {
-+        if (wild.length !== 1) return false;
++        if (opts.bash || wild.length !== 1) return false;
 +        const edge = value => value[index < 0 ? value.length - 1 : 0].toLowerCase();
 +        const literal = edge(wild[0].replace('*', ''));
 +        return literal !== '?' && fixed.every(branch => edge(branch) !== literal);
@@ -106,7 +106,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..91f6e4df45017926ee57d2bb70ac5ce9
 +      const word = '(?:' + [...new Set(fixed.map(utils.escapeRegex))].join('|') + ')';
 +      const text = value => value.split('?').map(utils.escapeRegex).join(chars.QMARK);
 +      if (wild.every(branch => /^\*[a-zA-Z0-9_.?-]+$/.test(branch))) {
-+        const ends = wild.map(branch => capturedStar + text(branch.slice(1))).join('|');
++        const ends = wild.map(branch => (opts.bash ? '.*?' : capturedStar) + text(branch.slice(1))).join('|');
 +        return bounded(word + '+|(?:' + ends + ')' + word + '*', disjoint(-1));
 +      }
 +      if (wild.every(branch => /^[a-zA-Z0-9_.?-]+\*$/.test(branch))) {
@@ -126,7 +126,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..91f6e4df45017926ee57d2bb70ac5ce9
 +
 +      // Each further directory prefix consumes a mandatory separator.
 +      // The preceding star absorbs any intervening literal alternatives.
-+      if (wild.length === 1 && /^[a-zA-Z0-9_.-]+\/\*$/.test(wild[0])) {
++      if (!opts.bash && wild.length === 1 && /^[a-zA-Z0-9_.-]+\/\*$/.test(wild[0])) {
 +        const slash = bodyTokens.find(tok => tok.type === 'slash');
 +        if (slash) {
 +          const dir = text(wild[0].slice(0, -2)) + (slash.output || slash.value);
@@ -135,6 +135,11 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..91f6e4df45017926ee57d2bb70ac5ce9
 +      }
 +    }
 +    return { risky: true };
++  }
++
++  // The bash star spans separators and can absorb adjacent copies.
++  if (opts.bash && /^(?:\*+[a-zA-Z0-9_./-]+|[a-zA-Z0-9_./-]+\*+)$/.test(body)) {
++    return { risky: false, collapse: true };
 +  }
 +
 +  // With one mandatory separator and stars on only one side, the
@@ -174,7 +179,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..91f6e4df45017926ee57d2bb70ac5ce9
 +    }
 +  }
 +
-+  if (isWholeNegation(bodyTokens) || (slash === -1 && !body.includes('/') && !(windows && body.includes('\\\\')) &&
++  if (isLeadingNegation(bodyTokens) || (slash === -1 && !body.includes('/') && !(windows && body.includes('\\\\')) &&
 +    bodyTokens.every(tok => staysInSegment(tok, windows, flags)))) {
 +    return { risky: false, collapse: true };
 +  }
@@ -182,7 +187,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..91f6e4df45017926ee57d2bb70ac5ce9
 +  return { risky: true };
 +};
 +
-+const isWholeNegation = bodyTokens => {
++const isLeadingNegation = bodyTokens => {
 +  if (bodyTokens.length < 3 || bodyTokens[0].type !== 'negate' || !bodyTokens[1].extglob) {
 +    return false;
 +  }
@@ -195,7 +200,12 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..91f6e4df45017926ee57d2bb70ac5ce9
 +    if (tok.type !== 'paren') continue;
 +    if (tok.value === '(') depth++;
 +    if (tok.value === ')') depth--;
-+    if (depth === 0) return i === bodyTokens.length - 1;
++    if (depth === 0) {
++      // The first negation can absorb earlier copies of a literal suffix
++      // in the same segment, leaving only the last suffix to match.
++      return bodyTokens.slice(i + 1).every(part =>
++        (part.type === 'text' || part.type === 'dot') && /^[a-zA-Z0-9_.-]+$/.test(part.value));
++    }
 +  }
 +
 +  return false;
@@ -204,7 +214,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..91f6e4df45017926ee57d2bb70ac5ce9
  /**
   * Parse the given input string.
   * @param {String} input
-@@ -510,7 +705,8 @@ const parse = (input, options) => {
+@@ -510,7 +715,8 @@ const parse = (input, options) => {
  
      if (tok.value || tok.output) append(tok);
      if (prev && prev.type === 'text' && tok.type === 'text') {
@@ -214,7 +224,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..91f6e4df45017926ee57d2bb70ac5ce9
        prev.value += tok.value;
        return;
      }
-@@ -539,7 +735,15 @@ const parse = (input, options) => {
+@@ -539,7 +745,15 @@ const parse = (input, options) => {
    const extglobClose = token => {
      const literal = input.slice(token.startIndex, state.index + 1);
      const body = input.slice(token.startIndex + 2, state.index);
@@ -231,7 +241,7 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..91f6e4df45017926ee57d2bb70ac5ce9
  
      if ((token.type === 'plus' || token.type === 'star') && analysis.risky) {
        const safeOutput = analysis.safeOutput
-@@ -548,6 +752,8 @@ const parse = (input, options) => {
+@@ -548,6 +762,8 @@ const parse = (input, options) => {
        const open = tokens[token.tokensIndex];
  
        open.type = 'text';
@@ -240,12 +250,12 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..91f6e4df45017926ee57d2bb70ac5ce9
        open.value = literal;
        open.output = safeOutput || utils.escapeRegex(literal);
  
-@@ -560,11 +766,16 @@ const parse = (input, options) => {
+@@ -560,11 +776,16 @@ const parse = (input, options) => {
        state.output = token.output + open.output;
        state.backtrack = true;
  
 -      push({ type: 'paren', extglob: true, value, output: '' });
-+      push({ type: 'paren', extglob: true, value, output: '', rewritten: !!safeOutput });
++      push({ type: 'paren', extglob: true, value, output: '', repeated: true });
        decrement('parens');
        return;
      }
@@ -258,23 +268,34 @@ index 29207512c60183b4bb9bf5112be3b9b5f4a9a9fd..91f6e4df45017926ee57d2bb70ac5ce9
      let output = token.close + (opts.capture ? ')' : '');
      let rest;
  
-@@ -595,7 +806,7 @@ const parse = (input, options) => {
+@@ -595,7 +816,7 @@ const parse = (input, options) => {
        }
      }
  
 -    push({ type: 'paren', extglob: true, value, output });
-+    push({ type: 'paren', extglob: true, value, output, rewritten: analysis.collapse });
++    push({ type: 'paren', extglob: true, value, output, repeated: token.type === 'plus' || token.type === 'star' });
      decrement('parens');
    };
  
-@@ -1080,7 +1291,9 @@ const parse = (input, options) => {
+@@ -1080,7 +1301,9 @@ const parse = (input, options) => {
        }
  
        if ((prev && (prev.type === 'bracket' || prev.type === 'paren' || prev.type === 'brace')) || state.parens > 0) {
 -        push({ type: 'plus', value });
-+        // A capture wraps the quantifier. Repeating the captured rewrite
++        // A capture wraps the quantifier. Repeating the captured group
 +        // is redundant and would nest its wildcard again.
-+        push({ type: 'plus', value, output: opts.capture && prev && prev.rewritten ? '{1}' : value });
++        push({ type: 'plus', value, output: opts.capture && prev && prev.repeated ? '{1}' : value });
          continue;
        }
  
+@@ -1264,7 +1487,9 @@ const parse = (input, options) => {
+     }
+ 
+     if (prev && (prev.type === 'bracket' || prev.type === 'paren') && opts.regex === true) {
+-      token.output = value;
++      // Zero or one copy of a repeated group covers the same matches
++      // as zero or more copies, without nesting its quantifiers.
++      token.output = opts.capture && prev.repeated ? '?' : value;
+       push(token);
+       continue;
+     }
