@@ -1,8 +1,8 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index caa2b86aa5a567df33cef4bda3c7a97794f439f8..e17f709aeb518a89eddfb968d6179754ce4b528c 100644
+index caa2b86aa5a567df33cef4bda3c7a97794f439f8..8dffbe2b34cc5dca79ccec88929970b32315a481 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -316,6 +316,71 @@ const analyzeRepeatedExtglob = (body, options) => {
+@@ -316,6 +316,81 @@ const analyzeRepeatedExtglob = (body, options) => {
    return { risky: false };
  };
  
@@ -20,18 +20,19 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..e17f709aeb518a89eddfb968d6179754
 +// With `regex: true`, a `*` after a bracket or a group is a regex quantifier.
 +const isRegexQuantifier = tok => tok.type === 'star' && tok.output === '*';
 +
-+const staysInSegment = tok => {
++const staysInSegment = (tok, windows) => {
 +  if (!SEGMENT_TOKEN_TYPES.has(tok.type) || isRegexQuantifier(tok)) return false;
 +  if (tok.type !== 'bracket') return true;
 +
 +  try {
-+    return !new RegExp(`^(?:${tok.output || tok.value})$`).test('/');
++    const re = new RegExp(`^(?:${tok.output || tok.value})$`);
++    return !re.test('/') && !(windows && re.test('\\'));
 +  } catch {
 +    return false;
 +  }
 +};
 +
-+const analyzeWildcardBody = (body, bodyTokens) => {
++const analyzeWildcardBody = (body, bodyTokens, windows) => {
 +  const opensExtglob = index => {
 +    const next = bodyTokens[index + 1];
 +    return next !== undefined && next.type === 'paren' && next.extglob === true && next.value[0] === '(';
@@ -45,7 +46,16 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..e17f709aeb518a89eddfb968d6179754
 +    return { risky: false };
 +  }
 +
-+  if (isWholeNegation(bodyTokens) || (!body.includes('/') && bodyTokens.every(staysInSegment))) {
++  // A mandatory separator before the only star bounds each repetition
++  // to a distinct segment. Keep the original quantifier in that case.
++  if (windows && bodyTokens[0].type === 'bracket' && bodyTokens[0].value === '[\\\\]' &&
++    bodyTokens.length > 1 && bodyTokens[1].type === 'star' && bodyTokens[1].output === constants.globChars(true).STAR &&
++    bodyTokens.slice(2).every(tok => tok.type === 'text' && /^[a-zA-Z0-9]+$/.test(tok.value))) {
++    return { risky: false };
++  }
++
++  if (isWholeNegation(bodyTokens) || (!body.includes('/') && !(windows && body.includes('\\')) &&
++    bodyTokens.every(tok => staysInSegment(tok, windows)))) {
 +    return { risky: false, collapse: true };
 +  }
 +
@@ -74,7 +84,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..e17f709aeb518a89eddfb968d6179754
  /**
   * Parse the given input string.
   * @param {String} input
-@@ -510,7 +575,16 @@ const parse = (input, options) => {
+@@ -510,7 +585,16 @@ const parse = (input, options) => {
    const extglobClose = token => {
      const literal = input.slice(token.startIndex, state.index + 1);
      const body = input.slice(token.startIndex + 2, state.index);
@@ -87,12 +97,12 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..e17f709aeb518a89eddfb968d6179754
 +      opts.maxExtglobRecursion !== false &&
 +      (token.type === 'plus' || token.type === 'star')
 +    ) {
-+      analysis = analyzeWildcardBody(body, tokens.slice(token.tokensIndex + 2));
++      analysis = analyzeWildcardBody(body, tokens.slice(token.tokensIndex + 2), win32);
 +    }
  
      if ((token.type === 'plus' || token.type === 'star') && analysis.risky) {
        const safeOutput = analysis.safeOutput
-@@ -536,6 +610,10 @@ const parse = (input, options) => {
+@@ -536,6 +620,10 @@ const parse = (input, options) => {
        return;
      }
  

@@ -1,0 +1,371 @@
+diff --git a/dist/forge.all.min.js b/dist/forge.all.min.js
+deleted file mode 100644
+diff --git a/dist/forge.all.min.js.map b/dist/forge.all.min.js.map
+deleted file mode 100644
+diff --git a/dist/forge.min.js b/dist/forge.min.js
+deleted file mode 100644
+diff --git a/dist/forge.min.js.map b/dist/forge.min.js.map
+deleted file mode 100644
+diff --git a/lib/asn1.js b/lib/asn1.js
+index cc54599..d4ca01b 100644
+--- a/lib/asn1.js
++++ b/lib/asn1.js
+@@ -495,6 +495,9 @@ function _fromDer(bytes, remaining, depth, options) {
+   // temporary storage for consumption calculations
+   var start;
+ 
++  // where this object starts
++  var objectStart = bytes.read;
++
+   // minimum length for ASN.1 DER structure is 2
+   _checkBufferLength(bytes, remaining, 2);
+ 
+@@ -662,8 +665,23 @@ function _fromDer(bytes, remaining, depth, options) {
+     bitStringContents: bitStringContents
+   };
+ 
+-  // create and return asn1 object
+-  return asn1.create(tagClass, type, constructed, value, asn1Options);
++  // create asn1 object
++  var obj = asn1.create(tagClass, type, constructed, value, asn1Options);
++
++  // keep the received bytes of a SEQUENCE, since a signature covers them and
++  // toDer may encode the object in another way (not enumerable, so objects
++  // look and compare the same)
++  if(constructed && tagClass === asn1.Class.UNIVERSAL &&
++    type === asn1.Type.SEQUENCE) {
++    var objectEnd = bytes.read;
++    bytes.read = objectStart;
++    Object.defineProperty(obj, 'receivedBytes', {
++      value: bytes.bytes(objectEnd - objectStart)
++    });
++    bytes.read = objectEnd;
++  }
++
++  return obj;
+ }
+ 
+ /**
+diff --git a/lib/http.js b/lib/http.js
+index 4faaa1d..099b646 100644
+--- a/lib/http.js
++++ b/lib/http.js
+@@ -34,6 +34,76 @@ var _hasOwn = function(obj, key) {
+   return Object.prototype.hasOwnProperty.call(obj, key);
+ };
+ 
++/**
++ * Normalizes a host name for comparisons: ASCII letters in lower case and
++ * without a trailing dot.
++ *
++ * @param name the host name.
++ *
++ * @return the normalized host name.
++ */
++var _normalizeHost = function(name) {
++  return name.replace(/[A-Z]/g, function(c) {
++    // toLowerCase would also map some non-ASCII characters to ASCII letters
++    return String.fromCharCode(c.charCodeAt(0) + 32);
++  }).replace(/\.$/, '');
++};
++
++/**
++ * Checks if a certificate was issued for the host of a URL.
++ *
++ * An IP address must be in the subjectAltName extension. Any other host is
++ * compared with the DNS names in that extension, or if there are none, with the
++ * subject's common name (RFC 6125 section 6.4.4). A DNS name may have a
++ * wildcard as its whole left-most label, which matches one label.
++ *
++ * @param cert the certificate.
++ * @param host the host name of the URL, from URL.hostname.
++ *
++ * @return true if the certificate is for the host, false if not.
++ */
++var _matchesHost = function(cert, host) {
++  // URL.hostname has brackets around IPv6 addresses, and normalizes any host
++  // that ends in a number to an IPv4 address
++  var isIp = /^\[.*\]$/.test(host) || /^\d+\.\d+\.\d+\.\d+$/.test(host);
++  var ip = isIp ? forge.util.bytesFromIP(host.replace(/^\[|\]$/g, '')) : null;
++  host = _normalizeHost(host);
++  var parent = host.indexOf('.') > 0 ? host.slice(host.indexOf('.')) : null;
++
++  var hasDnsName = false;
++  for(var i = 0; i < cert.extensions.length; ++i) {
++    // not the deprecated 2.5.29.7, which is also parsed as subjectAltName
++    if(cert.extensions[i].id !== '2.5.29.17') {
++      continue;
++    }
++    var altNames = cert.extensions[i].altNames || [];
++    for(var n = 0; n < altNames.length; ++n) {
++      var altName = altNames[n];
++      if(isIp) {
++        if(altName.type === 7 && ip !== null && altName.value === ip) {
++          return true;
++        }
++      } else if(altName.type === 2) {
++        hasDnsName = true;
++        var name = _normalizeHost(altName.value);
++        if(name === host ||
++          // '*.example.com' for 'www.example.com', but no '*.com'
++          (parent !== null && parent.indexOf('.', 1) !== -1 &&
++          name === '*' + parent)) {
++          return true;
++        }
++      }
++    }
++  }
++  if(isIp || hasDnsName) {
++    return false;
++  }
++
++  var cn = cert.subject.getField('CN');
++  return cn !== null && typeof cn.value === 'string' &&
++    _normalizeHost(cn.value) === host;
++};
++
+ /**
+  * Gets the local storage ID for the given client.
+  *
+@@ -497,24 +567,22 @@ http.createClient = function(options) {
+   _loadCookies(client);
+ 
+   /**
+-   * A default certificate verify function that checks a certificate common
+-   * name against the client's URL host.
++   * A default certificate verify function that checks that a certificate was
++   * issued for the client's URL host.
+    *
+    * @param c the TLS connection.
+    * @param verified true if cert is verified, otherwise alert number.
+    * @param depth the chain depth.
+    * @param certs the cert chain.
+    *
+-   * @return true if verified and the common name matches the host, error
++   * @return true if verified and the certificate matches the host, error
+    *         otherwise.
+    */
+   var _defaultCertificateVerify = function(c, verified, depth, certs) {
+     if(depth === 0 && verified === true) {
+-      // compare common name to url host
+-      var cn = certs[depth].subject.getField('CN');
+-      if(cn === null || client.url.hostname !== cn.value) {
++      if(!_matchesHost(certs[0], client.url.hostname)) {
+         verified = {
+-          message: 'Certificate common name does not match url host.'
++          message: 'Certificate name does not match url host.'
+         };
+       }
+     }
+diff --git a/lib/x509.js b/lib/x509.js
+index 9b8daac..c3e2451 100644
+--- a/lib/x509.js
++++ b/lib/x509.js
+@@ -198,6 +198,7 @@ var x509CertificateValidator = {
+       tagClass: asn1.Class.UNIVERSAL,
+       type: asn1.Type.SEQUENCE,
+       constructed: true,
++      captureAsn1: 'certinfoSignatureAlgorithm',
+       value: [{
+         name: 'Certificate.TBSCertificate.signature.algorithm',
+         tagClass: asn1.Class.UNIVERSAL,
+@@ -747,6 +748,30 @@ var _createSignatureDigest = function(options) {
+   }
+ };
+ 
++/**
++ * Gets the bytes that a signature covers, for a TBSCertificate or a
++ * CertificationRequestInfo. These are the bytes the object was parsed from. If
++ * it was created or changed by an application, it is converted to DER.
++ *
++ * @param obj the ASN.1 object.
++ *
++ * @return the bytes as a binary-encoded string.
++ */
++var _getSignedBytes = function(obj) {
++  var der = asn1.toDer(obj).getBytes();
++  var received = obj.receivedBytes;
++  if(received === undefined || received === der) {
++    return der;
++  }
++  // the received bytes were not DER, or the object was changed since
++  var original = asn1.fromDer(received, {
++    strict: false,
++    decodeBitStrings: false,
++    maxDepth: Infinity
++  });
++  return asn1.toDer(original).getBytes() === der ? received : der;
++};
++
+ /**
+  * Verify signature on certificate or CSR.
+  *
+@@ -1040,6 +1065,9 @@ pki.createCertificate = function() {
+   cert.signature = null;
+   cert.siginfo = {};
+   cert.siginfo.algorithmOid = null;
++  // true if a parsed certificate has different signature algorithms in its
++  // signatureAlgorithm and signature fields; its signature is not valid
++  cert.siginfo.algorithmsDiffer = false;
+   cert.validity = {};
+   cert.validity.notBefore = new Date();
+   cert.validity.notAfter = new Date();
+@@ -1168,6 +1196,7 @@ pki.createCertificate = function() {
+       throw error;
+     }
+     cert.signatureOid = cert.siginfo.algorithmOid = algorithmOid;
++    cert.siginfo.algorithmsDiffer = false;
+ 
+     // get TBSCertificate, convert to DER
+     cert.tbsCertificate = pki.getTBSCertificate(cert);
+@@ -1201,6 +1230,10 @@ pki.createCertificate = function() {
+       throw error;
+     }
+ 
++    if(child.siginfo && child.siginfo.algorithmsDiffer) {
++      return false;
++    }
++
+     var md = child.md;
+     if(md === null) {
+       // create digest for OID signature types
+@@ -1209,10 +1242,9 @@ pki.createCertificate = function() {
+         type: 'certificate'
+       });
+ 
+-      // produce DER formatted TBSCertificate and digest it
++      // digest the TBSCertificate, as it was received if it was parsed
+       var tbsCertificate = child.tbsCertificate || pki.getTBSCertificate(child);
+-      var bytes = asn1.toDer(tbsCertificate);
+-      md.update(bytes.getBytes());
++      md.update(_getSignedBytes(tbsCertificate));
+     }
+ 
+     if(md !== null) {
+@@ -1364,6 +1396,11 @@ pki.certificateFromAsn1 = function(obj, computeHash) {
+   cert.siginfo.algorithmOid = forge.asn1.derToOid(capture.certinfoSignatureOid);
+   cert.siginfo.parameters = _readSignatureParameters(cert.siginfo.algorithmOid,
+     capture.certinfoSignatureParams, false);
++  // RFC 5280 4.1.1.2: both fields must contain the same algorithm identifier;
++  // only the one in the TBSCertificate is signed
++  cert.siginfo.algorithmsDiffer =
++    _getSignedBytes(capture.certinfoSignatureAlgorithm) !==
++    _getSignedBytes(obj.value[1]);
+   cert.signature = capture.certSignature;
+ 
+   var validity = [];
+@@ -1402,9 +1439,8 @@ pki.certificateFromAsn1 = function(obj, computeHash) {
+       type: 'certificate'
+     });
+ 
+-    // produce DER formatted TBSCertificate and digest it
+-    var bytes = asn1.toDer(cert.tbsCertificate);
+-    cert.md.update(bytes.getBytes());
++    // digest the received TBSCertificate
++    cert.md.update(_getSignedBytes(cert.tbsCertificate));
+   }
+ 
+   // handle issuer, build issuer message digest
+@@ -1831,9 +1867,8 @@ pki.certificationRequestFromAsn1 = function(obj, computeHash) {
+       type: 'certification request'
+     });
+ 
+-    // produce DER formatted CertificationRequestInfo and digest it
+-    var bytes = asn1.toDer(csr.certificationRequestInfo);
+-    csr.md.update(bytes.getBytes());
++    // digest the received CertificationRequestInfo
++    csr.md.update(_getSignedBytes(csr.certificationRequestInfo));
+   }
+ 
+   // handle subject, build subject message digest
+@@ -1974,11 +2009,11 @@ pki.createCertificationRequest = function() {
+         type: 'certification request'
+       });
+ 
+-      // produce DER formatted CertificationRequestInfo and digest it
++      // digest the CertificationRequestInfo, as it was received if it was
++      // parsed
+       var cri = csr.certificationRequestInfo ||
+         pki.getCertificationRequestInfo(csr);
+-      var bytes = asn1.toDer(cri);
+-      md.update(bytes.getBytes());
++      md.update(_getSignedBytes(cri));
+     }
+ 
+     if(md !== null) {
+@@ -3028,6 +3063,9 @@ var _generalNameTypes = {
+   8: 'registeredID'
+ };
+ 
++// type of otherNames with an internationalized mail address (RFC 9598)
++var _smtpUtf8MailboxOid = '1.3.6.1.5.5.7.8.9';
++
+ // the most name and subtree comparisons done for one chain, which bounds the
+ // work an attacker's certificates can cause before the chain is known to be
+ // trusted (OpenSSL limits names * subtrees to 2^20 too, NAME_CHECK_MAX)
+@@ -3322,7 +3360,8 @@ function _isHostName(value) {
+  * Gets the names of a certificate's subject that name constraints apply to:
+  * the subject DN, any emailAddress attributes in the subject DN (as
+  * rfc822Name) and the subjectAltName entries, also those of the deprecated
+- * 2.5.29.7 extension. For an end-entity certificate without a dNSName in a
++ * 2.5.29.7 extension. A SmtpUTF8Mailbox otherName is included as an
++ * rfc822Name (RFC 9598 6). For an end-entity certificate without a dNSName in a
+  * 2.5.29.17 subjectAltName, commonName values that look like host names are
+  * included as dNSNames, as OpenSSL does, because applications may match a
+  * host name against them.
+@@ -3364,6 +3403,9 @@ function _getConstrainedNames(cert, leaf) {
+         hasDnsName = true;
+       }
+       switch(altName.type) {
++        case 0:
++          _addSmtpUtf8Mailbox(rval, value);
++          break;
+         case 4:
+           value = null;
+           if(forge.util.isArray(altName.value) &&
+@@ -3474,6 +3516,45 @@ function _addConstrainedName(names, type, value) {
+   }
+ }
+ 
++/**
++ * Adds the mailbox of an otherName as an rfc822Name if it is a
++ * SmtpUTF8Mailbox (RFC 9598), or marks rfc822Names unsupported if the mailbox
++ * cannot be checked. Does nothing for other kinds of otherNames.
++ *
++ * @param names the result of _getConstrainedNames.
++ * @param value the value of the otherName, an array of ASN.1 objects.
++ */
++function _addSmtpUtf8Mailbox(names, value) {
++  var mailbox = null;
++  try {
++    if(asn1.derToOid(value[0].value) !== _smtpUtf8MailboxOid) {
++      return;
++    }
++  } catch(e) {
++    // not an otherName with a valid type
++    return;
++  }
++  // value is [0] EXPLICIT UTF8String
++  var wrapper = value[1];
++  if(value.length === 2 &&
++    wrapper.tagClass === asn1.Class.CONTEXT_SPECIFIC && wrapper.type === 0 &&
++    forge.util.isArray(wrapper.value) && wrapper.value.length === 1 &&
++    wrapper.value[0].tagClass === asn1.Class.UNIVERSAL &&
++    wrapper.value[0].type === asn1.Type.UTF8) {
++    try {
++      mailbox = forge.util.decodeUtf8(wrapper.value[0].value);
++    } catch(e) {
++      // invalid UTF-8, not supported
++    }
++  }
++  // the domain must be ASCII (A-labels), others can't be compared
++  if(mailbox !== null &&
++    /[^\x00-\x7f]/.test(mailbox.substr(mailbox.lastIndexOf('@') + 1))) {
++    mailbox = null;
++  }
++  _addConstrainedName(names, 1, mailbox);
++}
++
+ /**
+  * Removes the trailing '.' of a fully qualified host name ("example.com."),
+  * which host name matching ignores, so that names and name constraint bases

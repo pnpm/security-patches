@@ -1,0 +1,230 @@
+diff --git a/lib/helpers.js b/lib/helpers.js
+index 57056f6..853eda2 100644
+--- a/lib/helpers.js
++++ b/lib/helpers.js
+@@ -1,32 +1,36 @@
+ // removeSubsets
+ // Given an array of nodes, remove any member that is contained by another.
+ exports.removeSubsets = function(nodes) {
+-	var idx = nodes.length, node, ancestor, replace;
+-
+-	// Check if each node (or one of its ancestors) is already contained in the
+-	// array.
+-	while (--idx > -1) {
+-		node = ancestor = nodes[idx];
+-
+-		// Temporarily remove the node under consideration
+-		nodes[idx] = null;
+-		replace = true;
+-
+-		while (ancestor) {
+-			if (nodes.indexOf(ancestor) > -1) {
+-				replace = false;
+-				nodes.splice(idx, 1);
+-				break;
+-			}
++	// A single node cannot be inside another member.
++	if (nodes.length < 2) return nodes;
++	// Iterating the set also drops repeats, keeping the first occurrence.
++	var members = new Set(nodes);
++	// Ancestors already walked, and whether they are inside a member.
++	var known = new Map();
++	var kept = 0;
++
++	members.forEach(function (node) {
++		var ancestor = node.parent;
++		while (ancestor && !members.has(ancestor) && !known.has(ancestor)) {
+ 			ancestor = ancestor.parent;
+ 		}
+-
+-		// If the node has been found to be unique, re-insert it.
+-		if (replace) {
+-			nodes[idx] = node;
++		var isContained =
++			ancestor !== null && ancestor !== undefined &&
++			(members.has(ancestor) || known.get(ancestor) === true);
++		for (
++			var walked = node.parent;
++			walked && walked !== ancestor;
++			walked = walked.parent
++		) {
++			known.set(walked, isContained);
+ 		}
+-	}
++		if (!isContained) {
++			if (nodes[kept] !== node) nodes[kept] = node;
++			kept++;
++		}
++	});
+ 
++	if (kept !== nodes.length) nodes.length = kept;
+ 	return nodes;
+ };
+ 
+@@ -72,14 +76,18 @@ var comparePos = exports.compareDocumentPosition = function(nodeA, nodeB) {
+ 
+ 	current = nodeA;
+ 	while (current) {
+-		aParents.unshift(current);
++		aParents.push(current);
+ 		current = current.parent;
+ 	}
+ 	current = nodeB;
+ 	while (current) {
+-		bParents.unshift(current);
++		bParents.push(current);
+ 		current = current.parent;
+ 	}
++	// Build the chains leaf to root with push() and reverse them once,
++	// as unshift() makes this quadratic in the depth of the nodes.
++	aParents.reverse();
++	bParents.reverse();
+ 
+ 	idx = 0;
+ 	while (aParents[idx] === bParents[idx]) {
+diff --git a/lib/querying.js b/lib/querying.js
+index dbc3cde..356b31c 100644
+--- a/lib/querying.js
++++ b/lib/querying.js
+@@ -48,36 +48,51 @@ function findOneChild(test, elems){
+ }
+ 
+ function findOne(test, elems){
+-	var elem = null;
++	return walkOne(test, elems, false);
++}
++
++function existsOne(test, elems){
++	return walkOne(test, elems, true);
++}
+ 
+-	for(var i = 0, l = elems.length; i < l && !elem; i++){
+-		if(!isTag(elems[i])){
++// Iterative version of the original recursive findOne/existsOne, so that
++// deeply nested documents do not overflow the call stack. Each frame keeps
++// the original loop's state: the array, the index, the length read when the
++// loop started and the last value assigned to `elem`.
++function walkOne(test, elems, exists){
++	var elemStack = [elems];
++	var indexStack = [0];
++	var lengthStack = [elems.length];
++	var resultStack = [null];
++
++	for(;;){
++		var top = elemStack.length - 1;
++		if(resultStack[top] || indexStack[top] >= lengthStack[top]){
++			var result = resultStack[top];
++			if(top === 0) return exists ? false : result;
++			elemStack.pop();
++			indexStack.pop();
++			lengthStack.pop();
++			resultStack.pop();
++			resultStack[top - 1] = result;
+ 			continue;
+-		} else if(test(elems[i])){
+-			elem = elems[i];
+-		} else if(elems[i].children.length > 0){
+-			elem = findOne(test, elems[i].children);
+ 		}
+-	}
+ 
+-	return elem;
+-}
+-
+-function existsOne(test, elems){
+-	for(var i = 0, l = elems.length; i < l; i++){
+-		if(
+-			isTag(elems[i]) && (
+-				test(elems[i]) || (
+-					elems[i].children.length > 0 &&
+-					existsOne(test, elems[i].children)
+-				)
+-			)
+-		){
+-			return true;
++		var current = elemStack[top];
++		var i = indexStack[top]++;
++		if(!isTag(current[i])) continue;
++		if(test(current[i])){
++			if(exists) return true;
++			resultStack[top] = current[i];
++			continue;
++		}
++		if(current[i].children.length > 0){
++			elemStack.push(current[i].children);
++			indexStack.push(0);
++			lengthStack.push(current[i].children.length);
++			resultStack.push(null);
+ 		}
+ 	}
+-
+-	return false;
+ }
+ 
+ function findAll(test, rootElems){
+diff --git a/lib/stringify.js b/lib/stringify.js
+index e59cb72..4db9768 100644
+--- a/lib/stringify.js
++++ b/lib/stringify.js
+@@ -15,9 +15,58 @@ function getInnerHTML(elem, opts){
+ }
+ 
+ function getText(elem){
+-	if(Array.isArray(elem)) return elem.map(getText).join("");
+-	if(isTag(elem)) return elem.name === "br" ? "\n" : getText(elem.children);
+-	if(elem.type === ElementType.CDATA) return getText(elem.children);
++	return collectText(elem, getTextOfNode);
++}
++
++function getTextOfNode(elem) {
++	if(Array.isArray(elem)) return elem;
++	if(isTag(elem)) return elem.name === "br" ? "\n" : elem.children;
++	if(elem.type === ElementType.CDATA) return elem.children;
+ 	if(elem.type === ElementType.Text) return elem.data;
+ 	return "";
+ }
++
++/**
++ * Concatenates the text of `node` and its descendants with an explicit stack
++ * instead of recursion, so deeply nested documents cannot overflow the call stack.
++ */
++function collectText(node, readNode) {
++	var nodes = readNode(node);
++	if (typeof nodes === "string")
++		return nodes;
++	var text = "";
++	var stack = [];
++	// Lists on the current path; meeting one again means the tree has a cycle.
++	var active = new Set([nodes]);
++	var index = 0;
++	// Like `Array#map`, read each list up to its length on entry and skip holes.
++	var end = nodes.length;
++	for (;;) {
++		if (index >= end) {
++			if (stack.length === 0)
++				return text;
++			active.delete(nodes);
++			end = stack.pop();
++			index = stack.pop();
++			nodes = stack.pop();
++			continue;
++		}
++		if (!(index in nodes)) {
++			index++;
++			continue;
++		}
++		var result = readNode(nodes[index++]);
++		if (typeof result === "string") {
++			text += result;
++		}
++		else if (result.length > 0) {
++			if (active.has(result))
++				throw new RangeError("Maximum call stack size exceeded");
++			active.add(result);
++			stack.push(nodes, index, end);
++			nodes = result;
++			index = 0;
++			end = nodes.length;
++		}
++	}
++}

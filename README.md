@@ -1,6 +1,8 @@
 # @pnpm/security-patches
 
-Community-maintained security patches for vulnerable npm package versions, distributed as a static [pnpm config dependency](https://pnpm.io/config-dependencies) without `pnpmfile` hooks.
+Security patches for vulnerable npm package versions, distributed as a static [pnpm config dependency](https://pnpm.io/config-dependencies).
+
+The patches are written and maintained by the pnpm maintainers using automated agents. Pull requests from outside contributors are not accepted; to request a patch for an advisory, open an issue.
 
 ## Usage
 
@@ -45,7 +47,9 @@ and add the `include` block to `pnpm-workspace.yaml`.
 └── test/                       # Automated validation and advisory-tracker tests
 ```
 
-## Contributing a Patch
+## Adding a Patch
+
+These are the steps the maintainers' agents follow when adding a patch.
 
 1. Create a minimal unified diff in `patches/<pkg>/` (for example, `patches/example/1.0.0-1.2.2.patch`, or `patches/@scope/pkg/1.0.0.patch`).
 2. Register it in `patches/<pkg>/config.yaml` under `rules` (with `path` relative to that package directory):
