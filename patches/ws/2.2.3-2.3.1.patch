@@ -1,0 +1,69 @@
+diff --git a/lib/Receiver.js b/lib/Receiver.js
+--- a/lib/Receiver.js
++++ b/lib/Receiver.js
+@@ -41,6 +41,7 @@ class Receiver {
+ 
+     this.bufferedBytes = 0;
+     this.buffers = [];
++    this.headIndex = 0;
+ 
+     this.compressed = false;
+     this.payloadLength = 0;
+@@ -82,26 +83,32 @@ class Receiver {
+ 
+     this.bufferedBytes -= bytes;
+ 
+-    if (bytes === this.buffers[0].length) return this.buffers.shift();
++    const head = this.buffers[this.headIndex];
+ 
+-    if (bytes < this.buffers[0].length) {
+-      dst = this.buffers[0].slice(0, bytes);
+-      this.buffers[0] = this.buffers[0].slice(bytes);
++    if (bytes === head.length) {
++      this.headIndex++;
++      return head;
++    }
++
++    if (bytes < head.length) {
++      dst = head.slice(0, bytes);
++      this.buffers[this.headIndex] = head.slice(bytes);
+       return dst;
+     }
+ 
+     dst = Buffer.allocUnsafe(bytes);
+ 
+     while (bytes > 0) {
+-      l = this.buffers[0].length;
++      const buf = this.buffers[this.headIndex];
++      l = buf.length;
+ 
+       if (bytes >= l) {
+-        this.buffers[0].copy(dst, offset);
++        buf.copy(dst, offset);
+         offset += l;
+-        this.buffers.shift();
++        this.headIndex++;
+       } else {
+-        this.buffers[0].copy(dst, offset, 0, bytes);
+-        this.buffers[0] = this.buffers[0].slice(bytes);
++        buf.copy(dst, offset, 0, bytes);
++        this.buffers[this.headIndex] = buf.slice(bytes);
+       }
+ 
+       bytes -= l;
+@@ -168,6 +175,15 @@ class Receiver {
+           this.loop = false;
+       }
+     }
++
++    //
++    // Remove the consumed buffers at once. Calling `Array.prototype.shift()` for
++    // each of them takes quadratic time. `cleanup()` sets the array to `null`.
++    //
++    if (this.buffers !== null && this.headIndex > 0) {
++      this.buffers.splice(0, this.headIndex);
++      this.headIndex = 0;
++    }
+   }
+ 
+   /**
