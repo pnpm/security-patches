@@ -1,0 +1,73 @@
+diff --git a/lib/receiver.js b/lib/receiver.js
+--- a/lib/receiver.js
++++ b/lib/receiver.js
+@@ -63,4 +63,17 @@ class Receiver extends Writable {
+    */
+   _write(chunk, encoding, cb) {
+-    if (this._opcode === 0x08) return cb();
++    if (this._errored || this._opcode === 0x08) {
++      cb();
++      return;
++    }
++
++    //
++    // Remember that an error occurred, so that the data written after it is
++    // discarded instead of being parsed.
++    //
++    const callback = cb;
++    cb = (err) => {
++      if (err) this._errored = true;
++      callback(err);
++    };
+ 
+@@ -79,15 +92,48 @@ class Receiver extends Writable {
+   consume(n) {
+     this._bufferedBytes -= n;
+ 
+-    if (n === this._buffers[0].length) return this._buffers.shift();
++    if (n === this._buffers[0].length) {
++      const buf = this._buffers.shift();
++
++      if (
++        !this._fin &&
++        !this._compressed &&
++        this._state === GET_DATA &&
++        buf.length !== buf.buffer.byteLength
++      ) {
++        //
++        // The payload of non-final fragments is copied into unpooled buffers to
++        // not retain the whole underlying backing `ArrayBuffer` until the
++        // message is complete.
++        //
++        const dst = Buffer.allocUnsafeSlow(n);
++        buf.copy(dst, 0, 0, n);
++        return dst;
++      }
++
++      return buf;
++    }
+ 
+     if (n < this._buffers[0].length) {
+       const buf = this._buffers[0];
+       this._buffers[0] = buf.slice(n);
++
++      if (!this._fin && !this._compressed && this._state === GET_DATA) {
++        const dst = Buffer.allocUnsafeSlow(n);
++        buf.copy(dst, 0, 0, n);
++        return dst;
++      }
++
+       return buf.slice(0, n);
+     }
+ 
+-    const dst = Buffer.allocUnsafe(n);
++    let dst;
++
++    if (!this._fin && !this._compressed && this._state === GET_DATA) {
++      dst = Buffer.allocUnsafeSlow(n);
++    } else {
++      dst = Buffer.allocUnsafe(n);
++    }
+ 
+     do {
+       const buf = this._buffers[0];

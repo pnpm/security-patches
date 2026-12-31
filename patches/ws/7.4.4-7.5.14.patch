@@ -1,0 +1,169 @@
+diff --git a/lib/buffer-util.js b/lib/buffer-util.js
+index 6fd84c311..edef9114c 100644
+--- a/lib/buffer-util.js
++++ b/lib/buffer-util.js
+@@ -28,6 +28,46 @@ function concat(list, totalLength) {
+   return target;
+ }
+ 
++/**
++ * Merges an array of buffers into a new unpooled buffer.
++ *
++ * @param {Buffer[]} list The array of buffers to concat
++ * @param {Number} totalLength The total length of buffers in the list
++ * @return {Buffer} The resulting buffer
++ * @public
++ */
++function concatSlow(list, totalLength) {
++  if (list.length === 0) return EMPTY_BUFFER;
++  if (list.length === 1) {
++    const buf = list[0];
++
++    if (buf.length === buf.buffer.byteLength) return buf;
++
++    const target = Buffer.allocUnsafeSlow(buf.length);
++    target.set(buf);
++    return target;
++  }
++
++  const target = Buffer.allocUnsafeSlow(totalLength);
++  let offset = 0;
++
++  for (let i = 0; i < list.length; i++) {
++    const buf = list[i];
++    target.set(buf, offset);
++    offset += buf.length;
++  }
++
++  if (offset < totalLength) {
++    //
++    // Guard against exposing uninitialized memory if `totalLength` is larger
++    // than the actual data written. Normally unreachable.
++    //
++    return target.slice(0, offset);
++  }
++
++  return target;
++}
++
+ /**
+  * Masks a buffer using the given mask.
+  *
+@@ -107,6 +147,7 @@ try {
+ 
+   module.exports = {
+     concat,
++    concatSlow,
+     mask(source, mask, output, offset, length) {
+       if (length < 48) _mask(source, mask, output, offset, length);
+       else bu.mask(source, mask, output, offset, length);
+@@ -121,6 +162,7 @@ try {
+ } catch (e) /* istanbul ignore next */ {
+   module.exports = {
+     concat,
++    concatSlow,
+     mask: _mask,
+     toArrayBuffer,
+     toBuffer,
+diff --git a/lib/permessage-deflate.js b/lib/permessage-deflate.js
+index ce9178429..57980ba5b 100644
+--- a/lib/permessage-deflate.js
++++ b/lib/permessage-deflate.js
+@@ -371,10 +371,20 @@ class PerMessageDeflate {
+         return;
+       }
+ 
+-      const data = bufferUtil.concat(
+-        this._inflate[kBuffers],
+-        this._inflate[kTotalLength]
+-      );
++      //
++      // The decompressed payload of non final fragments is copied into
++      // standalone, unpooled buffers to prevent unnecessary memory from being
++      // retained. As an example consider a fragment payload that is a complete
++      // raw deflate stream with BFINAL set, followed by one extra byte as in
++      // https://github.com/websockets/ws/pull/1840#issuecomment-791581713.
++      // Assume that once decompressed, the result is a small buffer. That
++      // buffer is a view into the inflate stream output buffer that is retained
++      // for the lifetime of the view. Because the inflate stream closes
++      // automatically afterward, repeated payloads like this allocate new
++      // inflate streams and output buffers each time and pin them as well.
++      //
++      const concat = fin ? bufferUtil.concat : bufferUtil.concatSlow;
++      const data = concat(this._inflate[kBuffers], this._inflate[kTotalLength]);
+ 
+       if (this._inflate._readableState.endEmitted) {
+         this._inflate.close();
+diff --git a/lib/receiver.js b/lib/receiver.js
+--- a/lib/receiver.js
++++ b/lib/receiver.js
+@@ -79,4 +79,17 @@ class Receiver extends Writable {
+    */
+   _write(chunk, encoding, cb) {
+-    if (this._opcode === 0x08 && this._state == GET_INFO) return cb();
++    if (this._errored || (this._opcode === 0x08 && this._state == GET_INFO)) {
++      cb();
++      return;
++    }
++
++    //
++    // Remember that an error occurred, so that the data written after it is
++    // discarded instead of being parsed.
++    //
++    const callback = cb;
++    cb = (err) => {
++      if (err) this._errored = true;
++      callback(err);
++    };
+ 
+@@ -102,15 +115,48 @@ class Receiver extends Writable {
+   consume(n) {
+     this._bufferedBytes -= n;
+ 
+-    if (n === this._buffers[0].length) return this._buffers.shift();
++    if (n === this._buffers[0].length) {
++      const buf = this._buffers.shift();
++
++      if (
++        !this._fin &&
++        !this._compressed &&
++        this._state === GET_DATA &&
++        buf.length !== buf.buffer.byteLength
++      ) {
++        //
++        // The payload of non-final fragments is copied into unpooled buffers to
++        // not retain the whole underlying backing `ArrayBuffer` until the
++        // message is complete.
++        //
++        const dst = Buffer.allocUnsafeSlow(n);
++        dst.set(buf);
++        return dst;
++      }
++
++      return buf;
++    }
+ 
+     if (n < this._buffers[0].length) {
+       const buf = this._buffers[0];
+       this._buffers[0] = buf.slice(n);
++
++      if (!this._fin && !this._compressed && this._state === GET_DATA) {
++        const dst = Buffer.allocUnsafeSlow(n);
++        dst.set(new Uint8Array(buf.buffer, buf.byteOffset, n));
++        return dst;
++      }
++
+       return buf.slice(0, n);
+     }
+ 
+-    const dst = Buffer.allocUnsafe(n);
++    let dst;
++
++    if (!this._fin && !this._compressed && this._state === GET_DATA) {
++      dst = Buffer.allocUnsafeSlow(n);
++    } else {
++      dst = Buffer.allocUnsafe(n);
++    }
+ 
+     do {
+       const buf = this._buffers[0];
