@@ -1,0 +1,719 @@
+diff --git a/lib/parse.js b/lib/parse.js
+index caa2b86aa5a567df33cef4bda3c7a97794f439f8..5c62f023f4e858f6f087917645f20c6d1f49e226 100644
+--- a/lib/parse.js
++++ b/lib/parse.js
+@@ -316,6 +316,569 @@ const analyzeRepeatedExtglob = (body, options) => {
+   return { risky: false };
+ };
+ 
++// GHSA-fc5q-39xc-vjpf: repeating a wildcard (a `*` that does not open an
++// extglob, or a `!(...)`) nests its unbounded quantifier and backtracks
++// exponentially. A body that is one `!(...)`, or that is a sequence of
++// stars and single-segment characters, matches every repetition of itself:
++// its first star absorbs the repeats, so the repetition is dropped. Any
++// other body with a wildcard is risky. Uses the parser's tokens to tell
++// wildcard stars from extglob openers.
++const SEGMENT_TOKEN_TYPES = new Set(['text', 'star', 'qmark', 'dot', 'bracket', 'plus', 'comma']);
++
++// Quoted text is appended to the previous token, so slashes are checked in
++// the raw body. A POSIX class such as `[[:punct:]]` matches a slash too.
++// With `regex: true`, a `*` after a bracket or a group is a regex quantifier.
++const isRegexQuantifier = tok => tok.type === 'star' && tok.output === '*';
++
++const staysInSegment = (tok, windows, flags) => {
++  if (!SEGMENT_TOKEN_TYPES.has(tok.type) || isRegexQuantifier(tok)) return false;
++  if (tok.type !== 'bracket') return true;
++
++  try {
++    const re = new RegExp(`^(?:${tok.output || tok.value})$`, flags);
++    return !re.test('/') && !(windows && re.test('\\'));
++  } catch {
++    return false;
++  }
++};
++
++// Outside character classes, a backslash before a hyphen is invalid
++// in Unicode mode. Hex escapes work in both modes.
++const escapeLiteral = value => utils.escapeRegex(value).replace(/\\-/g, '\\x2d');
++
++const analyzeWildcardBody = (body, bodyTokens, windows, token, opts) => {
++  const flags = (opts.flags || (opts.nocase ? 'i' : '')).replace(/[gy]/g, '');
++  const chars = constants.globChars(windows);
++  const optional = token.type === 'star';
++  const bounded = (source, uniqueSegment = false) => ({
++    uniqueSegment,
++    risky: true,
++    safeOutput: '(?:' + source + ')' + (optional ? '?' : '{1}')
++  });
++  // A nested rewrite can still contain an unbounded star, even though
++  // its source tokens have been replaced with a single text token.
++  const nested = bodyTokens.find(tok => tok.repeatedWildcard);
++  if (nested) {
++    // A mandatory separator fixes the end of each rewritten segment.
++    // The segment itself must also have only one matching alternative.
++    const separate = nested.uniqueSegment && bodyTokens.some(tok => tok.type === 'slash') &&
++      (body === nested.value + '/' || body === '/' + nested.value);
++    return { risky: !separate };
++  }
++  const distinct = words => [...new Map(words.map(word =>
++    [flags.includes('i') ? word.toLowerCase() : word, word])).values()];
++  // Sorted neighbors suffice to check whether a word can start another.
++  // For directory names, work backwards from the mandatory separator.
++  const unambiguous = (words, reverse = false) => {
++    const keys = words.map(word => {
++      const key = flags.includes('i') ? word.toLowerCase() : word;
++      return reverse ? key.split('').reverse().join('') : key;
++    }).sort();
++    return keys.every((key, i) => !i || !key.startsWith(keys[i - 1]));
++  };
++
++  if (token.conditions > 1 && /\/\*\*$/.test(body)) {
++    const branches = splitTopLevel(body);
++    const last = branches.pop().slice(0, -3);
++    const lastIndex = bodyTokens.length - (opts.bash ? 2 : 1);
++    const slash = bodyTokens[lastIndex - 1];
++    const end = bodyTokens[lastIndex];
++    if (/^[a-zA-Z0-9_-]+$/.test(last) && slash && slash.type === 'slash' &&
++      (end.type === 'globstar' || (opts.bash && end.type === 'star'))) {
++      // The final recursive wildcard can absorb any following copy.
++      // Keep the emitted slash and end guard, which differ by version.
++      const tail = last + slash.output + end.output;
++      const words = distinct(branches);
++      if (words.every(branch => /^[a-zA-Z0-9_-]+$/.test(branch)) && unambiguous(words)) {
++        const word = '(?:' + words.join('|') + ')';
++        return bounded(word + '+|' + word + '*' + tail);
++      }
++      if (branches.every(branch => /^[a-zA-Z0-9_-]+\/\*\*?$/.test(branch))) {
++        if (opts.bash) return { risky: false, collapse: true };
++        const dirs = branches.map(branch => branch.split('/')[0]);
++        const paths = [];
++        bodyTokens.forEach((tok, i) => {
++          const next = bodyTokens[i + 1];
++          if (tok.type === 'slash' && next && next.type === 'star') {
++            // A single star may require a nonempty segment even when a
++            // neighboring double star does not. Keep each pair intact.
++            paths.push(dirs[paths.length] + tok.output + next.output);
++          }
++        });
++        if (paths.length === dirs.length && unambiguous(dirs, true)) {
++          const dir = '(?:' + paths.join('|') + ')';
++          return bounded(dir + '+|' + dir + '*' + tail);
++        }
++      }
++    }
++  }
++  if (bodyTokens.some(tok => tok.type === 'globstar')) {
++    // At either end of a path the globstar can absorb the other copies.
++    const edge = /^(?:\*\*\/[a-zA-Z0-9_./-]+|[a-zA-Z0-9_./-]+\/\*\*)$/.test(body);
++    // The dot guard stops the globstar at the first '/.' boundary.
++    // In a literal path the offset of that boundary is fixed, so each
++    // iteration has exactly one possible split and cannot absorb the next.
++    const forcedDot = opts.dot ? /\/\.{1,2}\//.test(body) : body.includes('/.');
++    if (edge && forcedDot) return { risky: false };
++    return bodyTokens.length === 1 || edge ? { risky: false, collapse: true } : { risky: true };
++  }
++  const capturedStar = opts.capture ? '(' + chars.STAR + ')' : chars.STAR;
++
++  // Opening stars are operators, but a nested repetition still has
++  // its own quantifier. Keep a single copy when that copy can absorb
++  // all others. A literal and a separator also fix each boundary.
++  if (bodyTokens.some(tok => tok.repeated)) {
++    if (/^([a-zA-Z0-9_.-]+)\*\(\1\)$/.test(body) ||
++      /^[+*]\([a-zA-Z0-9_.-]+\)\??$/.test(body)) {
++      return { risky: false, collapse: true };
++    }
++    if (/^(?:[+*]\([a-zA-Z0-9_.-]+\)\/|\/[+*]\([a-zA-Z0-9_.-]+\))$/.test(body)) {
++      return { risky: false };
++    }
++    // If neither word is a prefix of the other, the next word
++    // determines whether to start another outer repetition.
++    const words = /^([a-zA-Z0-9_.-]+)[+*]\(([a-zA-Z0-9_.-]+)\)$/.exec(body) ||
++      /^[+*]\(([a-zA-Z0-9_.-]+)\)([a-zA-Z0-9_.-]+)$/.exec(body);
++    if (words) {
++      const first = words[1].toLowerCase();
++      const second = words[2].toLowerCase();
++      if (!first.startsWith(second) && !second.startsWith(first)) return { risky: false };
++    }
++    return { risky: true };
++  }
++
++  const opensExtglob = index => {
++    const next = bodyTokens[index + 1];
++    return next !== undefined && next.type === 'paren' && next.extglob === true && next.value[0] === '(';
++  };
++
++  // The final star either quantifies the group or absorbs the
++  // following repetitions, depending on the regex option.
++  if (/^\([a-zA-Z0-9_-]+\)\*$/.test(body)) {
++    return { risky: false, collapse: true };
++  }
++
++  // Inspect the emitted token: with literalBrackets or nobracket the
++  // plus may quantify only a literal closing bracket, not the whole word.
++  const quantified = tok => isRegexQuantifier(tok) || (tok.type === 'plus' && (tok.output || tok.value) === '+');
++  if (opts.regex !== false && bodyTokens.some(quantified)) {
++    const atom = bodyTokens[0].output || bodyTokens[0].value;
++    if (bodyTokens.length === 2 && quantified(bodyTokens[1]) &&
++      (/^[a-zA-Z0-9_-]$/.test(atom) || (bodyTokens[0].type === 'bracket' &&
++        (atom.startsWith('[') || atom.startsWith('(')) && /^\[[a-zA-Z0-9_-]+\][+*]$/.test(body)))) {
++      return { risky: false, collapse: true };
++    }
++
++    if (/^\([a-zA-Z0-9_-]+\)[+*]$/.test(body)) {
++      return { risky: false, collapse: true };
++    }
++    if (bodyTokens.some(isRegexQuantifier)) return { risky: true };
++
++    if (token.conditions > 1) {
++      // Repeating a union of single characters already permits runs of
++      // each character. Use one test per position even for overlapping sets.
++      const branches = splitTopLevel(body);
++      if (branches.every(branch => /^(?:[a-zA-Z0-9_-]|\[[a-zA-Z0-9_-]+\])\+?$/.test(branch))) {
++        const sets = [];
++        const literals = new Map();
++        const brackets = bodyTokens.filter(tok => tok.type === 'bracket');
++        let index = 0;
++        for (const branch of branches) {
++          const value = branch.replace(/\+$/, '');
++          if (value[0] === '[') {
++            const bracket = brackets[index++];
++            const emitted = bracket && (bracket.output || bracket.value);
++            const key = flags.includes('i') ? value.toLowerCase() : value;
++            const literal = escapeLiteral(value);
++            if (emitted && emitted.startsWith('(')) {
++              literals.set(key, literal);
++            } else if (emitted !== value) {
++              // In literal mode only the final ] can repeat. A new
++              // bracket word always starts with [ and cannot absorb it.
++              if (!literals.has(key) || branch.endsWith('+')) {
++                literals.set(key, literal + (branch.endsWith('+') ? '+' : ''));
++              }
++              continue;
++            }
++          }
++          sets.push(value);
++        }
++        const choices = [];
++        const union = '(?:' + sets.join('|') + ')';
++        // Some ranges also include brackets and separators. Drop any
++        // bracket word already covered by the single-character union:
++        // otherwise the same input admits two different tokenizations.
++        let one;
++        try {
++          if (sets.length) one = new RegExp('^' + union + '$', flags);
++        } catch {
++          return { risky: true };
++        }
++        for (const [word, literal] of literals) {
++          if (!one || ![...word].every(ch => one.test(ch))) choices.push(literal);
++        }
++        if (one) choices.push('(?=' + union + ')[\\s\\S]');
++        return bounded('(?:' + choices.join('|') + ')+');
++      }
++      return { risky: true };
++    }
++  }
++
++  // The negated segment cannot consume the required directory separator.
++  if (!opts.bash && /^!\([a-zA-Z0-9_.-]+(?:\|[a-zA-Z0-9_.-]+)*\)\/$/.test(body) &&
++    bodyTokens[0].type === 'negate' && bodyTokens[bodyTokens.length - 1].type === 'slash') {
++    return { risky: false };
++  }
++
++  const hasWildcard = bodyTokens.some((tok, index) => {
++    return tok.type === 'negate' || (tok.type === 'star' && tok.value !== '' && !isRegexQuantifier(tok) && !opensExtglob(index));
++  });
++
++  if (!hasWildcard) {
++    return { risky: false };
++  }
++
++  // A single Bash star cannot pass a mandatory line terminator
++  // without dotAll. With fixed text elsewhere each iteration has
++  // exactly one possible boundary, even for an escaped line break.
++  if (opts.bash && !flags.includes('s') && token.conditions === 1 &&
++    bodyTokens.filter(tok => tok.type === 'star').length === 1 &&
++    bodyTokens.every(tok => tok.type === 'star' || tok.type === 'text' || tok.type === 'dot')) {
++    const literal = bodyTokens.filter(tok => tok.type === 'text')
++      .map(tok => tok.output == null ? tok.value : tok.output).join(' ');
++    // Strip escaped backslashes first so a literal backslash followed
++    // by the letter n is never mistaken for a forced boundary.
++    const text = literal.replace(/\\\\/g, ' ');
++    if (/[\n\r\u2028\u2029]|\\(?:[nr]|x0[aAdD]|u(?:000[aAdD]|202[89])|01[25])/.test(text) &&
++      !/[\[\]{}()*+?|^$]/.test(text)) {
++      return { risky: false };
++    }
++  }
++
++  // In Bash mode a star cannot cross a line break without the s flag,
++  // but a question mark can. When just one position can consume it,
++  // that position fixes each additional boundary between repetitions.
++  if (opts.bash && !flags.includes('s') && body.indexOf('?') !== -1 &&
++    body.indexOf('?') === body.lastIndexOf('?')) {
++    const branches = splitTopLevel(body);
++    if (branches.every(branch => /^(?:\*[a-zA-Z0-9_.?-]+|[a-zA-Z0-9_.?-]+\*)$/.test(branch)) &&
++      bodyTokens.some(tok => tok.type === 'qmark' && tok.output === chars.QMARK)) {
++      const heads = [];
++      const tails = [];
++      const line = '[\\n\\r\\u2028\\u2029]';
++      let crossing;
++      for (const branch of branches) {
++        const word = branch.replace('*', '').split('?').map(escapeLiteral);
++        const group = branch[0] === '*' ? heads : tails;
++        group.push(word.join(chars.QMARK));
++        if (word.length === 2) crossing = word.join(line);
++      }
++      const left = '(?:' + heads.join('|') + ')';
++      const right = '(?:' + tails.join('|') + ')';
++      const single = bodyTokens.map(tok => tok.output == null ? tok.value : tok.output).join('');
++      // Before and after the forced line breaks, only a leading-star
++      // branch followed by a trailing-star branch needs two copies.
++      const boundary = left + right;
++      const scan = branches.length === 2 ? '(?:(?!' + boundary + ').)*' : '.*?';
++      const pair = heads.length && tails.length ? scan + boundary : '';
++      const extra = '(?:.*?' + crossing + ')+';
++      const repeated = branches.some(branch => branch[0] === '*' && branch.includes('?'))
++        ? extra + '(?:.*?' + left + (pair ? '|' + pair + '.*?' : '') + ')'
++        : '(?:' + right + (pair ? '|' + pair : '') + ')' + extra + '.*?';
++      return bounded(single + (pair ? '|' + pair + '.*?' : '') + '|' + repeated);
++    }
++  }
++
++  // If every alternative starts with a star, the last branch can
++  // absorb all previous repetitions. A trailing star works in reverse.
++  if (token.conditions > 1) {
++    const branches = splitTopLevel(body);
++    // A directory suffix shared by two branches makes the split between
++    // adjacent repetitions ambiguous. Sort reversed names to check neighbors.
++    if (!opts.bash && branches.every(branch => /^[a-zA-Z0-9_.-]+\/\*$/.test(branch))) {
++      const names = branches.map(branch => {
++        const name = branch.slice(0, -2);
++        return (flags.includes('i') ? name.toLowerCase() : name).split('').reverse().join('');
++      }).sort();
++      return { risky: names.some((name, i) => i > 0 && name.startsWith(names[i - 1])) };
++    }
++    if (branches.every(branch => /^\*[a-zA-Z0-9_.?-]+\*?$/.test(branch)) ||
++      branches.every(branch => /^[a-zA-Z0-9_.?-]+\*$/.test(branch))) {
++      return { risky: false, collapse: true };
++    }
++
++    // For *x and y*, the last *x absorbs every earlier branch and
++    // the first following y* absorbs the rest. Never repeat the group.
++    if (branches.every(branch => /^(?:\*[a-zA-Z0-9_.?-]+|[a-zA-Z0-9_.?-]+\*)$/.test(branch))) {
++      const heads = [];
++      const tails = [];
++      const text = value => value.split('?').map(escapeLiteral).join(chars.QMARK);
++      let index = 0;
++      bodyTokens.forEach((tok, i) => {
++        if (tok.type !== 'star') return;
++        const branch = branches[index++];
++        if (branch[0] === '*') {
++          heads.push(text(branch.slice(1)));
++        } else {
++          const prev = bodyTokens[i - 1];
++          const prefix = branch.slice(0, -1);
++          // Keep the parser's guard on a dot immediately before a star.
++          tails.push(prev && prev.type === 'dot' && prefix.endsWith('.')
++            ? text(prefix.slice(0, -1)) + prev.output
++            : text(prefix));
++        }
++      });
++      if (heads.length && tails.length && index === branches.length) {
++        const star = opts.bash ? '.*?' : chars.STAR;
++        const left = '(?:' + heads.join('|') + ')';
++        const right = '(?:' + tails.join('|') + ')';
++        const single = bodyTokens.map(tok => tok.output == null ? tok.value : tok.output).join('');
++        // For one possible boundary, stop at its first occurrence.
++        // The last star can absorb everything after it.
++        const between = left + right;
++        const scan = branches.length === 2
++          ? '(?:(?!' + between + ')' + (opts.bash ? '.' : chars.QMARK) + ')*'
++          : star;
++        return bounded(single + '|' + scan + between + star);
++      }
++    }
++
++    // A negative segment absorbs every repetition if each literal
++    // alternative is already disjoint from all excluded prefixes.
++    const negative = branches.find(branch => /^!\([a-zA-Z0-9_.-]+(?:\|[a-zA-Z0-9_.-]+)*\)$/.test(branch));
++    if (negative) {
++      const excluded = negative.slice(2, -1).toLowerCase().split('|');
++      if (branches.every(branch => branch === negative || (/^[a-zA-Z0-9_.-]+$/.test(branch) &&
++        excluded.every(word => !word.startsWith(branch.toLowerCase()) && !branch.toLowerCase().startsWith(word))))) {
++        // A final Bash negation can cross separators, while the
++        // earlier segment negation can consume line breaks. Only
++        // the globstar can consume a separator, so keep its dot
++        // guard there. At the start both alternatives must fail
++        // to reject the input: an exact exclusion or an excluded
++        // prefix at a guarded leading dot.
++        const last = bodyTokens[bodyTokens.length - 1];
++        if (opts.bash && last.type === 'paren' && last.output.startsWith(')$))') &&
++          branches.indexOf(negative) < branches.length - 1) {
++          const names = '(?:' + negative.slice(2, -1).split('|').map(escapeLiteral).join('|') + ')';
++          const dot = opts.dot ? chars.DOTS_SLASH : chars.DOT_LITERAL;
++          const start = '(?!' + names + '$)(?!(?=^' + dot + ')' + names + ')';
++          const unit = '(?:' + chars.QMARK + '|' + chars.SLASH_LITERAL + '(?!' + dot + '))';
++          return bounded(start + unit + '*?');
++        }
++
++        // A Bash globstar may stop at an initial dot. One literal
++        // prefix gets past that guard, then the negation can take over.
++        if (opts.bash && branches.some(branch => branch.startsWith('.'))) {
++          const words = distinct(branches.filter(branch => branch !== negative)).map(escapeLiteral);
++          const literal = '(?:' + words.join('|') + ')';
++          const index = bodyTokens.findIndex(tok => tok.type === 'negate');
++          const close = bodyTokens.slice(index + 2).find(tok => tok.type === 'paren');
++          if (index >= 0 && close) {
++            const names = negative.slice(2, -1).split('|').map(escapeLiteral);
++            const negated = bodyTokens[index + 1].output + names.join('|') + close.output;
++            return bounded(literal + '?(?:' + literal + '|' + negated + ')');
++          }
++        }
++        return { risky: false, collapse: true };
++      }
++    }
++
++    // Within one segment, revisiting a suffix is redundant: the first
++    // star can absorb everything up to the last copy of that suffix.
++    // Build paths through distinct suffixes, stopping at the first
++    // compatible junction each time. Moving a junction earlier just
++    // gives the following star more text to absorb.
++    if (branches.length <= 8 && body.length <= 512 &&
++      branches.every(branch => /^[a-zA-Z0-9_-]*\*[a-zA-Z0-9_.-]+$/.test(branch))) {
++      const parts = distinct(branches).map(branch => branch.split('*').map(escapeLiteral));
++      const star = opts.bash ? '.*?' : capturedStar;
++      const unit = opts.bash ? '.' : chars.QMARK;
++      // Use the literal fallback for an oversized expansion. Never
++      // return a partial set of paths when the budget runs out.
++      let budget = Math.min(MAX_LENGTH, body.length * 256);
++      const paths = (suffix, seen) => {
++        const choices = [star + suffix];
++        budget -= star.length + suffix.length + 5;
++        if (budget < 0) return null;
++        seen.add(suffix);
++        for (const [start, end] of parts) {
++          if (!start || seen.has(end)) continue;
++          const junction = suffix + start;
++          const step = '(?:(?!' + junction + ')' + unit + ')*' + junction;
++          budget -= step.length + 1;
++          const rest = paths(end, seen);
++          if (rest === null) return null;
++          choices.push(step + rest);
++        }
++        seen.delete(suffix);
++        return choices.length === 1 ? choices[0] : '(?:' + choices.join('|') + ')';
++      };
++      const choices = [];
++      for (const [prefix, suffix] of parts) {
++        budget -= prefix.length + 1;
++        const rest = paths(suffix, new Set());
++        if (rest === null) return { risky: true };
++        choices.push(prefix + rest);
++      }
++      return bounded(choices.join('|'));
++    }
++
++    // A directory branch forces one separator per copy. A local
++    // extension can follow each copy or precede the first directory.
++    if (branches.length === 2) {
++      const local = branches.find(branch => /^\*\.[a-zA-Z0-9_-]+$/.test(branch));
++      const path = branches.find(branch => /^[a-zA-Z0-9_-]+\/\*\.[a-zA-Z0-9_-]+$/.test(branch));
++      if (local && path) {
++        const [dir, file] = path.split('/');
++        const suffix = escapeLiteral(file.slice(1));
++        const first = capturedStar + escapeLiteral(local.slice(1));
++        const sep = bodyTokens.find(tok => tok.type === 'slash');
++        if (sep && opts.bash) {
++          const begin = dir + sep.output + (opts.dot ? '' : chars.NO_DOT);
++          const end = escapeLiteral(local.slice(1));
++          const boundary = end + begin;
++          const scan = '(?:(?!' + boundary + ').)*';
++          return bounded('.*?' + end + '|' + begin + '.*?' + suffix + '|' + scan + boundary + '.*?' + suffix);
++        }
++        if (sep && (local === file || (flags.includes('i') && local.toLowerCase() === file.toLowerCase()))) {
++          return bounded(first + '|(?:' + first + ')?(?:' + dir + sep.output + first + ')+');
++        }
++        if (sep && local.toLowerCase() !== file.toLowerCase()) {
++          const scan = '(?:(?!' + suffix + ')' + chars.QMARK + ')*';
++          const segment = '(?:' + capturedStar + suffix + '|' + scan + suffix + first + ')';
++          return bounded(first + '|(?:' + first + ')?(?:' + dir + sep.output + segment + ')+');
++        }
++      }
++    }
++
++    // A run of prefix-free literals needs no backtracking between
++    // alternatives. The wildcard absorbs the run on its own side.
++    const literals = branches.filter(branch => /^[a-zA-Z0-9_.-]+$/.test(branch));
++    const fixed = distinct(literals);
++    const wild = branches.filter(branch => branch.includes('*'));
++    if (fixed.length && wild.length &&
++      literals.length + wild.length === branches.length && unambiguous(fixed)) {
++      const disjoint = index => {
++        if (opts.bash || wild.length !== 1) return false;
++        const edge = value => value[index < 0 ? value.length - 1 : 0].toLowerCase();
++        const literal = edge(wild[0].replace('*', ''));
++        return literal !== '?' && fixed.every(branch => edge(branch) !== literal);
++      };
++      const word = '(?:' + [...new Set(fixed.map(escapeLiteral))].join('|') + ')';
++      const text = value => value.split('?').map(escapeLiteral).join(chars.QMARK);
++      if (wild.every(branch => /^\*[a-zA-Z0-9_.?-]+$/.test(branch))) {
++        const ends = wild.map(branch => (opts.bash ? '.*?' : capturedStar) + text(branch.slice(1))).join('|');
++        return bounded(word + '+|(?:' + ends + ')' + word + '*', disjoint(-1));
++      }
++      if (wild.every(branch => /^[a-zA-Z0-9_.?-]+\*$/.test(branch))) {
++        // Use the parser's dot guards and wildcard captures verbatim.
++        const tails = [];
++        bodyTokens.forEach((tok, i) => {
++          if (tok.type !== 'star') return;
++          const prev = bodyTokens[i - 1];
++          const prefix = wild[tails.length].slice(0, -1);
++          const start = prev && prev.type === 'dot' && prefix.endsWith('.')
++            ? text(prefix.slice(0, -1)) + prev.output
++            : text(prefix);
++          tails.push(start + tok.output);
++        });
++        return bounded(word + '+|' + word + '*(?:' + tails.join('|') + ')', disjoint(0));
++      }
++
++      // The first interior star can absorb everything up to the
++      // last suffix. Only literal words can occur outside that pair.
++      if (wild.length === 1 && /^[a-zA-Z0-9_-]+\*[a-zA-Z0-9_-]+$/.test(wild[0])) {
++        const [left, right] = wild[0].split('*');
++        const star = opts.bash ? '.*?' : capturedStar;
++        return bounded(word + '+|' + word + '*' + left + star + right + word + '*');
++      }
++      // Each further directory prefix consumes a mandatory separator.
++      // The preceding star absorbs any intervening literal alternatives.
++      if (!opts.bash && wild.length === 1 && /^[a-zA-Z0-9_.-]+\/\*$/.test(wild[0])) {
++        const slash = bodyTokens.find(tok => tok.type === 'slash');
++        if (slash) {
++          const dir = text(wild[0].slice(0, -2)) + (slash.output || slash.value);
++          return bounded(word + '+|' + word + '*' + dir + '(?:' + chars.STAR + dir + ')*' + capturedStar);
++        }
++      }
++    }
++    return { risky: true };
++  }
++
++  // The bash star spans separators and can absorb adjacent copies.
++  if (opts.bash && /^(?:\*+[a-zA-Z0-9_./-]+|[a-zA-Z0-9_./-]+\*+)$/.test(body)) {
++    return { risky: false, collapse: true };
++  }
++
++  // With one mandatory separator and stars on only one side, the
++  // adjacent repeats have a fixed boundary within each segment.
++  // Regex escapes for separators are emitted as text tokens.
++  const encodedSeparator = tok => tok.type === 'text' &&
++    (/^[a-zA-Z0-9_-]*\\(?:x2[fF]|u002[fF]|057)[a-zA-Z0-9_-]*$/.test(tok.output || tok.value) ||
++      (windows && /^[a-zA-Z0-9_-]*\\(?:x5[cC]|u005[cC]|134)[a-zA-Z0-9_-]*$/.test(tok.output || tok.value)));
++  const slash = bodyTokens.findIndex(tok => tok.type === 'slash' || encodedSeparator(tok));
++  const star = constants.globChars(windows).STAR;
++  const noStar = tok => tok.type !== 'star';
++  if (slash !== -1 &&
++    (bodyTokens.slice(0, slash).every(noStar) || bodyTokens.slice(slash + 1).every(noStar)) &&
++    body.indexOf('/') === body.lastIndexOf('/') && !(windows && body.includes('\\\\')) &&
++    bodyTokens.every((tok, i) => {
++      if (i === slash) return true;
++      if (encodedSeparator(tok)) return false;
++      if (tok.type === 'star') return tok.output === star || tok.output === `(${star})`;
++      return staysInSegment(tok, windows, flags);
++    })) {
++    return { risky: false };
++  }
++
++  // A leading bracket may match both separators and ordinary characters.
++  // The star absorbs same-segment repeats, so every additional iteration
++  // must start with an actual separator matched by that bracket.
++  if (bodyTokens[0].type === 'bracket' && bodyTokens.length > 1 &&
++    bodyTokens[1].type === 'star' &&
++    (bodyTokens[1].output === star || bodyTokens[1].output === '(' + star + ')') &&
++    bodyTokens.slice(2).every(tok => tok.type === 'text' && /^[a-zA-Z0-9_-]+$/.test(tok.value)) &&
++    !staysInSegment(bodyTokens[0], windows, flags)) {
++    const bracket = bodyTokens[0].output || bodyTokens[0].value;
++    if (bracket[0] === '[') {
++      const suffix = bodyTokens.slice(2).map(tok => tok.value).join('');
++      const earlier = bracket + star + suffix + '(?=' + chars.SLASH_LITERAL + ')';
++      return bounded('(?:' + earlier + ')*' + bracket + capturedStar + suffix);
++    }
++  }
++
++  if (isLeadingNegation(bodyTokens) || (slash === -1 && !body.includes('/') && !(windows && body.includes('\\\\')) &&
++    bodyTokens.every(tok => staysInSegment(tok, windows, flags)))) {
++    return { risky: false, collapse: true };
++  }
++
++  return { risky: true };
++};
++
++const isLeadingNegation = bodyTokens => {
++  if (bodyTokens.length < 3 || bodyTokens[0].type !== 'negate' || !bodyTokens[1].extglob) {
++    return false;
++  }
++
++  let depth = 0;
++
++  for (let i = 1; i < bodyTokens.length; i++) {
++    const tok = bodyTokens[i];
++
++    if (tok.type !== 'paren') continue;
++    if (tok.value === '(') depth++;
++    if (tok.value === ')') depth--;
++    if (depth === 0) {
++      // The first negation can absorb earlier copies of a literal suffix
++      // in the same segment, leaving only the last suffix to match.
++      return bodyTokens.slice(i + 1).every(part =>
++        (part.type === 'text' || part.type === 'dot') && /^[a-zA-Z0-9_.-]+$/.test(part.value));
++    }
++  }
++
++  return false;
++};
++
+ /**
+  * Parse the given input string.
+  * @param {String} input
+@@ -476,13 +1039,19 @@ const parse = (input, options) => {
+     }
+ 
+     if (extglobs.length && tok.type !== 'paren') {
+-      extglobs[extglobs.length - 1].inner += tok.value;
++      const current = extglobs[extglobs.length - 1];
++      if (!state.quotes) current.inner += tok.value;
++      // An explicit backslash escape anchors the exclusion to its
++      // suffix even inside quotes. A plain quoted star does not.
++      if (tok.escapedStar) current.needsSuffix = true;
++      if (tok.type === 'star' || tok.type === 'globstar') current.hasStar = true;
+     }
+ 
+     if (tok.value || tok.output) append(tok);
+     if (prev && prev.type === 'text' && tok.type === 'text') {
++      prev.output = (prev.output != null ? prev.output : prev.value) +
++        (tok.output != null ? tok.output : tok.value);
+       prev.value += tok.value;
+-      prev.output = (prev.output || '') + tok.value;
+       return;
+     }
+ 
+@@ -510,7 +1079,15 @@ const parse = (input, options) => {
+   const extglobClose = token => {
+     const literal = input.slice(token.startIndex, state.index + 1);
+     const body = input.slice(token.startIndex + 2, state.index);
+-    const analysis = analyzeRepeatedExtglob(body, opts);
++    let analysis = analyzeRepeatedExtglob(body, opts);
++
++    if (
++      !analysis.risky &&
++      opts.maxExtglobRecursion !== false &&
++      (token.type === 'plus' || token.type === 'star')
++    ) {
++      analysis = analyzeWildcardBody(body, tokens.slice(token.tokensIndex + 2), win32, token, opts);
++    }
+ 
+     if ((token.type === 'plus' || token.type === 'star') && analysis.risky) {
+       const safeOutput = analysis.safeOutput
+@@ -519,8 +1096,10 @@ const parse = (input, options) => {
+       const open = tokens[token.tokensIndex];
+ 
+       open.type = 'text';
++      open.repeatedWildcard = !!analysis.safeOutput;
++      open.uniqueSegment = analysis.uniqueSegment;
+       open.value = literal;
+-      open.output = safeOutput || utils.escapeRegex(literal);
++      open.output = safeOutput || escapeLiteral(literal);
+ 
+       for (let i = token.tokensIndex + 1; i < tokens.length; i++) {
+         tokens[i].value = '';
+@@ -531,11 +1110,16 @@ const parse = (input, options) => {
+       state.output = token.output + open.output;
+       state.backtrack = true;
+ 
+-      push({ type: 'paren', extglob: true, value, output: '' });
++      push({ type: 'paren', extglob: true, value, output: '', repeated: true });
+       decrement('parens');
+       return;
+     }
+ 
++    if (analysis.collapse === true && (token.type === 'plus' || token.type === 'star')) {
++      // Keep a quantifier so a following + or ? cannot repeat the group.
++      token.close = token.type === 'plus' ? '){1}' : ')?';
++    }
++
+     let output = token.close + (opts.capture ? ')' : '');
+     let rest;
+ 
+@@ -550,7 +1134,7 @@ const parse = (input, options) => {
+         output = token.close = `)$))${extglobStar}`;
+       }
+ 
+-      if (token.inner.includes('*') && (rest = remaining()) && /^\.[^\\/.]+$/.test(rest)) {
++      if ((token.hasStar || token.needsSuffix) && (rest = remaining()) && /^\.[^\\/.]+$/.test(rest)) {
+         // Any non-magical string (`.ts`) or even nested expression (`.{ts,tsx}`) can follow after the closing parenthesis.
+         // In this case, we need to parse the string and use it in the output of the original pattern.
+         // Suitable patterns: `/!(*.d).ts`, `/!(*.d).{ts,tsx}`, `**/!(*-dbg).@(js)`.
+@@ -558,7 +1142,7 @@ const parse = (input, options) => {
+         // Disabling the `fastpaths` option due to a problem with parsing strings as `.ts` in the pattern like `**/!(*.d).ts`.
+         const expression = parse(rest, { ...options, fastpaths: false }).output;
+ 
+-        output = token.close = `)${expression})${extglobStar})`;
++        output = token.close = `)${expression})${extglobStar})` + (opts.capture ? ')' : '');
+       }
+ 
+       if (token.prev.type === 'bos') {
+@@ -566,7 +1150,7 @@ const parse = (input, options) => {
+       }
+     }
+ 
+-    push({ type: 'paren', extglob: true, value, output });
++    push({ type: 'paren', extglob: true, value, output, repeated: token.type === 'plus' || token.type === 'star' });
+     decrement('parens');
+   };
+ 
+@@ -676,7 +1260,7 @@ const parse = (input, options) => {
+       }
+ 
+       if (state.brackets === 0) {
+-        push({ type: 'text', value });
++        push({ type: 'text', value, escapedStar: value.endsWith('*') });
+         continue;
+       }
+     }
+@@ -734,9 +1318,12 @@ const parse = (input, options) => {
+      */
+ 
+     if (state.quotes === 1 && value !== '"') {
+-      value = utils.escapeRegex(value);
+-      prev.value += value;
+-      append({ value });
++      // A globstar rewrite may replace the preceding token's output.
++      if (value === '/') {
++        push({ type: 'slash', value, output: SLASH_LITERAL });
++      } else {
++        push({ type: 'text', value: escapeLiteral(value) });
++      }
+       continue;
+     }
+ 
+@@ -1055,7 +1642,11 @@ const parse = (input, options) => {
+       }
+ 
+       if ((prev && (prev.type === 'bracket' || prev.type === 'paren' || prev.type === 'brace')) || state.parens > 0) {
+-        push({ type: 'plus', value });
++        // A capture wraps the quantifier. Repeating the captured group
++        // is redundant and would nest its wildcard again.
++        const redundant = opts.capture && prev && (prev.repeated ||
++          (prev.type === 'star' && prev.output === star));
++        push({ type: 'plus', value, output: redundant ? '{1}' : value });
+         continue;
+       }
+ 
+@@ -1230,7 +1821,9 @@ const parse = (input, options) => {
+     }
+ 
+     if (prev && (prev.type === 'bracket' || prev.type === 'paren') && opts.regex === true) {
+-      token.output = value;
++      // Zero or one copy of a repeated group covers the same matches
++      // as zero or more copies, without nesting its quantifiers.
++      token.output = opts.capture && prev.repeated ? '?' : value;
+       push(token);
+       continue;
+     }
