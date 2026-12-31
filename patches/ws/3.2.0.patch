@@ -1,3 +1,37 @@
+diff --git a/lib/PerMessageDeflate.js b/lib/PerMessageDeflate.js
+--- a/lib/PerMessageDeflate.js
++++ b/lib/PerMessageDeflate.js
+@@ -332,6 +332,18 @@ class PerMessageDeflate {
+       err = new Error('max payload size exceeded');
+       err.closeCode = 1009;
+-      this._inflate.reset();
++
++      //
++      // `zlib.reset()` does not stop the processing of the data that was already
++      // written, so the stream is closed instead. The callback is called here
++      // because the callback for `zlib.flush()` might not be called after
++      // `zlib.close()`.
++      //
++      this._inflate.removeListener('error', onError);
++      this._inflate.removeListener('data', onData);
++      this._inflate.on('error', () => {});
++      this._inflate.close();
++      this._inflate = null;
++      callback(err);
+     };
+ 
+     const onError = (err) => {
+@@ -360,4 +372,10 @@ class PerMessageDeflate {
+     if (fin) this._inflate.write(TRAILER);
+ 
+     this._inflate.flush(() => {
++      //
++      // The inflate stream was closed and the callback was called because the
++      // max payload length was exceeded.
++      //
++      if (err) return;
++
+       cleanup();
 diff --git a/lib/Receiver.js b/lib/Receiver.js
 --- a/lib/Receiver.js
 +++ b/lib/Receiver.js
