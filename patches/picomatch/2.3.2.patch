@@ -1,8 +1,8 @@
 diff --git a/lib/parse.js b/lib/parse.js
-index caa2b86aa5a567df33cef4bda3c7a97794f439f8..a578409e42937a45c28e89b728c24375144e6670 100644
+index caa2b86aa5a567df33cef4bda3c7a97794f439f8..5c62f023f4e858f6f087917645f20c6d1f49e226 100644
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -316,6 +316,553 @@ const analyzeRepeatedExtglob = (body, options) => {
+@@ -316,6 +316,569 @@ const analyzeRepeatedExtglob = (body, options) => {
    return { risky: false };
  };
  
@@ -340,6 +340,22 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..a578409e42937a45c28e89b728c24375
 +      const excluded = negative.slice(2, -1).toLowerCase().split('|');
 +      if (branches.every(branch => branch === negative || (/^[a-zA-Z0-9_.-]+$/.test(branch) &&
 +        excluded.every(word => !word.startsWith(branch.toLowerCase()) && !branch.toLowerCase().startsWith(word))))) {
++        // A final Bash negation can cross separators, while the
++        // earlier segment negation can consume line breaks. Only
++        // the globstar can consume a separator, so keep its dot
++        // guard there. At the start both alternatives must fail
++        // to reject the input: an exact exclusion or an excluded
++        // prefix at a guarded leading dot.
++        const last = bodyTokens[bodyTokens.length - 1];
++        if (opts.bash && last.type === 'paren' && last.output.startsWith(')$))') &&
++          branches.indexOf(negative) < branches.length - 1) {
++          const names = '(?:' + negative.slice(2, -1).split('|').map(escapeLiteral).join('|') + ')';
++          const dot = opts.dot ? chars.DOTS_SLASH : chars.DOT_LITERAL;
++          const start = '(?!' + names + '$)(?!(?=^' + dot + ')' + names + ')';
++          const unit = '(?:' + chars.QMARK + '|' + chars.SLASH_LITERAL + '(?!' + dot + '))';
++          return bounded(start + unit + '*?');
++        }
++
 +        // A Bash globstar may stop at an initial dot. One literal
 +        // prefix gets past that guard, then the negation can take over.
 +        if (opts.bash && branches.some(branch => branch.startsWith('.'))) {
@@ -556,18 +572,16 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..a578409e42937a45c28e89b728c24375
  /**
   * Parse the given input string.
   * @param {String} input
-@@ -476,13 +1023,21 @@ const parse = (input, options) => {
+@@ -476,13 +1039,19 @@ const parse = (input, options) => {
      }
  
      if (extglobs.length && tok.type !== 'paren') {
 -      extglobs[extglobs.length - 1].inner += tok.value;
 +      const current = extglobs[extglobs.length - 1];
-+      // Quoted text used to bypass this bookkeeping. An escaped star
-+      // outside quotes still anchors the exclusion to its suffix.
-+      if (!state.quotes) {
-+        current.inner += tok.value;
-+        if (tok.type === 'text' && tok.value.includes('*')) current.needsSuffix = true;
-+      }
++      if (!state.quotes) current.inner += tok.value;
++      // An explicit backslash escape anchors the exclusion to its
++      // suffix even inside quotes. A plain quoted star does not.
++      if (tok.escapedStar) current.needsSuffix = true;
 +      if (tok.type === 'star' || tok.type === 'globstar') current.hasStar = true;
      }
  
@@ -580,7 +594,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..a578409e42937a45c28e89b728c24375
        return;
      }
  
-@@ -510,7 +1065,15 @@ const parse = (input, options) => {
+@@ -510,7 +1079,15 @@ const parse = (input, options) => {
    const extglobClose = token => {
      const literal = input.slice(token.startIndex, state.index + 1);
      const body = input.slice(token.startIndex + 2, state.index);
@@ -597,7 +611,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..a578409e42937a45c28e89b728c24375
  
      if ((token.type === 'plus' || token.type === 'star') && analysis.risky) {
        const safeOutput = analysis.safeOutput
-@@ -519,8 +1082,10 @@ const parse = (input, options) => {
+@@ -519,8 +1096,10 @@ const parse = (input, options) => {
        const open = tokens[token.tokensIndex];
  
        open.type = 'text';
@@ -609,7 +623,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..a578409e42937a45c28e89b728c24375
  
        for (let i = token.tokensIndex + 1; i < tokens.length; i++) {
          tokens[i].value = '';
-@@ -531,11 +1096,16 @@ const parse = (input, options) => {
+@@ -531,11 +1110,16 @@ const parse = (input, options) => {
        state.output = token.output + open.output;
        state.backtrack = true;
  
@@ -627,7 +641,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..a578409e42937a45c28e89b728c24375
      let output = token.close + (opts.capture ? ')' : '');
      let rest;
  
-@@ -550,7 +1120,7 @@ const parse = (input, options) => {
+@@ -550,7 +1134,7 @@ const parse = (input, options) => {
          output = token.close = `)$))${extglobStar}`;
        }
  
@@ -636,7 +650,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..a578409e42937a45c28e89b728c24375
          // Any non-magical string (`.ts`) or even nested expression (`.{ts,tsx}`) can follow after the closing parenthesis.
          // In this case, we need to parse the string and use it in the output of the original pattern.
          // Suitable patterns: `/!(*.d).ts`, `/!(*.d).{ts,tsx}`, `**/!(*-dbg).@(js)`.
-@@ -558,7 +1128,7 @@ const parse = (input, options) => {
+@@ -558,7 +1142,7 @@ const parse = (input, options) => {
          // Disabling the `fastpaths` option due to a problem with parsing strings as `.ts` in the pattern like `**/!(*.d).ts`.
          const expression = parse(rest, { ...options, fastpaths: false }).output;
  
@@ -645,7 +659,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..a578409e42937a45c28e89b728c24375
        }
  
        if (token.prev.type === 'bos') {
-@@ -566,7 +1136,7 @@ const parse = (input, options) => {
+@@ -566,7 +1150,7 @@ const parse = (input, options) => {
        }
      }
  
@@ -654,7 +668,16 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..a578409e42937a45c28e89b728c24375
      decrement('parens');
    };
  
-@@ -734,9 +1304,12 @@ const parse = (input, options) => {
+@@ -676,7 +1260,7 @@ const parse = (input, options) => {
+       }
+ 
+       if (state.brackets === 0) {
+-        push({ type: 'text', value });
++        push({ type: 'text', value, escapedStar: value.endsWith('*') });
+         continue;
+       }
+     }
+@@ -734,9 +1318,12 @@ const parse = (input, options) => {
       */
  
      if (state.quotes === 1 && value !== '"') {
@@ -670,7 +693,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..a578409e42937a45c28e89b728c24375
        continue;
      }
  
-@@ -1055,7 +1628,11 @@ const parse = (input, options) => {
+@@ -1055,7 +1642,11 @@ const parse = (input, options) => {
        }
  
        if ((prev && (prev.type === 'bracket' || prev.type === 'paren' || prev.type === 'brace')) || state.parens > 0) {
@@ -683,7 +706,7 @@ index caa2b86aa5a567df33cef4bda3c7a97794f439f8..a578409e42937a45c28e89b728c24375
          continue;
        }
  
-@@ -1230,7 +1807,9 @@ const parse = (input, options) => {
+@@ -1230,7 +1821,9 @@ const parse = (input, options) => {
      }
  
      if (prev && (prev.type === 'bracket' || prev.type === 'paren') && opts.regex === true) {
