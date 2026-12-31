@@ -34,23 +34,112 @@ index 55f77c5..2431346 100644
                  windowsPathsNoEscape: false,
              });
              const children = globParts[globParts.length - 1] === '**';
+diff --git a/dist/commonjs/processor.js b/dist/commonjs/processor.js
+index 14224ff..9276e5a 100644
+--- a/dist/commonjs/processor.js
++++ b/dist/commonjs/processor.js
+@@ -205,7 +205,14 @@ class Processor {
+         this.dot = !!opts.dot;
+         this.hasWalkedCache = hasWalkedCache;
+     }
+-    processPatterns(target, patterns) {
++    // `childrenIgnored` is the test for a directory that the walk must
++    // not go into. The caller has tested `target`. A pattern can go to
++    // other directories from there, by its root or its literal
++    // portions, so those are tested here.
++    processPatterns(target, patterns, childrenIgnored) {
++        // `.`, `..` and the empty portion do not name a child
++        const isChild = (p) => p !== '' && p !== '.' && p !== '..';
++        const blocked = (t) => t !== target && !!childrenIgnored?.(t);
+         this.patterns = patterns;
+         for (let pattern of patterns) {
+             let t = target;
+@@ -231,13 +238,20 @@ class Processor {
+             let p;
+             let rest;
+             let changed = false;
++            let skip = false;
+             while (typeof (p = pattern.pattern()) === 'string' &&
+                 (rest = pattern.rest())) {
++                if (isChild(p) && blocked(t)) {
++                    skip = true;
++                    break;
++                }
+                 const c = t.resolve(p);
+                 t = c;
+                 pattern = rest;
+                 changed = true;
+             }
++            if (skip)
++                continue;
+             p = pattern.pattern();
+             rest = pattern.rest();
+             if (changed) {
+@@ -252,6 +266,8 @@ class Processor {
+                 // must not be final entry, otherwise we would have
+                 // concatenated it earlier.
+                 const ifDir = p === '..' || p === '' || p === '.';
++                if (!ifDir && blocked(t))
++                    continue;
+                 this.matches.add(t.resolve(p), absolute, ifDir);
+                 continue;
+             }
+@@ -262,9 +278,11 @@ class Processor {
+                 // globstar match, because a globstar does not walk a symlink
+                 // with the same pattern. So the globstar starts here, and it
+                 // follows this one symlink.
+-                if (!t.isSymbolicLink() ||
+-                    this.follow ||
+-                    pattern.checkFollowGlobstar()) {
++                const noWalk = blocked(t);
++                if (!noWalk &&
++                    (!t.isSymbolicLink() ||
++                        this.follow ||
++                        pattern.checkFollowGlobstar())) {
+                     this.subwalks.add(t, pattern);
+                 }
+                 const rp = rest?.pattern();
+@@ -282,14 +300,16 @@ class Processor {
+                         const tp = t.parent || t;
+                         if (!rrest)
+                             this.matches.add(tp, absolute, true);
+-                        else if (!this.hasWalkedCache.hasWalked(tp, rrest)) {
++                        else if (!blocked(tp) &&
++                            !this.hasWalkedCache.hasWalked(tp, rrest)) {
+                             this.subwalks.add(tp, rrest);
+                         }
+                     }
+                 }
+             }
+             else if (typeof p === 'object') {
+-                this.subwalks.add(t, pattern);
++                if (!blocked(t))
++                    this.subwalks.add(t, pattern);
+             }
+         }
+         return this;
 diff --git a/dist/commonjs/walker.js b/dist/commonjs/walker.js
-index 40e461d..3eaf86c 100644
+index 40e461d..706e802 100644
 --- a/dist/commonjs/walker.js
 +++ b/dist/commonjs/walker.js
-@@ -2,4 +2,5 @@
+@@ -1,6 +1,7 @@
+ "use strict";
  Object.defineProperty(exports, "__esModule", { value: true });
  exports.GlobWalker = void 0;
 +const minimatch_1 = require("minimatch");
  const path_scurry_1 = require("path-scurry");
  const ignore_js_1 = require("./ignore.js");
-@@ -69,4 +70,5 @@ class GlobWalker {
+ const processor_js_1 = require("./processor.js");
+@@ -68,6 +69,7 @@ class GlobWalker {
+     // its name and type, with no Path object
      #strings;
      #ignore;
 +    #literalIgnore;
      // The ignore object, if the walk can test a directory entry with
      // Ignore#ignoredPath(), with no Path object.
-@@ -153,8 +155,10 @@ class GlobWalker {
+     #ignoreStrings;
+@@ -152,10 +154,12 @@ class GlobWalker {
+         const ignore = this.#ignoreStrings;
          return ignore ?
              ignore.ignoredPath(ignore.relative.length ? this.#relative(path) : '', ignore.absolute.length ? path.fullpath() : '')
 -            : !!this.#ignore?.ignored?.(path);
@@ -63,7 +152,9 @@ index 40e461d..3eaf86c 100644
 +            !!this.#literalIgnore?.childrenIgnored(path);
      }
      // do the requisite realpath/stat checking, and return the path
-@@ -238,6 +242,20 @@ class GlobWalker {
+     // to add or undefined to filter it out.
+@@ -237,8 +241,22 @@ class GlobWalker {
+         }
          // we know we have an ignore if this is false, but TS doesn't
          if (!this.includeChildMatches && this.#ignore?.add) {
 -            const ign = `${e.relativePosix()}/**`;
@@ -86,6 +177,16 @@ index 40e461d..3eaf86c 100644
 +            }
          }
          const abs = this.opts.absolute === undefined ? absolute : this.opts.absolute;
+         const mark = this.opts.mark && e.isDirectory() ? this.#sep : '';
+@@ -455,7 +473,7 @@ class GlobWalker {
+             this.#read(target, patterns, processor, sync);
+             return true;
+         }
+-        processor.processPatterns(target, patterns);
++        processor.processPatterns(target, patterns, p => this.#childrenIgnored(p));
+         this.#matchAll(processor, sync, matched ? target : undefined);
+         const { targets, patterns: subs } = processor.subwalks;
+         for (let i = 0; i < targets.length; i++) {
 diff --git a/dist/esm/ignore.js b/dist/esm/ignore.js
 index 841e3b4..2c52037 100644
 --- a/dist/esm/ignore.js
@@ -122,21 +223,109 @@ index 841e3b4..2c52037 100644
                  windowsPathsNoEscape: false,
              });
              const children = globParts[globParts.length - 1] === '**';
+diff --git a/dist/esm/processor.js b/dist/esm/processor.js
+index 88c50c5..b31d73e 100644
+--- a/dist/esm/processor.js
++++ b/dist/esm/processor.js
+@@ -199,7 +199,14 @@ export class Processor {
+         this.dot = !!opts.dot;
+         this.hasWalkedCache = hasWalkedCache;
+     }
+-    processPatterns(target, patterns) {
++    // `childrenIgnored` is the test for a directory that the walk must
++    // not go into. The caller has tested `target`. A pattern can go to
++    // other directories from there, by its root or its literal
++    // portions, so those are tested here.
++    processPatterns(target, patterns, childrenIgnored) {
++        // `.`, `..` and the empty portion do not name a child
++        const isChild = (p) => p !== '' && p !== '.' && p !== '..';
++        const blocked = (t) => t !== target && !!childrenIgnored?.(t);
+         this.patterns = patterns;
+         for (let pattern of patterns) {
+             let t = target;
+@@ -225,13 +232,20 @@ export class Processor {
+             let p;
+             let rest;
+             let changed = false;
++            let skip = false;
+             while (typeof (p = pattern.pattern()) === 'string' &&
+                 (rest = pattern.rest())) {
++                if (isChild(p) && blocked(t)) {
++                    skip = true;
++                    break;
++                }
+                 const c = t.resolve(p);
+                 t = c;
+                 pattern = rest;
+                 changed = true;
+             }
++            if (skip)
++                continue;
+             p = pattern.pattern();
+             rest = pattern.rest();
+             if (changed) {
+@@ -246,6 +260,8 @@ export class Processor {
+                 // must not be final entry, otherwise we would have
+                 // concatenated it earlier.
+                 const ifDir = p === '..' || p === '' || p === '.';
++                if (!ifDir && blocked(t))
++                    continue;
+                 this.matches.add(t.resolve(p), absolute, ifDir);
+                 continue;
+             }
+@@ -256,9 +272,11 @@ export class Processor {
+                 // globstar match, because a globstar does not walk a symlink
+                 // with the same pattern. So the globstar starts here, and it
+                 // follows this one symlink.
+-                if (!t.isSymbolicLink() ||
+-                    this.follow ||
+-                    pattern.checkFollowGlobstar()) {
++                const noWalk = blocked(t);
++                if (!noWalk &&
++                    (!t.isSymbolicLink() ||
++                        this.follow ||
++                        pattern.checkFollowGlobstar())) {
+                     this.subwalks.add(t, pattern);
+                 }
+                 const rp = rest?.pattern();
+@@ -276,14 +294,16 @@ export class Processor {
+                         const tp = t.parent || t;
+                         if (!rrest)
+                             this.matches.add(tp, absolute, true);
+-                        else if (!this.hasWalkedCache.hasWalked(tp, rrest)) {
++                        else if (!blocked(tp) &&
++                            !this.hasWalkedCache.hasWalked(tp, rrest)) {
+                             this.subwalks.add(tp, rrest);
+                         }
+                     }
+                 }
+             }
+             else if (typeof p === 'object') {
+-                this.subwalks.add(t, pattern);
++                if (!blocked(t))
++                    this.subwalks.add(t, pattern);
+             }
+         }
+         return this;
 diff --git a/dist/esm/walker.js b/dist/esm/walker.js
-index cac6607..17ef010 100644
+index cac6607..7053063 100644
 --- a/dist/esm/walker.js
 +++ b/dist/esm/walker.js
-@@ -1,2 +1,3 @@
+@@ -1,3 +1,4 @@
 +import { escape } from 'minimatch';
  import { ITERATE_BUFFER } from 'path-scurry';
  import { Ignore } from './ignore.js';
-@@ -66,4 +67,5 @@ export class GlobWalker {
+ import { HasWalkedCache, MatchRecord, Processor } from './processor.js';
+@@ -65,6 +66,7 @@ export class GlobWalker {
+     // its name and type, with no Path object
      #strings;
      #ignore;
 +    #literalIgnore;
      // The ignore object, if the walk can test a directory entry with
      // Ignore#ignoredPath(), with no Path object.
-@@ -150,8 +152,10 @@ export class GlobWalker {
+     #ignoreStrings;
+@@ -149,10 +151,12 @@ export class GlobWalker {
+         const ignore = this.#ignoreStrings;
          return ignore ?
              ignore.ignoredPath(ignore.relative.length ? this.#relative(path) : '', ignore.absolute.length ? path.fullpath() : '')
 -            : !!this.#ignore?.ignored?.(path);
@@ -149,7 +338,9 @@ index cac6607..17ef010 100644
 +            !!this.#literalIgnore?.childrenIgnored(path);
      }
      // do the requisite realpath/stat checking, and return the path
-@@ -235,6 +239,20 @@ export class GlobWalker {
+     // to add or undefined to filter it out.
+@@ -234,8 +238,22 @@ export class GlobWalker {
+         }
          // we know we have an ignore if this is false, but TS doesn't
          if (!this.includeChildMatches && this.#ignore?.add) {
 -            const ign = `${e.relativePosix()}/**`;
@@ -172,6 +363,16 @@ index cac6607..17ef010 100644
 +            }
          }
          const abs = this.opts.absolute === undefined ? absolute : this.opts.absolute;
+         const mark = this.opts.mark && e.isDirectory() ? this.#sep : '';
+@@ -452,7 +470,7 @@ export class GlobWalker {
+             this.#read(target, patterns, processor, sync);
+             return true;
+         }
+-        processor.processPatterns(target, patterns);
++        processor.processPatterns(target, patterns, p => this.#childrenIgnored(p));
+         this.#matchAll(processor, sync, matched ? target : undefined);
+         const { targets, patterns: subs } = processor.subwalks;
+         for (let i = 0; i < targets.length; i++) {
 diff --git a/package.json b/package.json
 index aacfaa1..d183b0f 100644
 --- a/package.json
@@ -251,19 +452,118 @@ index e026ce8..7c026e5 100644
          windowsPathsNoEscape: false,
        })
        const children = globParts[globParts.length - 1] === '**'
+diff --git a/src/processor.ts b/src/processor.ts
+index 042baa3..46036cc 100644
+--- a/src/processor.ts
++++ b/src/processor.ts
+@@ -218,7 +218,18 @@ export class Processor {
+     this.hasWalkedCache = hasWalkedCache
+   }
+ 
+-  processPatterns(target: Path, patterns: Pattern[]) {
++  // `childrenIgnored` is the test for a directory that the walk must
++  // not go into. The caller has tested `target`. A pattern can go to
++  // other directories from there, by its root or its literal
++  // portions, so those are tested here.
++  processPatterns(
++    target: Path,
++    patterns: Pattern[],
++    childrenIgnored?: (p: Path) => boolean,
++  ) {
++    // `.`, `..` and the empty portion do not name a child
++    const isChild = (p: string) => p !== '' && p !== '.' && p !== '..'
++    const blocked = (t: Path) => t !== target && !!childrenIgnored?.(t)
+     this.patterns = patterns
+     for (let pattern of patterns) {
+       let t = target
+@@ -248,15 +259,21 @@ export class Processor {
+       let p: MMPattern
+       let rest: Pattern | null
+       let changed = false
++      let skip = false
+       while (
+         typeof (p = pattern.pattern()) === 'string' &&
+         (rest = pattern.rest())
+       ) {
++        if (isChild(p) && blocked(t)) {
++          skip = true
++          break
++        }
+         const c = t.resolve(p)
+         t = c
+         pattern = rest
+         changed = true
+       }
++      if (skip) continue
+       p = pattern.pattern()
+       rest = pattern.rest()
+       if (changed) {
+@@ -271,6 +288,7 @@ export class Processor {
+         // must not be final entry, otherwise we would have
+         // concatenated it earlier.
+         const ifDir = p === '..' || p === '' || p === '.'
++        if (!ifDir && blocked(t)) continue
+         this.matches.add(t.resolve(p), absolute, ifDir)
+         continue
+       } else if (p === GLOBSTAR) {
+@@ -280,10 +298,12 @@ export class Processor {
+         // globstar match, because a globstar does not walk a symlink
+         // with the same pattern. So the globstar starts here, and it
+         // follows this one symlink.
++        const noWalk = blocked(t)
+         if (
+-          !t.isSymbolicLink() ||
+-          this.follow ||
+-          pattern.checkFollowGlobstar()
++          !noWalk &&
++          (!t.isSymbolicLink() ||
++            this.follow ||
++            pattern.checkFollowGlobstar())
+         ) {
+           this.subwalks.add(t, pattern)
+         }
+@@ -300,13 +320,16 @@ export class Processor {
+             // ubq: not measured: **/.. at the fs root
+             const tp = t.parent || t
+             if (!rrest) this.matches.add(tp, absolute, true)
+-            else if (!this.hasWalkedCache.hasWalked(tp, rrest)) {
++            else if (
++              !blocked(tp) &&
++              !this.hasWalkedCache.hasWalked(tp, rrest)
++            ) {
+               this.subwalks.add(tp, rrest)
+             }
+           }
+         }
+       } else if (typeof p === 'object') {
+-        this.subwalks.add(t, pattern)
++        if (!blocked(t)) this.subwalks.add(t, pattern)
+       }
+     }
+ 
 diff --git a/src/walker.ts b/src/walker.ts
-index 8b7e1a4..27a63fa 100644
+index 8b7e1a4..a5cc0e9 100644
 --- a/src/walker.ts
 +++ b/src/walker.ts
-@@ -7,2 +7,3 @@
+@@ -5,6 +5,7 @@
+  * @module
+  */
  import type { Form } from 'minimatch'
 +import { escape } from 'minimatch'
  import type { DirEntries, Path } from 'path-scurry'
-@@ -148,2 +149,3 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
+ import { ITERATE_BUFFER } from 'path-scurry'
+ import type { IgnoreLike } from './ignore.js'
+@@ -146,6 +147,7 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
+   // its name and type, with no Path object
+   #strings: boolean
    #ignore?: IgnoreLike
 +  #literalIgnore?: Ignore
    // The ignore object, if the walk can test a directory entry with
-@@ -245,6 +247,10 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
+   // Ignore#ignoredPath(), with no Path object.
+   #ignoreStrings?: Ignore
+@@ -243,10 +245,14 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
+           ignore.relative.length ? this.#relative(path) : '',
+           ignore.absolute.length ? path.fullpath() : '',
          )
 -      : !!this.#ignore?.ignored?.(path)
 +      : !!this.#ignore?.ignored?.(path) ||
@@ -276,7 +576,11 @@ index 8b7e1a4..27a63fa 100644
 +      !!this.#literalIgnore?.childrenIgnored(path)
 +    )
    }
-@@ -332,4 +338,21 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
+ 
+   // do the requisite realpath/stat checking, and return the path
+@@ -330,8 +336,25 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
+     }
+     // we know we have an ignore if this is false, but TS doesn't
      if (!this.includeChildMatches && this.#ignore?.add) {
 -      const ign = `${e.relativePosix()}/**`
 -      this.#ignore.add(ign)
@@ -300,6 +604,19 @@ index 8b7e1a4..27a63fa 100644
 +        this.#ignore.add(`${pattern}/**`)
 +      }
      }
+     const abs =
+       this.opts.absolute === undefined ? absolute : this.opts.absolute
+@@ -567,7 +590,9 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
+       this.#read(target, patterns, processor, sync)
+       return true
+     }
+-    processor.processPatterns(target, patterns)
++    processor.processPatterns(target, patterns, p =>
++      this.#childrenIgnored(p),
++    )
+     this.#matchAll(processor, sync, matched ? target : undefined)
+     const { targets, patterns: subs } = processor.subwalks
+     for (let i = 0; i < targets.length; i++) {
 diff --git a/dist/commonjs/index.min.js b/dist/commonjs/index.min.js
 deleted file mode 100644
 diff --git a/dist/commonjs/index.min.js.map b/dist/commonjs/index.min.js.map

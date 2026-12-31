@@ -1,0 +1,340 @@
+diff --git a/dist/commonjs/processor.js b/dist/commonjs/processor.js
+index dc478dd..ec46dfe 100644
+--- a/dist/commonjs/processor.js
++++ b/dist/commonjs/processor.js
+@@ -205,7 +205,14 @@ class Processor {
+         this.dot = !!opts.dot;
+         this.hasWalkedCache = hasWalkedCache;
+     }
+-    processPatterns(target, patterns) {
++    // `childrenIgnored` is the test for a directory that the walk must
++    // not go into. The caller has tested `target`. A pattern can go to
++    // other directories from there, by its root or its literal
++    // portions, so those are tested here.
++    processPatterns(target, patterns, childrenIgnored) {
++        // `.`, `..` and the empty portion do not name a child
++        const isChild = (p) => p !== '' && p !== '.' && p !== '..';
++        const blocked = (t) => t !== target && !!childrenIgnored?.(t);
+         this.patterns = patterns;
+         for (let pattern of patterns) {
+             let t = target;
+@@ -231,13 +238,20 @@ class Processor {
+             let p;
+             let rest;
+             let changed = false;
++            let skip = false;
+             while (typeof (p = pattern.pattern()) === 'string' &&
+                 (rest = pattern.rest())) {
++                if (isChild(p) && blocked(t)) {
++                    skip = true;
++                    break;
++                }
+                 const c = t.resolve(p);
+                 t = c;
+                 pattern = rest;
+                 changed = true;
+             }
++            if (skip)
++                continue;
+             p = pattern.pattern();
+             rest = pattern.rest();
+             if (changed) {
+@@ -252,6 +266,8 @@ class Processor {
+                 // must not be final entry, otherwise we would have
+                 // concatenated it earlier.
+                 const ifDir = p === '..' || p === '' || p === '.';
++                if (!ifDir && blocked(t))
++                    continue;
+                 this.matches.add(t.resolve(p), absolute, ifDir);
+                 continue;
+             }
+@@ -262,9 +278,11 @@ class Processor {
+                 // globstar match, because a globstar does not walk a symlink
+                 // with the same pattern. So the globstar starts here, and it
+                 // follows this one symlink.
+-                if (!t.isSymbolicLink() ||
+-                    this.follow ||
+-                    pattern.checkFollowGlobstar()) {
++                const noWalk = blocked(t);
++                if (!noWalk &&
++                    (!t.isSymbolicLink() ||
++                        this.follow ||
++                        pattern.checkFollowGlobstar())) {
+                     this.subwalks.add(t, pattern);
+                 }
+                 const rp = rest?.pattern();
+@@ -282,14 +300,16 @@ class Processor {
+                         const tp = t.parent || t;
+                         if (!rrest)
+                             this.matches.add(tp, absolute, true);
+-                        else if (!this.hasWalkedCache.hasWalked(tp, rrest)) {
++                        else if (!blocked(tp) &&
++                            !this.hasWalkedCache.hasWalked(tp, rrest)) {
+                             this.subwalks.add(tp, rrest);
+                         }
+                     }
+                 }
+             }
+             else if (typeof p === 'object') {
+-                this.subwalks.add(t, pattern);
++                if (!blocked(t))
++                    this.subwalks.add(t, pattern);
+             }
+         }
+         return this;
+diff --git a/dist/commonjs/walker.js b/dist/commonjs/walker.js
+index 868f8c6..995ccba 100644
+--- a/dist/commonjs/walker.js
++++ b/dist/commonjs/walker.js
+@@ -466,7 +466,7 @@ class GlobWalker {
+             this.#read(target, patterns, processor, sync);
+             return true;
+         }
+-        processor.processPatterns(target, patterns);
++        processor.processPatterns(target, patterns, p => this.#childrenIgnored(p));
+         this.#matchAll(processor, sync, matched ? target : undefined);
+         const { targets, patterns: subs } = processor.subwalks;
+         for (let i = 0; i < targets.length; i++) {
+diff --git a/dist/esm/processor.js b/dist/esm/processor.js
+index f57802e..559f263 100644
+--- a/dist/esm/processor.js
++++ b/dist/esm/processor.js
+@@ -199,7 +199,14 @@ export class Processor {
+         this.dot = !!opts.dot;
+         this.hasWalkedCache = hasWalkedCache;
+     }
+-    processPatterns(target, patterns) {
++    // `childrenIgnored` is the test for a directory that the walk must
++    // not go into. The caller has tested `target`. A pattern can go to
++    // other directories from there, by its root or its literal
++    // portions, so those are tested here.
++    processPatterns(target, patterns, childrenIgnored) {
++        // `.`, `..` and the empty portion do not name a child
++        const isChild = (p) => p !== '' && p !== '.' && p !== '..';
++        const blocked = (t) => t !== target && !!childrenIgnored?.(t);
+         this.patterns = patterns;
+         for (let pattern of patterns) {
+             let t = target;
+@@ -225,13 +232,20 @@ export class Processor {
+             let p;
+             let rest;
+             let changed = false;
++            let skip = false;
+             while (typeof (p = pattern.pattern()) === 'string' &&
+                 (rest = pattern.rest())) {
++                if (isChild(p) && blocked(t)) {
++                    skip = true;
++                    break;
++                }
+                 const c = t.resolve(p);
+                 t = c;
+                 pattern = rest;
+                 changed = true;
+             }
++            if (skip)
++                continue;
+             p = pattern.pattern();
+             rest = pattern.rest();
+             if (changed) {
+@@ -246,6 +260,8 @@ export class Processor {
+                 // must not be final entry, otherwise we would have
+                 // concatenated it earlier.
+                 const ifDir = p === '..' || p === '' || p === '.';
++                if (!ifDir && blocked(t))
++                    continue;
+                 this.matches.add(t.resolve(p), absolute, ifDir);
+                 continue;
+             }
+@@ -256,9 +272,11 @@ export class Processor {
+                 // globstar match, because a globstar does not walk a symlink
+                 // with the same pattern. So the globstar starts here, and it
+                 // follows this one symlink.
+-                if (!t.isSymbolicLink() ||
+-                    this.follow ||
+-                    pattern.checkFollowGlobstar()) {
++                const noWalk = blocked(t);
++                if (!noWalk &&
++                    (!t.isSymbolicLink() ||
++                        this.follow ||
++                        pattern.checkFollowGlobstar())) {
+                     this.subwalks.add(t, pattern);
+                 }
+                 const rp = rest?.pattern();
+@@ -276,14 +294,16 @@ export class Processor {
+                         const tp = t.parent || t;
+                         if (!rrest)
+                             this.matches.add(tp, absolute, true);
+-                        else if (!this.hasWalkedCache.hasWalked(tp, rrest)) {
++                        else if (!blocked(tp) &&
++                            !this.hasWalkedCache.hasWalked(tp, rrest)) {
+                             this.subwalks.add(tp, rrest);
+                         }
+                     }
+                 }
+             }
+             else if (typeof p === 'object') {
+-                this.subwalks.add(t, pattern);
++                if (!blocked(t))
++                    this.subwalks.add(t, pattern);
+             }
+         }
+         return this;
+diff --git a/dist/esm/walker.js b/dist/esm/walker.js
+index f7e5d05..b216b4f 100644
+--- a/dist/esm/walker.js
++++ b/dist/esm/walker.js
+@@ -463,7 +463,7 @@ export class GlobWalker {
+             this.#read(target, patterns, processor, sync);
+             return true;
+         }
+-        processor.processPatterns(target, patterns);
++        processor.processPatterns(target, patterns, p => this.#childrenIgnored(p));
+         this.#matchAll(processor, sync, matched ? target : undefined);
+         const { targets, patterns: subs } = processor.subwalks;
+         for (let i = 0; i < targets.length; i++) {
+diff --git a/package.json b/package.json
+index 6208b5a..ddaa471 100644
+--- a/package.json
++++ b/package.json
+@@ -15,8 +15,8 @@
+       ".": "./raw"
+     }
+   },
+-  "main": "./dist/commonjs/index.min.js",
+-  "module": "./dist/esm/index.min.js",
++  "main": "./dist/commonjs/index.js",
++  "module": "./dist/esm/index.js",
+   "types": "./dist/commonjs/index.d.ts",
+   "exports": {
+     "./package.json": "./package.json",
+@@ -37,15 +37,15 @@
+     ".": {
+       "module-sync": {
+         "types": "./dist/esm/index.d.ts",
+-        "default": "./dist/esm/index.min.js"
++        "default": "./dist/esm/index.js"
+       },
+       "import": {
+         "types": "./dist/esm/index.d.ts",
+-        "default": "./dist/esm/index.min.js"
++        "default": "./dist/esm/index.js"
+       },
+       "require": {
+         "types": "./dist/commonjs/index.d.ts",
+-        "default": "./dist/commonjs/index.min.js"
++        "default": "./dist/commonjs/index.js"
+       }
+     }
+   },
+diff --git a/src/processor.ts b/src/processor.ts
+index e5f220b..a52ee26 100644
+--- a/src/processor.ts
++++ b/src/processor.ts
+@@ -218,7 +218,18 @@ export class Processor {
+     this.hasWalkedCache = hasWalkedCache
+   }
+ 
+-  processPatterns(target: Path, patterns: Pattern[]) {
++  // `childrenIgnored` is the test for a directory that the walk must
++  // not go into. The caller has tested `target`. A pattern can go to
++  // other directories from there, by its root or its literal
++  // portions, so those are tested here.
++  processPatterns(
++    target: Path,
++    patterns: Pattern[],
++    childrenIgnored?: (p: Path) => boolean,
++  ) {
++    // `.`, `..` and the empty portion do not name a child
++    const isChild = (p: string) => p !== '' && p !== '.' && p !== '..'
++    const blocked = (t: Path) => t !== target && !!childrenIgnored?.(t)
+     this.patterns = patterns
+     for (let pattern of patterns) {
+       let t = target
+@@ -248,15 +259,21 @@ export class Processor {
+       let p: MMPattern
+       let rest: Pattern | null
+       let changed = false
++      let skip = false
+       while (
+         typeof (p = pattern.pattern()) === 'string' &&
+         (rest = pattern.rest())
+       ) {
++        if (isChild(p) && blocked(t)) {
++          skip = true
++          break
++        }
+         const c = t.resolve(p)
+         t = c
+         pattern = rest
+         changed = true
+       }
++      if (skip) continue
+       p = pattern.pattern()
+       rest = pattern.rest()
+       if (changed) {
+@@ -271,6 +288,7 @@ export class Processor {
+         // must not be final entry, otherwise we would have
+         // concatenated it earlier.
+         const ifDir = p === '..' || p === '' || p === '.'
++        if (!ifDir && blocked(t)) continue
+         this.matches.add(t.resolve(p), absolute, ifDir)
+         continue
+       } else if (p === GLOBSTAR) {
+@@ -280,10 +298,12 @@ export class Processor {
+         // globstar match, because a globstar does not walk a symlink
+         // with the same pattern. So the globstar starts here, and it
+         // follows this one symlink.
++        const noWalk = blocked(t)
+         if (
+-          !t.isSymbolicLink() ||
+-          this.follow ||
+-          pattern.checkFollowGlobstar()
++          !noWalk &&
++          (!t.isSymbolicLink() ||
++            this.follow ||
++            pattern.checkFollowGlobstar())
+         ) {
+           this.subwalks.add(t, pattern)
+         }
+@@ -300,13 +320,16 @@ export class Processor {
+             // ubq: not measured: **/.. at the fs root
+             const tp = t.parent || t
+             if (!rrest) this.matches.add(tp, absolute, true)
+-            else if (!this.hasWalkedCache.hasWalked(tp, rrest)) {
++            else if (
++              !blocked(tp) &&
++              !this.hasWalkedCache.hasWalked(tp, rrest)
++            ) {
+               this.subwalks.add(tp, rrest)
+             }
+           }
+         }
+       } else if (typeof p === 'object') {
+-        this.subwalks.add(t, pattern)
++        if (!blocked(t)) this.subwalks.add(t, pattern)
+       }
+     }
+ 
+diff --git a/src/walker.ts b/src/walker.ts
+index c667cbb..b61687a 100644
+--- a/src/walker.ts
++++ b/src/walker.ts
+@@ -579,7 +579,9 @@ export class GlobWalker<O extends GlobWalkerOpts = GlobWalkerOpts> {
+       this.#read(target, patterns, processor, sync)
+       return true
+     }
+-    processor.processPatterns(target, patterns)
++    processor.processPatterns(target, patterns, p =>
++      this.#childrenIgnored(p),
++    )
+     this.#matchAll(processor, sync, matched ? target : undefined)
+     const { targets, patterns: subs } = processor.subwalks
+     for (let i = 0; i < targets.length; i++) {
+diff --git a/dist/commonjs/index.min.js b/dist/commonjs/index.min.js
+deleted file mode 100644
+diff --git a/dist/commonjs/index.min.js.map b/dist/commonjs/index.min.js.map
+deleted file mode 100644
+diff --git a/dist/esm/index.min.js b/dist/esm/index.min.js
+deleted file mode 100644
+diff --git a/dist/esm/index.min.js.map b/dist/esm/index.min.js.map
+deleted file mode 100644
