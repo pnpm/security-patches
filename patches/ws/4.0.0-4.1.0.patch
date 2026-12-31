@@ -1,0 +1,38 @@
+diff --git a/lib/permessage-deflate.js b/lib/permessage-deflate.js
+--- a/lib/permessage-deflate.js
++++ b/lib/permessage-deflate.js
+@@ -363,12 +363,11 @@ class PerMessageDeflate {
+     if (fin) this._inflate.write(TRAILER);
+ 
+     this._inflate.flush(() => {
+-      const err = this._inflate[kError];
+-
+-      if (err) {
+-        this._inflate.close();
+-        this._inflate = null;
+-        callback(err);
++      if (!this._inflate) {
++        //
++        // The inflate stream was closed because the max payload length was
++        // exceeded.
++        //
+         return;
+       }
+ 
+@@ -499,5 +498,15 @@ function inflateOnData (chunk) {
+   this.removeListener('data', inflateOnData);
+-  this.reset();
++  //
++  // `zlib.reset()` does not stop the processing of the data that was already
++  // written, so the stream is closed instead. The callback is called here
++  // because the callback for `zlib.flush()` might not be called after
++  // `zlib.close()`.
++  //
++  this.removeListener('error', inflateOnError);
++  this.on('error', () => {});
++  this.close();
++  this[kOwner]._inflate = null;
++  this[kCallback](this[kError]);
+ }
+ 
+ /**
