@@ -36,3 +36,72 @@ diff --git a/lib/PerMessageDeflate.js b/lib/PerMessageDeflate.js
  }
  
  /**
+diff --git a/lib/Receiver.js b/lib/Receiver.js
+--- a/lib/Receiver.js
++++ b/lib/Receiver.js
+@@ -41,6 +41,7 @@ class Receiver {
+ 
+     this._bufferedBytes = 0;
+     this._buffers = [];
++    this._headIndex = 0;
+ 
+     this._compressed = false;
+     this._payloadLength = 0;
+@@ -82,26 +83,32 @@ class Receiver {
+ 
+     this._bufferedBytes -= bytes;
+ 
+-    if (bytes === this._buffers[0].length) return this._buffers.shift();
++    const head = this._buffers[this._headIndex];
+ 
+-    if (bytes < this._buffers[0].length) {
+-      dst = this._buffers[0].slice(0, bytes);
+-      this._buffers[0] = this._buffers[0].slice(bytes);
++    if (bytes === head.length) {
++      this._headIndex++;
++      return head;
++    }
++
++    if (bytes < head.length) {
++      dst = head.slice(0, bytes);
++      this._buffers[this._headIndex] = head.slice(bytes);
+       return dst;
+     }
+ 
+     dst = Buffer.allocUnsafe(bytes);
+ 
+     while (bytes > 0) {
+-      l = this._buffers[0].length;
++      const buf = this._buffers[this._headIndex];
++      l = buf.length;
+ 
+       if (bytes >= l) {
+-        this._buffers[0].copy(dst, offset);
++        buf.copy(dst, offset);
+         offset += l;
+-        this._buffers.shift();
++        this._headIndex++;
+       } else {
+-        this._buffers[0].copy(dst, offset, 0, bytes);
+-        this._buffers[0] = this._buffers[0].slice(bytes);
++        buf.copy(dst, offset, 0, bytes);
++        this._buffers[this._headIndex] = buf.slice(bytes);
+       }
+ 
+       bytes -= l;
+@@ -168,6 +175,15 @@ class Receiver {
+           this._loop = false;
+       }
+     }
++
++    //
++    // Remove the consumed buffers at once. Calling `Array.prototype.shift()` for
++    // each of them takes quadratic time. `cleanup()` sets the array to `null`.
++    //
++    if (this._buffers !== null && this._headIndex > 0) {
++      this._buffers.splice(0, this._headIndex);
++      this._headIndex = 0;
++    }
+   }
+ 
+   /**

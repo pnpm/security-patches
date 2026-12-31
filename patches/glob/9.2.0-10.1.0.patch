@@ -1,0 +1,224 @@
+diff --git a/dist/cjs/processor.js b/dist/cjs/processor.js
+index bd067e9..b433691 100644
+--- a/dist/cjs/processor.js
++++ b/dist/cjs/processor.js
+@@ -107,7 +107,14 @@ class Processor {
+             ? hasWalkedCache.copy()
+             : new HasWalkedCache();
+     }
+-    processPatterns(target, patterns) {
++    // `childrenIgnored` is the test for a directory that the walk must
++    // not go into. The caller has tested `target`. A pattern can go to
++    // other directories from there, by its root or its literal
++    // portions, so those are tested here.
++    processPatterns(target, patterns, childrenIgnored) {
++        // `.`, `..` and the empty portion do not name a child
++        const isChild = (p) => p !== '' && p !== '.' && p !== '..';
++        const blocked = (t) => t !== target && !!childrenIgnored?.(t);
+         this.patterns = patterns;
+         const processingSet = patterns.map(p => [target, p]);
+         // map of paths to the magic-starting subwalks they need to walk
+@@ -135,8 +142,13 @@ class Processor {
+             let p;
+             let rest;
+             let changed = false;
++            let skip = false;
+             while (typeof (p = pattern.pattern()) === 'string' &&
+                 (rest = pattern.rest())) {
++                if (isChild(p) && blocked(t)) {
++                    skip = true;
++                    break;
++                }
+                 const c = t.resolve(p);
+                 // we can be reasonably sure that .. is a readable dir
+                 if (c.isUnknown() && p !== '..')
+@@ -145,6 +157,8 @@ class Processor {
+                 pattern = rest;
+                 changed = true;
+             }
++            if (skip)
++                continue;
+             p = pattern.pattern();
+             rest = pattern.rest();
+             if (changed) {
+@@ -159,9 +173,11 @@ class Processor {
+                 // must be final entry
+                 if (!rest) {
+                     const ifDir = p === '..' || p === '' || p === '.';
++                    if (!ifDir && blocked(t))
++                        continue;
+                     this.matches.add(t.resolve(p), absolute, ifDir);
+                 }
+-                else {
++                else if (!blocked(t)) {
+                     this.subwalks.add(t, pattern);
+                 }
+                 continue;
+@@ -172,9 +188,11 @@ class Processor {
+                 // if it's a symlink, but we didn't get here by way of a
+                 // globstar match (meaning it's the first time THIS globstar
+                 // has traversed a symlink), then we follow it. Otherwise, stop.
+-                if (!t.isSymbolicLink() ||
+-                    this.follow ||
+-                    pattern.checkFollowGlobstar()) {
++                const noWalk = blocked(t);
++                if (!noWalk &&
++                    (!t.isSymbolicLink() ||
++                        this.follow ||
++                        pattern.checkFollowGlobstar())) {
+                     this.subwalks.add(t, pattern);
+                 }
+                 const rp = rest?.pattern();
+@@ -193,14 +211,16 @@ class Processor {
+                         /* c8 ignore stop */
+                         if (!rrest)
+                             this.matches.add(tp, absolute, true);
+-                        else if (!this.hasWalkedCache.hasWalked(tp, rrest)) {
++                        else if (!blocked(tp) &&
++                            !this.hasWalkedCache.hasWalked(tp, rrest)) {
+                             this.subwalks.add(tp, rrest);
+                         }
+                     }
+                 }
+             }
+             else if (p instanceof RegExp) {
+-                this.subwalks.add(t, pattern);
++                if (!blocked(t))
++                    this.subwalks.add(t, pattern);
+             }
+         }
+         return this;
+diff --git a/dist/cjs/walker.js b/dist/cjs/walker.js
+index 8c31172..5c0f0a8 100644
+--- a/dist/cjs/walker.js
++++ b/dist/cjs/walker.js
+@@ -170,7 +170,7 @@ class GlobUtil {
+             this.onResume(() => this.walkCB2(target, patterns, processor, cb));
+             return;
+         }
+-        processor.processPatterns(target, patterns);
++        processor.processPatterns(target, patterns, p => this.#childrenIgnored(p));
+         // done processing.  all of the above is sync, can be abstracted out.
+         // subwalks is a map of paths to the entry filters they need
+         // matches is a map of paths to [absolute, ifDir] tuples.
+@@ -234,7 +234,7 @@ class GlobUtil {
+             this.onResume(() => this.walkCB2Sync(target, patterns, processor, cb));
+             return;
+         }
+-        processor.processPatterns(target, patterns);
++        processor.processPatterns(target, patterns, p => this.#childrenIgnored(p));
+         // done processing.  all of the above is sync, can be abstracted out.
+         // subwalks is a map of paths to the entry filters they need
+         // matches is a map of paths to [absolute, ifDir] tuples.
+diff --git a/dist/mjs/processor.js b/dist/mjs/processor.js
+index dd2228a..ef72463 100644
+--- a/dist/mjs/processor.js
++++ b/dist/mjs/processor.js
+@@ -101,7 +101,14 @@ export class Processor {
+             ? hasWalkedCache.copy()
+             : new HasWalkedCache();
+     }
+-    processPatterns(target, patterns) {
++    // `childrenIgnored` is the test for a directory that the walk must
++    // not go into. The caller has tested `target`. A pattern can go to
++    // other directories from there, by its root or its literal
++    // portions, so those are tested here.
++    processPatterns(target, patterns, childrenIgnored) {
++        // `.`, `..` and the empty portion do not name a child
++        const isChild = (p) => p !== '' && p !== '.' && p !== '..';
++        const blocked = (t) => t !== target && !!childrenIgnored?.(t);
+         this.patterns = patterns;
+         const processingSet = patterns.map(p => [target, p]);
+         // map of paths to the magic-starting subwalks they need to walk
+@@ -129,8 +136,13 @@ export class Processor {
+             let p;
+             let rest;
+             let changed = false;
++            let skip = false;
+             while (typeof (p = pattern.pattern()) === 'string' &&
+                 (rest = pattern.rest())) {
++                if (isChild(p) && blocked(t)) {
++                    skip = true;
++                    break;
++                }
+                 const c = t.resolve(p);
+                 // we can be reasonably sure that .. is a readable dir
+                 if (c.isUnknown() && p !== '..')
+@@ -139,6 +151,8 @@ export class Processor {
+                 pattern = rest;
+                 changed = true;
+             }
++            if (skip)
++                continue;
+             p = pattern.pattern();
+             rest = pattern.rest();
+             if (changed) {
+@@ -153,9 +167,11 @@ export class Processor {
+                 // must be final entry
+                 if (!rest) {
+                     const ifDir = p === '..' || p === '' || p === '.';
++                    if (!ifDir && blocked(t))
++                        continue;
+                     this.matches.add(t.resolve(p), absolute, ifDir);
+                 }
+-                else {
++                else if (!blocked(t)) {
+                     this.subwalks.add(t, pattern);
+                 }
+                 continue;
+@@ -166,9 +182,11 @@ export class Processor {
+                 // if it's a symlink, but we didn't get here by way of a
+                 // globstar match (meaning it's the first time THIS globstar
+                 // has traversed a symlink), then we follow it. Otherwise, stop.
+-                if (!t.isSymbolicLink() ||
+-                    this.follow ||
+-                    pattern.checkFollowGlobstar()) {
++                const noWalk = blocked(t);
++                if (!noWalk &&
++                    (!t.isSymbolicLink() ||
++                        this.follow ||
++                        pattern.checkFollowGlobstar())) {
+                     this.subwalks.add(t, pattern);
+                 }
+                 const rp = rest?.pattern();
+@@ -187,14 +205,16 @@ export class Processor {
+                         /* c8 ignore stop */
+                         if (!rrest)
+                             this.matches.add(tp, absolute, true);
+-                        else if (!this.hasWalkedCache.hasWalked(tp, rrest)) {
++                        else if (!blocked(tp) &&
++                            !this.hasWalkedCache.hasWalked(tp, rrest)) {
+                             this.subwalks.add(tp, rrest);
+                         }
+                     }
+                 }
+             }
+             else if (p instanceof RegExp) {
+-                this.subwalks.add(t, pattern);
++                if (!blocked(t))
++                    this.subwalks.add(t, pattern);
+             }
+         }
+         return this;
+diff --git a/dist/mjs/walker.js b/dist/mjs/walker.js
+index 349314e..072836c 100644
+--- a/dist/mjs/walker.js
++++ b/dist/mjs/walker.js
+@@ -164,7 +164,7 @@ export class GlobUtil {
+             this.onResume(() => this.walkCB2(target, patterns, processor, cb));
+             return;
+         }
+-        processor.processPatterns(target, patterns);
++        processor.processPatterns(target, patterns, p => this.#childrenIgnored(p));
+         // done processing.  all of the above is sync, can be abstracted out.
+         // subwalks is a map of paths to the entry filters they need
+         // matches is a map of paths to [absolute, ifDir] tuples.
+@@ -228,7 +228,7 @@ export class GlobUtil {
+             this.onResume(() => this.walkCB2Sync(target, patterns, processor, cb));
+             return;
+         }
+-        processor.processPatterns(target, patterns);
++        processor.processPatterns(target, patterns, p => this.#childrenIgnored(p));
+         // done processing.  all of the above is sync, can be abstracted out.
+         // subwalks is a map of paths to the entry filters they need
+         // matches is a map of paths to [absolute, ifDir] tuples.
