@@ -1,0 +1,39 @@
+diff --git a/lib/permessage-deflate.js b/lib/permessage-deflate.js
+--- a/lib/permessage-deflate.js
++++ b/lib/permessage-deflate.js
+@@ -356,12 +356,11 @@ class PerMessageDeflate {
+     if (fin) this._inflate.write(TRAILER);
+ 
+-    this._inflate.flush(() => {
+-      const err = this._inflate[kError];
+-
+-      if (err) {
+-        this._inflate.close();
+-        this._inflate = null;
+-        callback(err);
++    const inflater = this._inflate;
++
++    inflater.flush(() => {
++      if (this._inflate !== inflater) {
++        // A callback may already have started another operation.
++        // Discard the flush from the closed stream.
+         return;
+       }
+ 
+@@ -497,5 +496,15 @@ function inflateOnData(chunk) {
+   this.removeListener('data', inflateOnData);
+-  this.reset();
++  //
++  // `zlib.reset()` does not stop the processing of the data that was already
++  // written, so the stream is closed instead. The callback is called here
++  // because the callback for `zlib.flush()` might not be called after
++  // `zlib.close()`.
++  //
++  this.removeListener('error', inflateOnError);
++  this.on('error', () => {});
++  this.close();
++  this[kPerMessageDeflate]._inflate = null;
++  this[kCallback](this[kError]);
+ }
+ 
+ /**
